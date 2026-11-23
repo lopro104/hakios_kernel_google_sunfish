@@ -206,6 +206,7 @@ static LCK_MTX_DECLARE(ufs_write_mtx, &ufs_lck_grp);
 
 static volatile int ufs_var_save = VAR_SAVE_NONE;
 static int ufs_var_busy_pid;
+static int ufs_var_saver_pid;           /* the process that registered as the saver (VAR_SAVE_IDLE) */
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
@@ -247,6 +248,13 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 	}
 	if (value == VAR_SAVE_IDLE && ufs_var_save != VAR_SAVE_WANTED) {
 		ufs_var_save = VAR_SAVE_IDLE;           /* a saver is there; it is the one that will be asked */
+		ufs_var_saver_pid = proc_selfpid();
+	} else if (value == VAR_SAVE_WANTED && ufs_var_save == VAR_SAVE_IDLE) {
+		/*
+		 * a save asked for from user space: the system is shutting down (var_store_guard, on launchd's SIGTERM). The
+		 * registered saver answers it as it answers the kernel's own question; writing needs root.
+		 */
+		ufs_var_save = VAR_SAVE_WANTED;
 	} else if (value == VAR_SAVE_DONE && ufs_var_save == VAR_SAVE_WANTED) {
 		ufs_var_save = VAR_SAVE_DONE;           /* and it has finished: the way out may go on */
 	} else if (value == VAR_SAVE_NONE) {
@@ -259,6 +267,51 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, var_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     ufs_sysctl_var_save, "I", "the data volume's saver: 1 registers, 2 is the kernel asking, 3 is done");
+
+/*
+ * At a shutdown (var_store_guard asked for a last save on launchd's SIGTERM): launchd SIGKILLs every process three
+ * seconds later, and a save takes longer. The saver is spared that SIGKILL while it is asked and not done
+ * (bsd/kern/kern_sig.c), and reboot(2) waits for it, at most VAR_SHUTDOWN_MS, before it goes on
+ * (bsd/kern/kern_shutdown.c). Nothing else is spared, and nothing is waited for when no save was asked.
+ */
+#define VAR_SHUTDOWN_MS 45000
+
+int hakios_var_saver_shielded(int pid);
+void hakios_var_save_shutdown_wait(void);
+
+extern void loader_log_line(const char *line);
+
+int
+hakios_var_saver_shielded(int pid)
+{
+	if (pid > 0 && pid == ufs_var_saver_pid && ufs_var_save == VAR_SAVE_WANTED) {
+		loader_log_line("ufs: the data volume's saver is making its last save: that SIGKILL is not delivered\n");
+		return 1;
+	}
+	return 0;
+}
+
+void
+hakios_var_save_shutdown_wait(void)
+{
+	uint64_t waited = 0;
+
+	char line[160];
+
+	if (ufs_var_save != VAR_SAVE_WANTED) {
+		return;
+	}
+	snprintf(line, sizeof(line), "ufs: reboot(2): waiting for the data volume's last save (%llu bytes written so far)\n",
+	    ufs_write_bytes);
+	loader_log_line(line);
+	while (ufs_var_save == VAR_SAVE_WANTED && waited < VAR_SHUTDOWN_MS) {
+		delay(50 * 1000);
+		waited += 50;
+	}
+	snprintf(line, sizeof(line), "ufs: the data volume's last save %s after %llu ms (%llu bytes written)\n",
+	    ufs_var_save == VAR_SAVE_DONE ? "done" : "NOT DONE", waited, ufs_write_bytes);
+	loader_log_line(line);
+}
 
 /* The claim on the store: 1 takes it, 0 gives it back; reading says which process holds it. */
 static int
@@ -703,6 +756,16 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	lck_mtx_unlock(&ufs_write_mtx);
 	if (error != 0) {
 		ufs_write_errors++;
+	}
+	if (ufs_var_save == VAR_SAVE_WANTED) {
+		static uint64_t said_at;
+		char line[120];
+
+		if (error != 0 || ufs_write_bytes - said_at >= (64ull << 20)) {
+			said_at = ufs_write_bytes;
+			snprintf(line, sizeof(line), "ufs: last save: %llu MB written, error %d\n", ufs_write_bytes >> 20, error);
+			loader_log_line(line);
+		}
 	}
 	return error;
 }

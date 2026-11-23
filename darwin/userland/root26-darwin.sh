@@ -54,6 +54,11 @@ pac_strip "$OBJ/rwtouch"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# the data volume saved at shutdown: SIGTERM from launchd -> a last save by var_store watch (init/var_store_guard.c).
+# Not a boot job unless VAR_STORE_GUARD=1: as a job of the list it has launchd's 3 s at a shutdown, and the save, spared
+# the SIGKILL, stalls in the teardown (seen on the Pixel 4a). Wants com.hakios.demo with an ExitTimeOut in the system image.
+$DYN -o "$OBJ/var_store_guard" "$RN/../init/var_store_guard.c"
+pac_strip "$OBJ/var_store_guard"
 # the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
 # sound is played), with the entitlement TCC asks of a recorder
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
@@ -76,6 +81,7 @@ for f in ${EXTRA_BIN:-}; do
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
@@ -479,7 +485,7 @@ cat > $T/etc/rc.jobs <<'EOF'
 EOF
 fi
 # (first: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
-{ echo "/hakios/bin/var_store watch &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; [ -z "$VAR_STORE_GUARD" ] || echo "/hakios/bin/var_store_guard &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
