@@ -101,6 +101,12 @@ dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_
  * what the framebuffer is: sRGB.
  */
 static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" left in place */
+/*
+ * boot-arg artwork_subtype=N: /product's "artwork-device-subtype" N instead of the iPhone's (its screen's height:
+ * 1792 for the iPhone 11). MobileGestalt answers ArtworkDeviceSubType from it, and SpringBoard lays the screen out
+ * for that device: 2556 is the iPhone 14 Pro's, with the Dynamic Island. 0: the iPhone's own.
+ */
+static uint32_t artwork_subtype;
 
 static void
 dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
@@ -108,6 +114,13 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 	for (uint32_t i = 0; i < count; i++) {
 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
 			dt_prop(w, props[i].name, "sRGB", 5);
+			continue;
+		}
+		if (str_eq(props[i].name, "artwork-device-subtype") && artwork_subtype != 0 && props[i].length == 4) {
+			uint8_t v[4] = { (uint8_t)artwork_subtype, (uint8_t)(artwork_subtype >> 8), (uint8_t)(artwork_subtype >> 16),
+			    (uint8_t)(artwork_subtype >> 24) };
+
+			dt_prop(w, props[i].name, v, 4);
 			continue;
 		}
 		dt_prop(w, props[i].name, data + props[i].offset, props[i].length);
