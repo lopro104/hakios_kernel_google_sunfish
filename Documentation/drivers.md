@@ -202,6 +202,7 @@ iOS 27.2 (24B119), 2026-11-22/23.
 | `bsd/dev/board/pm6150_battery.c` | The battery off the PM6150's BMS and charger (`battery-pm6150`, `pm6150_battery=1`), handed on by `hakios_battery_report()`. | phone |
 | `bsd/dev/board/sm7150_mpss.c`, `sm7150_wlan_util.c`, `sm7150_rpmh.c` | The modem through TrustZone (SMEM, SMP2P, GLINK, QRTR, rmtfs, TFTP), WLFW and the WCN3990 (HTC/WMI/HTT, scan, WPA2 join) on en0 (`wifi-wcn3990`, `mpss=1 wlanprobe=8 mpss_no_shutdown=1`); `apple80211.c` hands Apple80211 requests to it. Darwin 27's ASSOCIATE (656 bytes) and ASSOC_DONE (540 bytes) layouts; en0 made before launchd. | phone |
 | `bsd/dev/board/torch.c` | Also the PM6150L's flash LED module (`torch-pm6150l`, `torch=3`): its registers and two channels, the rest of the driver shared with the PM8350C. | part |
+| `bsd/dev/board/haptic_drv2624.c` | A TI DRV2624 vibration motor driver (`haptic-drv2624`, `haptic=5`), real-time playback with Android's LRA values; `haptic.c` hands over to it. Pins are data (`haptic { }`: `sda`, `scl`, `reset`), the TLMM's north tile as `pins { }`. | phone |
 | `bsd/dev/board/adreno_a618.c` | The Adreno 618 (`gpu-a618`, `gpu=1`): 21 steps to the 3D core and the zap shader; `adreno.c` hands its entry points over. With the Metal plug-in built `CHIP=618` CoreAnimation draws on it, Liquid Glass included. | phone |
 
 ## Which of them run on the host

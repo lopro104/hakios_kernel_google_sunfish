@@ -80,6 +80,8 @@
 
 extern void HakiosHapticsReady(void);             /* iokit/Kernel/BoardHaptics.cpp */
 extern void HakiosHapticsGone(void);
+extern void hakios_haptic_drv2624_init(uint32_t level_asked);   /* board/haptic_drv2624.c */
+extern void hakios_haptic_drv2624_quiesce(void);
 
 static vm_offset_t tlmm;
 static uint32_t level;
@@ -919,9 +921,15 @@ hakios_haptic_init(void)
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_DRV2624) && hakios_board()->pins.tlmm != 0 &&
+	    hakios_board()->haptic.sda != hakios_board()->haptic.scl) {
+		hakios_haptic_drv2624_init(level);      /* (board/haptic_drv2624.c: the Pixel 4a's chip) */
+		level = 0;                              /* (nothing of this file's runs) */
+		return;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
+		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\" or \"haptic-drv2624\" (with pins { } and haptic { })\n");
 		level = 0;
 		return;
 	}
@@ -953,6 +961,7 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	hakios_haptic_drv2624_quiesce();
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);

@@ -70,6 +70,7 @@ enum {
 	HAKIOS_HAS_WIFI_WCN3990    = 1u << 24,  /* a WCN3990 run through an SM7150's modem, as the Pixel 4a has it (board/sm7150_mpss.c) */
 	HAKIOS_HAS_GPU_A618        = 1u << 25,  /* an SM7150's Adreno 618, as the Pixel 4a has it (board/adreno_a618.c) */
 	HAKIOS_HAS_TORCH_PM6150L   = 1u << 26,  /* the flash LED module of a PM6150L, as the Pixel 4a has it (board/torch.c) */
+	HAKIOS_HAS_HAPTIC_DRV2624  = 1u << 27,  /* a TI DRV2624 vibration motor driver, as the Pixel 4a has it (board/haptic_drv2624.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -236,8 +237,8 @@ struct hakios_board {
 	struct {
 		uint8_t sda, scl;               /* its I2C bus's two lines */
 		uint8_t reset;                  /* high: the chip runs */
-		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
-		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
+		uint8_t interrupt;              /* low when the chip has something to say (only looked at; the AW86927's) */
+		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (the AW86927's trim register) */
 	} haptic;
 
 	/*

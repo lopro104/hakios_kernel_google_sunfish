@@ -25,7 +25,8 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
+	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart; the Pixel 4a's (SM7150): touch-ftm5,
+	// battery-pm6150, wifi-wcn3990, gpu-a618, torch-pm6150l, haptic-drv2624
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -181,6 +182,7 @@
 
 	// The vibration motor's chip, for the feature "haptic-aw86927": an Awinic AW86927 on two of the SoC's
 	// pins (I2C by hand), its reset and its interrupt, and what Android's driver found for this motor.
+	// For "haptic-drv2624" (a TI DRV2624) only sda, scl and reset.
 	// haptic {
 		// sda = <36>;                  // the I2C bus's data line: the first pin of the bus's pinctrl node
 		// scl = <37>;                  // ... and its clock, the second
