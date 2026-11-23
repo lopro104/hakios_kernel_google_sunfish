@@ -5513,7 +5513,11 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		break;
 	}
 	case 14: {                                              /* PHY_MODE: {version, supported modes, active mode}: 11a 1, 11b 2, 11g 4, 11n 8 */
-		uint32_t out[3] = { 1, 0xf, up ? (jn.mhz > 5000 ? 0x9u : 0xcu) : 0 };
+		/*
+		 * the active mode one bit: the station joins with HT (802.11n, "phy mode 4" of the peer's association) on either
+		 * band. Answered as 11a|11n / 11g|11n, iOS 27's network details said "Wi-Fi 3 (802.11g)" (the lowest bit)
+		 */
+		uint32_t out[3] = { 1, 0xf, up ? 0x8u : 0 };
 
 		if (!set) {
 			err = ew_a80211_out(rq, out, sizeof(out));
@@ -5528,7 +5532,7 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		break;
 	case 8:                                                 /* RATE: in req_val, Mbit/s */
 		if (!set) {
-			rq->req_val = up ? 54 : 0;
+			rq->req_val = up ? 72 : 0;     /* (HT20, one stream, MCS 7 with the short guard interval: not 802.11g's 54) */
 			err = 0;
 		}
 		break;
