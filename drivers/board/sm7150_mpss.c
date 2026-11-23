@@ -5382,11 +5382,24 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		 * apple80211_var.h APPLE80211_CAP_*, a bit each: AES 2, AES-CCM 3, power management 6, short slot 9, short preamble 10, WPA2 14, WME 17,
 		 * short GI at 20 MHz 19 (the set the Topaz port of this tree found to work). Apple80211AssociateAsync fails with -3903 before it
 		 * sends ASSOCIATE unless the capability byte at handle+0x51 has bit 5 (WPA, 13) or bit 6 (WPA2, 14) set.
+		 * wifid of 24B119 makes its device manager's SCDynamicStore session -- the one that hears configd's IPv4/IPv6
+		 * state -- only on a card with HOSTAP (7) or with cap 58 or 62 (ranging: WiFiDeviceSetRangeable; the bitmap at
+		 * WiFiDevice+0x1c, filled from this answer). Without one the store stays NULL ("dynamicStoreRef is NULL"), wifid
+		 * never hears that DHCP gave en0 an address ("failed to become routable interface") and never answers Settings'
+		 * join (REQ TIMEOUT [ASSOC] after 120 s): the network is joined and not remembered. HOSTAP itself is worse: wifid
+		 * then also asks to monitor the access point's events, that fails, and no scan result reaches Settings (14:50 run).
+		 * Boot-arg a80211_cap=N (to 103): one more bit, to find the one that gives the store and nothing else.
 		 */
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		uint32_t extra = 0;
+
+		PE_parse_boot_argn("a80211_cap", &extra, sizeof(extra));
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			caps[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		if (extra != 0 && extra < 8 * sizeof(caps)) {
+			caps[extra / 8] |= (uint8_t)(1u << (extra % 8));
 		}
 		if (!set) {
 			err = ew_a80211_out(rq, caps, sizeof(caps));
