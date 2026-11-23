@@ -191,6 +191,33 @@ boot_arg_is(const char *name, const char *value)
 	return 0;
 }
 
+static long parse_number(const char *text);
+
+/* NAME=N among the kernel's arguments, as a number; FALLBACK when it is not there */
+static long long
+boot_arg_number(const char *name, long long fallback)
+{
+	static char args[1024];
+	size_t len = sizeof(args) - 1, n = strlen(name);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return fallback;
+	}
+	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
+	for (char *p = args; *p;) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (strncmp(p, name, n) == 0 && p[n] == '=' && p[n + 1] >= '0' && p[n + 1] <= '9') {
+			return parse_number(p + n + 1);
+		}
+		while (*p && *p != ' ') {
+			p++;
+		}
+	}
+	return fallback;
+}
+
 /*
  * The keychain (Keychains: securityd's database, every item with its key) is left out as well, saved and unpacked
  * alike, unless boot-arg var_store_keychain=1 asks for it. The kernel's AppleKeyStore stand-in has no secret to wrap
@@ -1945,10 +1972,11 @@ main(int argc, char **argv, char **envp)
 			return 0;
 		}
 		/*
-		 * (from the DSU image a run seldom ends the orderly way -- the phone is switched off -- so the volume is
-		 * saved every 5 minutes as well unless told otherwise)
+		 * (a run seldom ends the orderly way -- the phone is switched off, and iOS 27's launchd kills the saver 3 s
+		 * into a shutdown -- so the volume is saved every 5 minutes as well, in darwin as in the DSU image; boot-arg
+		 * var_store_every=N seconds, 0: only when the run ends)
 		 */
-		return watch(argc > 2 ? (int)parse_number(argv[2]) : store_dsu ? 300 : 0) ? 0 : 1;
+		return watch(argc > 2 ? (int)parse_number(argv[2]) : (int)boot_arg_number("var_store_every", 300)) ? 0 : 1;
 	}
 	fd = open(DEVICE, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 ? O_RDONLY : O_RDWR, 0);
 	if (fd < 0) {
