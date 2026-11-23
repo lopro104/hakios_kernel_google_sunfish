@@ -449,16 +449,46 @@ governor_leaves_a_shared_group(void)
 	look(0);
 }
 
-/* thermal=2 holds the rows back itself, and cpu_gov=0 asks for none: no governor */
+/* thermal=2: governed all the same, under the ceiling board/thermal.c gives each group (hakios_cpufreq_cap) */
 static void
-governor_not_with_thermal(void)
+governor_under_thermal_cap(void)
 {
+	uint32_t top = 0;
+
 	phone("phone-cmd", 8);
-	boot_args = "cpufreq=1 cpu_gov=0";
+	boot_args = "cpufreq=1 cpu_gov=0 park_small=0";
 	hakios_cpufreq_init();
 	boot_args = "thermal=2";
 	gov_start();
-	CHECK(!gov_on && gov[1].base == 0, "a group governed");
+	boot_args = "";
+	CHECK(gov_on && hakios_cpufreq_governed(1, &top) && top == 8, "the big group governed under thermal=2, top %u", top);
+	look(95);
+	CHECK(epss.wanted[1] == 8, "busy, no ceiling: the top: %u", epss.wanted[1]);
+	hakios_cpufreq_cap(1, 5);
+	look(95);
+	CHECK(epss.wanted[1] == 5, "a ceiling under the row: there at once, busy as it is: %u", epss.wanted[1]);
+	for (int i = 0; i < 8; i++) {
+		look(0);
+	}
+	CHECK(epss.wanted[1] == 0, "idle under the ceiling: row 0: %u", epss.wanted[1]);
+	look(95);
+	CHECK(epss.wanted[1] == 5, "busy again: up to the ceiling, not past it: %u", epss.wanted[1]);
+	hakios_cpufreq_cap(1, top);
+	look(95);
+	CHECK(epss.wanted[1] == 8, "the ceiling given back: the top: %u", epss.wanted[1]);
+}
+
+/* cpu_gov=0 asks for none: no governor, and thermal.c holds the rows back itself */
+static void
+governor_off(void)
+{
+	uint32_t top = 0;
+
+	phone("phone-cmd", 8);
+	boot_args = "cpufreq=1 cpu_gov=0";
+	hakios_cpufreq_init();
+	gov_start();
+	CHECK(!gov_on && gov[1].base == 0 && !hakios_cpufreq_governed(1, &top), "a group governed");
 }
 
 /*
@@ -551,7 +581,7 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
-		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
+		{ "governor_under_thermal_cap", governor_under_thermal_cap }, { "governor_off", governor_off }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },
 	};

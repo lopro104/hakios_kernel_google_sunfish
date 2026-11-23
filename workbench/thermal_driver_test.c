@@ -128,6 +128,9 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void hakios_backlight_set_cap(uint32_t level) { cap = level; }
 uint32_t hakios_adreno_core_mhz(void) { return 550; }
+/* (board/cpufreq.c's load governor is not here: no group is governed) */
+bool hakios_cpufreq_governed(unsigned d __unused, uint32_t *top __unused) { return false; }
+void hakios_cpufreq_cap(unsigned d __unused, uint32_t row __unused) { }
 
 void
 hakios_tl(const char *format, ...)

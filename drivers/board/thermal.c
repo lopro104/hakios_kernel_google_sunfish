@@ -62,6 +62,9 @@
 #include "log.h"
 
 extern void hakios_backlight_set_cap(uint32_t level);
+/* board/cpufreq.c: a group the load governor has is given a ceiling, not a row */
+extern bool hakios_cpufreq_governed(unsigned d, uint32_t *top);
+extern void hakios_cpufreq_cap(unsigned d, uint32_t row);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t hakios_adreno_core_mhz(void);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
@@ -92,6 +95,7 @@ static struct th_policy in_force = { 700, 620, 950 };
 #define TH_THRESHOLD_MOST       1250
 static vm_offset_t tsens[TH_CONTROLLERS], epss[TH_DOMAINS];
 static uint32_t top_row[TH_DOMAINS], floor_row[TH_DOMAINS], row_now[TH_DOMAINS];
+static bool governed[TH_DOMAINS];               /* the load governor's (cpufreq.c): row_now is its ceiling */
 static unsigned groups;                         /* how many groups of cores the board has */
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
@@ -219,6 +223,15 @@ read_table(unsigned d)
 	 * the floor and this one
 	 */
 	top_row[d] = row_now[d] = MIN(rd(epss[d] + layout->perf_state), last);
+	{
+		uint32_t gov_top;
+
+		/* (a governed group's row goes up and down with its load: its top is the governor's, not where it is now) */
+		if (mode >= 2 && hakios_cpufreq_governed(d, &gov_top)) {
+			governed[d] = true;
+			top_row[d] = row_now[d] = MIN(gov_top, last);
+		}
+	}
 	if (floor_row[d] == UINT32_MAX || floor_row[d] > top_row[d]) {
 		floor_row[d] = top_row[d];
 	}
@@ -230,7 +243,10 @@ apply(uint32_t s)
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
 		uint32_t row = th_row(top_row[d], floor_row[d], s);
 
-		if (d < groups && scmi && row != row_now[d]) {
+		if (governed[d] && row != row_now[d]) {
+			hakios_cpufreq_cap(d, row);
+			row_now[d] = row;
+		} else if (d < groups && scmi && row != row_now[d]) {
 			if (hakios_scmi_perf_set(d, row) == 0) {
 				row_now[d] = row;
 			}
@@ -454,7 +470,10 @@ hakios_thermal_quiesce(void)
 		return;
 	}
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
-		if (epss[d] != 0 && row_now[d] != top_row[d]) {
+		if (governed[d]) {
+			hakios_cpufreq_cap(d, top_row[d]);      /* (cpufreq.c's quiesce writes its top row) */
+			row_now[d] = top_row[d];
+		} else if (epss[d] != 0 && row_now[d] != top_row[d]) {
 			wr(epss[d] + layout->perf_state, top_row[d]);
 			row_now[d] = top_row[d];
 		}
