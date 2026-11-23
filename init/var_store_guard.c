@@ -11,6 +11,7 @@
  * Linked with libSystem (a signal handler wants its trampoline), where var_store is not.
  */
 #include <errno.h>
+#include <notify.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -69,6 +70,41 @@ now_ms(void)
 	return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
 }
 
+/* a last save asked of var_store and waited for, at most VAR_GUARD_MS: 1 when it is done */
+static int
+save_now(const char *why)
+{
+	int value = VAR_SAVE_WANTED, state = 0;
+	size_t size = sizeof(state);
+	uint64_t t0 = now_ms();
+
+	printf("var_store_guard: %s: asking for a last save\n", why);
+	if (sysctlbyname("kern.hakios.var_save", NULL, NULL, &value, sizeof(value)) != 0) {
+		printf("var_store_guard: no saver to ask (%s)\n", strerror(errno));
+		return 0;
+	}
+	while (now_ms() - t0 < VAR_GUARD_MS) {
+		size = sizeof(state);
+		if (sysctlbyname("kern.hakios.var_save", &state, &size, NULL, 0) == 0 && state == VAR_SAVE_DONE) {
+			printf("var_store_guard: saved in %llu ms\n", (unsigned long long)(now_ms() - t0));
+			return 1;
+		}
+		usleep(50000);
+	}
+	printf("var_store_guard: the save did not finish in %d ms\n", VAR_GUARD_MS);
+	return 0;
+}
+
+/*
+ * iOS 27's launchd gives every job the same ~3 s between SIGTERM and SIGKILL at a shutdown, whatever its ExitTimeOut
+ * (the Pixel 4a, 2026-11-24: the guard and the saver both killed 3 s into the teardown, nothing saved). So SpringBoard,
+ * when it is asked to shut down or restart (libhakios-sb, SBRestartManager), posts VAR_SAVE_NOW and holds the shutdown
+ * until VAR_SAVE_DONE_NOTE (or its own limit): the save is done before launchd begins. SpringBoard runs as mobile, the
+ * handshake is root's: this guard is the go-between. SIGTERM after such a save: nothing more to do.
+ */
+#define VAR_SAVE_NOW            "com.hakios.var_save.now"
+#define VAR_SAVE_DONE_NOTE      "com.hakios.var_save.done"
+
 int
 main(void)
 {
@@ -85,7 +121,16 @@ main(void)
 	sigaction(SIGHUP, &sa, NULL);
 	printf("var_store_guard: the data volume is saved when the system shuts down%s\n",
 	    halt_after > 0 ? " (and the system is shut down as a test)" : "");
+	int token = -1, check = 0, saved = 0;
+
+	if (notify_register_check(VAR_SAVE_NOW, &token) == NOTIFY_STATUS_OK) {
+		(void)notify_check(token, &check);     /* (the first check always says yes) */
+	}
 	while (!asked) {
+		if (token >= 0 && notify_check(token, &check) == NOTIFY_STATUS_OK && check) {
+			saved = save_now("SpringBoard shuts the system down");
+			notify_post(VAR_SAVE_DONE_NOTE);
+		}
 		if (halt_after > 0 && now_ms() - began >= (uint64_t)halt_after * 1000) {
 			printf("var_store_guard: var_store_halt_after=%ld: asking launchd to shut down (reboot3 RB_HALT)\n", halt_after);
 			halt_after = 0;
@@ -95,25 +140,8 @@ main(void)
 		}
 		usleep(100000);
 	}
-	{
-		int value = VAR_SAVE_WANTED, state = 0;
-		size_t size = sizeof(state);
-		uint64_t t0 = now_ms();
-
-		printf("var_store_guard: shutting down: asking for a last save\n");
-		if (sysctlbyname("kern.hakios.var_save", NULL, NULL, &value, sizeof(value)) != 0) {
-			printf("var_store_guard: no saver to ask (%s)\n", strerror(errno));
-			return 0;
-		}
-		while (now_ms() - t0 < VAR_GUARD_MS) {
-			size = sizeof(state);
-			if (sysctlbyname("kern.hakios.var_save", &state, &size, NULL, 0) == 0 && state == VAR_SAVE_DONE) {
-				printf("var_store_guard: saved in %llu ms\n", (unsigned long long)(now_ms() - t0));
-				return 0;
-			}
-			usleep(50000);
-		}
-		printf("var_store_guard: the save did not finish in %d ms\n", VAR_GUARD_MS);
+	if (!saved) {
+		(void)save_now("shutting down");
 	}
 	return 0;
 }

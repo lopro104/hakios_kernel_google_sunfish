@@ -1560,6 +1560,126 @@ flashlight_check(const char *when, bool fix)
 	});
 }
 
+/*
+ * The data volume saved before the system shuts down or restarts (init/var_store_guard.c): iOS 27's launchd gives every
+ * job ~3 s between SIGTERM and SIGKILL at a shutdown, whatever its ExitTimeOut, and a save takes ~20 s. So SpringBoard's
+ * shutdowns and restarts (SBRestartManager: the power-off slider, Settings' restart, ...) first post
+ * com.hakios.var_save.now -- the guard, root's, asks var_store for the save -- and go on when com.hakios.var_save.done
+ * comes, or after SAVE_WAIT_S. Only with boot-arg var_store=1.
+ */
+#define SAVE_WAIT_S             45
+typedef void (*restart_fn)(id, SEL, id);
+static restart_fn restart_originals[9];
+static bool saving_before_exit;
+static uint64_t saved_before_exit_us;           /* (now_us(): a save of the last minute is not made again) */
+
+static void
+save_then(const char *what, void (^go)(void))
+{
+	__block bool gone = false;
+	int token = -1;
+	void (^finish)(const char *) = ^(const char *why) {
+		if (!gone) {
+			gone = true;
+			saving_before_exit = false;
+			saved_before_exit_us = now_us();
+			say("hakios: %s: %s; on with it\n", what, why);
+			go();
+		}
+	};
+
+	if (saved_before_exit_us != 0 && now_us() - saved_before_exit_us < 60000000ull) {
+		say("hakios: %s: the data volume was saved a moment ago\n", what);
+		go();
+		return;
+	}
+	if (saving_before_exit) {
+		say("hakios: %s while the save is under way: after it\n", what);
+	}
+	saving_before_exit = true;
+	say("\nhakios: %s: the data volume is saved first (com.hakios.var_save.now, %d s at most)\n", what, SAVE_WAIT_S);
+	notify_register_dispatch("com.hakios.var_save.done", &token, dispatch_get_main_queue(), ^(int t) {
+		notify_cancel(t);
+		finish("saved");
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)SAVE_WAIT_S * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		finish("no answer from the guard");
+	});
+	notify_post("com.hakios.var_save.now");
+}
+
+static void
+msg_retain(id o)
+{
+	if (o != NULL) {
+		((id (*)(id, SEL))objc_msgSend)(o, sel_registerName("retain"));
+	}
+}
+
+static void
+msg_release(id o)
+{
+	if (o != NULL) {
+		((void (*)(id, SEL))objc_msgSend)(o, sel_registerName("release"));
+	}
+}
+
+#define RESTART_HOOK(n, what)                                                           \
+	static void                                                                     \
+	restart_hook_##n(id self, SEL selector, id argument)                            \
+	{                                                                               \
+		msg_retain(self);                                                       \
+		msg_retain(argument);                                                   \
+		save_then(what, ^{                                                      \
+			restart_originals[n](self, selector, argument);                 \
+			msg_release(argument);                                          \
+			msg_release(self);                                              \
+		});                                                                     \
+	}
+RESTART_HOOK(0, "shutdown")
+RESTART_HOOK(1, "shutdown")
+RESTART_HOOK(2, "restart")
+RESTART_HOOK(3, "restart")
+RESTART_HOOK(4, "power off (the slider)")
+RESTART_HOOK(5, "shutdown (options)")
+RESTART_HOOK(6, "restart transition")
+RESTART_HOOK(7, "restart transition")
+RESTART_HOOK(8, "restart transition")
+
+static void
+save_before_exit(const char *args)
+{
+	/* (iOS 27.2's power-off slider does not pass the first four: -powerDownViewRequestPowerDown: is where it begins) */
+	/* (and SBRestartManager's inner ones, where every shutdown and restart passes: which one iOS 27.2 takes is said) */
+	static const char *const selectors[9] = { "shutdownWithContext:", "shutdownForReason:", "rebootWithContext:", "rebootForReason:",
+		                                  "powerDownViewRequestPowerDown:", "_shutdownUsingOptions:",
+		                                  "restartWithTransitionRequest:", "_restartWithTransitionRequest:",
+		                                  "_reallyRestartWithTransitionRequest:" };
+	static const char *const classes[9] = { "SBRestartManager", "SBRestartManager", "SBRestartManager", "SBRestartManager",
+		                                "SBPowerDownViewController", "SBRestartManager", "SBRestartManager", "SBRestartManager",
+		                                "SBRestartManager" };
+	const IMP hooks[9] = { (IMP)restart_hook_0, (IMP)restart_hook_1, (IMP)restart_hook_2, (IMP)restart_hook_3, (IMP)restart_hook_4,
+		               (IMP)restart_hook_5, (IMP)restart_hook_6, (IMP)restart_hook_7, (IMP)restart_hook_8 };
+	Class manager = objc_getClass("SBRestartManager");
+	const char *arg = strstr(args, "var_store=1");
+	unsigned taken = 0;
+
+	if (arg == NULL || (arg != args && arg[-1] != ' ') || (arg[11] != 0 && arg[11] != ' ')) {
+		return;
+	}
+	for (unsigned i = 0; i < 9; i++) {
+		Class cls = objc_getClass(classes[i]);
+		Method m = cls ? class_getInstanceMethod(cls, sel_registerName(selectors[i])) : NULL;
+
+		if (m != NULL && torch_types_are(method_getTypeEncoding(m), "v24@0:8@16")) {
+			restart_originals[i] = (restart_fn)method_setImplementation(m, hooks[i]);
+			taken++;
+		}
+	}
+	say("\nhakios: SpringBoard: %u of 9 ways to shut down or restart save the data volume first%s\n", taken,
+	    manager == NULL ? " (no SBRestartManager)" : "");
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1597,6 +1717,7 @@ hakios_springboard_init(void)
 		if (arg == NULL || (arg != args && arg[-1] != ' ')) {
 			torch_take_avflashlight(args);
 		}
+		save_before_exit(args);
 	}
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
