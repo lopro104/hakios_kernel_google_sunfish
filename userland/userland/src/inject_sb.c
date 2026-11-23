@@ -1369,6 +1369,153 @@ display_link_rates(void)
 }
 
 /*
+ * Control Center's flashlight, iOS 27: inside SpringBoard AVFlashlight never reaches cameracaptured's flashlight server
+ * (SBUIFlashlightController's _flashlight stays nil, a fresh one never becomes available; another process's lights the
+ * light), so here AVFlashlight drives the kernel's /dev/hakios-torch itself, as Yofuness/ios-sunfish did on iOS 16
+ * (phone/metal2/SweetMetal2.mm, MIT): no Fig object, always available, never overheated, the level written as thousandths.
+ * The kernel's driver keeps its own limits (Android's current, torch_max_s, temperatures); when its time limit puts the
+ * light out, the level here goes to 0 too, so the button does not stay lit. Applications still go through cameracaptured
+ * (libhakios-capture). Boot-arg sb_flashlight=0: Apple's AVFlashlight, said only (flashlight_check).
+ */
+static float torch_level, torch_last = 1.0f;
+static unsigned torch_generation, torch_max_s = 30;
+
+static BOOL
+torch_write(id self, float level)
+{
+	uint32_t thousandths = (uint32_t)((level < 0 ? 0 : level > 1 ? 1 : level) * 1000.0f + 0.5f);
+	int fd = open("/dev/hakios-torch", O_WRONLY);
+	bool done = fd >= 0 && write(fd, &thousandths, sizeof(thousandths)) == (ssize_t)sizeof(thousandths);
+	unsigned generation;
+
+	if (fd >= 0) {
+		close(fd);
+	}
+	say("hakios: flashlight: %u of 1000%s\n", thousandths, done ? "" : " (NOT TAKEN by /dev/hakios-torch)");
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("willChangeValueForKey:"), CFSTR("flashlightLevel"));
+	torch_level = done ? level : 0.0f;
+	if (done && level > 0) {
+		torch_last = level;
+	}
+	generation = ++torch_generation;
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("didChangeValueForKey:"), CFSTR("flashlightLevel"));
+	if (done && level > 0) {
+		/* (the driver's time limit: the light is out then, and so is the button) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)torch_max_s * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			if (generation == torch_generation && torch_level > 0) {
+				say("hakios: flashlight: the kernel's %u s are over: off\n", torch_max_s);
+				torch_write(self, 0.0f);
+			}
+		});
+	}
+	return done;
+}
+
+static id
+torch_init(id self, __unused SEL selector)
+{
+	struct objc_super super = { self, objc_getClass("NSObject") };
+
+	return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, sel_registerName("init"));
+}
+
+static void
+torch_dealloc(id self, __unused SEL selector)
+{
+	struct objc_super super = { self, objc_getClass("NSObject") };
+
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, sel_registerName("dealloc"));
+}
+
+static BOOL torch_yes(__unused id self, __unused SEL selector) { return YES; }
+static BOOL torch_no(__unused id self, __unused SEL selector) { return NO; }
+static float torch_zero(__unused id self, __unused SEL selector) { return 0.0f; }
+static void torch_set_width(__unused id self, __unused SEL selector, __unused float width) { }
+static float torch_get_level(__unused id self, __unused SEL selector) { return torch_level; }
+static BOOL torch_power_on(id self, __unused SEL selector, __unused id *error) { return torch_write(self, torch_last); }
+static void torch_power_off(id self, __unused SEL selector) { torch_write(self, 0.0f); }
+static BOOL torch_set_level(id self, __unused SEL selector, float level, __unused id *error) { return torch_write(self, level); }
+
+/* a method's type encoding without its offsets ("B28@0:8f16^@20" is "B@:f^@") against what is wanted */
+static bool
+torch_types_are(const char *types, const char *want)
+{
+	for (;;) {
+		while (*types >= '0' && *types <= '9') {
+			types++;
+		}
+		while (*want >= '0' && *want <= '9') {
+			want++;
+		}
+		if (*types != *want) {
+			return false;
+		}
+		if (*types == 0) {
+			return true;
+		}
+		types++, want++;
+	}
+}
+
+/* AVFlashlight's methods as SpringBoard's Control Center uses them; false where the class is not as iOS 27.2 has it */
+static bool
+torch_take_avflashlight(const char *args)
+{
+	Class avf, meta;
+	const char *arg = strstr(args, "torch_max_s=");
+	struct { bool meta; const char *selector, *types; IMP with; } table[] = {
+		{ true, "hasFlashlight", "B16@0:8", (IMP)torch_yes },
+		{ false, "init", "@16@0:8", (IMP)torch_init },
+		{ false, "dealloc", "v16@0:8", (IMP)torch_dealloc },
+		{ false, "isAvailable", "B16@0:8", (IMP)torch_yes },
+		{ false, "isOverheated", "B16@0:8", (IMP)torch_no },
+		{ false, "flashlightLevel", "f16@0:8", (IMP)torch_get_level },
+		{ false, "setFlashlightLevel:withError:", "B28@0:8f16^@20", (IMP)torch_set_level },
+		{ false, "turnPowerOnWithError:", "B24@0:8^@16", (IMP)torch_power_on },
+		{ false, "turnPowerOff", "v16@0:8", (IMP)torch_power_off },
+		{ false, "beamWidthControlSupported", "B16@0:8", (IMP)torch_no },
+		{ false, "beamWidth", "f16@0:8", (IMP)torch_zero },
+		{ false, "minBeamWidth", "f16@0:8", (IMP)torch_zero },
+		{ false, "maxBeamWidth", "f16@0:8", (IMP)torch_zero },
+		{ false, "setBeamWidth:", "v20@0:8f16", (IMP)torch_set_width },
+	};
+	Method methods[sizeof(table) / sizeof(table[0])];
+
+	if (access("/dev/hakios-torch", W_OK) != 0) {
+		say("hakios: flashlight: no /dev/hakios-torch (torch=3): Apple's AVFlashlight\n");
+		return false;
+	}
+	if (arg != NULL && (arg == args || arg[-1] == ' ')) {
+		torch_max_s = (unsigned)atoi(arg + 12);
+		torch_max_s = torch_max_s < 1 ? 1 : torch_max_s > 120 ? 120 : torch_max_s;
+	}
+	dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW);
+	avf = objc_getClass("AVFlashlight");
+	meta = avf ? object_getClass((id)avf) : NULL;
+	if (avf == NULL) {
+		say("hakios: flashlight: no AVFlashlight class: Apple's\n");
+		return false;
+	}
+	/* all found first: a class unlike 27.2's is left whole, not half replaced */
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		methods[i] = table[i].meta ? class_getClassMethod(avf, sel_registerName(table[i].selector)) :
+		    class_getInstanceMethod(avf, sel_registerName(table[i].selector));
+		if (methods[i] == NULL || !torch_types_are(method_getTypeEncoding(methods[i]), table[i].types)) {
+			say("hakios: flashlight: AVFlashlight %s%s is %s, not %s: Apple's\n", table[i].meta ? "+" : "-", table[i].selector,
+			    methods[i] ? method_getTypeEncoding(methods[i]) : "missing", table[i].types);
+			return false;
+		}
+	}
+	(void)meta;
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		method_setImplementation(methods[i], table[i].with);
+	}
+	say("hakios: flashlight: SpringBoard's AVFlashlight drives /dev/hakios-torch (off after %u s, the kernel's limit)\n",
+	    torch_max_s);
+	return true;
+}
+
+/*
  * Control Center's flashlight (iOS 27): its button follows SBUIFlashlightController, which is available only once its
  * AVFlashlight's session with cameracaptured's flashlight server says so. On the Pixel 4a the button stayed grey while
  * an AVFlashlight made in another process (torch_test) lit the light: SpringBoard's never reached the server. Said at
@@ -1439,6 +1586,17 @@ hakios_springboard_init(void)
 			layers();
 		});
 		return;
+	}
+	{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *arg;
+
+		sysctlbyname("kern.bootargs", args, &size, NULL, 0);
+		arg = strstr(args, "sb_flashlight=0");
+		if (arg == NULL || (arg != args && arg[-1] != ' ')) {
+			torch_take_avflashlight(args);
+		}
 	}
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
