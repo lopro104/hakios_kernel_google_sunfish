@@ -1368,6 +1368,51 @@ display_link_rates(void)
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
+/*
+ * Control Center's flashlight (iOS 27): its button follows SBUIFlashlightController, which is available only once its
+ * AVFlashlight's session with cameracaptured's flashlight server says so. On the Pixel 4a the button stayed grey while
+ * an AVFlashlight made in another process (torch_test) lit the light: SpringBoard's never reached the server. Said at
+ * 20 s and 60 s and on notify "com.hakios.flashlight"; where the controller is not available and a fresh AVFlashlight
+ * is, the controller is configured with that one (boot-arg sb_flashlight=0: said only).
+ */
+static void
+flashlight_check(const char *when, bool fix)
+{
+	Class sbui = objc_getClass("SBUIFlashlightController"), avf = objc_getClass("AVFlashlight");
+	Ivar light_ivar, available_ivar;
+	id ctl, light;
+
+	if (sbui == NULL || avf == NULL) {
+		say("hakios: flashlight (%s): no %s\n", when, sbui == NULL ? "SBUIFlashlightController" : "AVFlashlight");
+		return;
+	}
+	ctl = ((id (*)(Class, SEL))objc_msgSend)(sbui, sel_registerName("sharedInstance"));
+	light_ivar = class_getInstanceVariable(sbui, "_flashlight");
+	available_ivar = class_getInstanceVariable(sbui, "_available");
+	light = ctl != NULL && light_ivar != NULL ? object_getIvar(ctl, light_ivar) : NULL;
+	bool available = ctl != NULL && available_ivar != NULL && *((unsigned char *)ctl + ivar_getOffset(available_ivar));
+	say("hakios: flashlight (%s): +hasFlashlight %d, controller %p available %d level %lu, its AVFlashlight %p%s%d\n", when,
+	    ((BOOL (*)(Class, SEL))objc_msgSend)(avf, sel_registerName("hasFlashlight")), (void *)ctl, available,
+	    ctl ? ((unsigned long (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("level")) : 0UL, (void *)light,
+	    light ? " available " : " ", light ? ((BOOL (*)(id, SEL))objc_msgSend)(light, sel_registerName("isAvailable")) : -1);
+	if (!fix || ctl == NULL || available) {
+		return;
+	}
+	id fresh = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(avf, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		BOOL ok = fresh != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(fresh, sel_registerName("isAvailable"));
+		SEL configure = sel_registerName("_main_configureWithFlashlight:");
+
+		say("hakios: flashlight: a fresh AVFlashlight %p is %savailable%s\n", (void *)fresh, ok ? "" : "NOT ",
+		    ok && class_respondsToSelector(sbui, configure) ? ": the controller configured with it" : "");
+		if (ok && class_respondsToSelector(sbui, configure)) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctl, configure, fresh);
+			flashlight_check("after", false);
+		}
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1520,6 +1565,26 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		switcher();
 	});
+	{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *arg;
+		__block bool fix = true;
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (arg = strstr(args, "sb_flashlight=0")) != NULL &&
+		    (arg == args || arg[-1] == ' ')) {
+			fix = false;
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			flashlight_check("20 s", fix);
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			flashlight_check("60 s", fix);
+		});
+		notify_register_dispatch("com.hakios.flashlight", &token, dispatch_get_main_queue(), ^(__unused int t) {
+			flashlight_check("asked", fix);
+		});
+	}
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
 	 * works fine when the touch driver is doing its job. But if touch is still probing, has
