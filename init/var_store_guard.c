@@ -23,7 +23,7 @@
 #define VAR_SAVE_IDLE   1
 #define VAR_SAVE_WANTED 2
 #define VAR_SAVE_DONE   3
-#define VAR_GUARD_MS    30000
+#define VAR_GUARD_MS    50000   /* a save takes ~20 s; the job's ExitTimeOut is 60 (varsave.plist), the kernel waits 45 */
 
 extern int reboot3(uint64_t how, ...);     /* libSystem (libxpc): launchd's own shutdown */
 

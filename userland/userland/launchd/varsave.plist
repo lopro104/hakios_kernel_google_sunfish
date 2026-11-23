@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- the data volume saved at a shutdown (init/var_store_guard.c): on launchd's SIGTERM the guard asks var_store
+	     for a last save and waits for it; ExitTimeOut keeps launchd's SIGKILL away for that long (its default is 3 s,
+	     a save takes ~20 s). Ends at once without boot-arg var_store=1. -->
+	<key>Label</key>
+	<string>com.hakios.varsave</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/var_store_guard</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

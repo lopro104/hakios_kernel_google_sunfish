@@ -203,6 +203,8 @@ J=$IOS/jobs26
 rm -rf "$J"
 mkdir -p "$J"
 cp "$US/launchd/demo.plist" "$J/"
+# the save at a shutdown: its own job, for launchd's ExitTimeOut (init/var_store_guard.c)
+cp "$US/launchd/varsave.plist" "$J/"
 # iOS 26's launchd, on a normal boot, refuses to start a job whose program is not a platform binary
 # ("unexpected exec of non-platform binary: /hakios/sbin/init"); the kernel's AMFI stand-in takes a
 # signature marked ad hoc (CodeDirectory flag CS_ADHOC) for one. Our programs are either unsigned or
