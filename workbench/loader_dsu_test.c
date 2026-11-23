@@ -138,7 +138,7 @@ extents_are_taken(void)
 {
 	uint32_t length = metadata(copy, "system_gsi", two, 2);
 
-	CHECK(dsu_parse(copy, length, USERDATA_SECTORS) == 1, "a description is taken");
+	CHECK(dsu_parse(copy, length, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 1, "a description is taken");
 	CHECK(dsu_extents == 2 && dsu_extent[0].sector == 0x100000 && dsu_extent[0].count == 0x4000 && dsu_extent[1].sector == 0x900000 &&
 	    dsu_extent[1].count == 0x1000, "system_gsi's two extents, not its neighbours': %u, %#llx", dsu_extents, (unsigned long long)dsu_extent[0].sector);
 	CHECK(dsu_bytes == 0x5000ULL * 512, "the image's size is theirs together: %llu", (unsigned long long)dsu_bytes);
@@ -146,7 +146,7 @@ extents_are_taken(void)
 	{
 		const struct piece last[] = { { USERDATA_SECTORS - 8, 8, 0 } };
 
-		CHECK(dsu_parse(copy, metadata(copy, "system_gsi", last, 1), USERDATA_SECTORS) == 1 && dsu_extents == 1, "up to the last sector");
+		CHECK(dsu_parse(copy, metadata(copy, "system_gsi", last, 1), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 1 && dsu_extents == 1, "up to the last sector");
 	}
 }
 
@@ -154,9 +154,9 @@ extents_are_taken(void)
 static void
 another_name(void)
 {
-	CHECK(dsu_parse(copy, metadata(copy, "system_gsi_b", two, 2), USERDATA_SECTORS) == 0, "system_gsi_b is not system_gsi");
-	CHECK(dsu_parse(copy, metadata(copy, "system_gs", two, 2), USERDATA_SECTORS) == 0, "nor is system_gs");
-	CHECK(dsu_parse(copy, metadata(copy, "xsystem_gsi", two, 2), USERDATA_SECTORS) == 0, "nor xsystem_gsi");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi_b", two, 2), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "system_gsi_b is not system_gsi");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gs", two, 2), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "nor is system_gs");
+	CHECK(dsu_parse(copy, metadata(copy, "xsystem_gsi", two, 2), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "nor xsystem_gsi");
 	CHECK(dsu_extents == 0 && dsu_bytes == 0, "nothing is kept of them");
 }
 
@@ -170,11 +170,11 @@ outside_userdata(void)
 	const struct piece huge[] = { { 0x1000, 0xfffffffffffff800ULL, 0 } };
 	const struct piece not_linear[] = { { 0x100000, 0x4000, 1 } };
 
-	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", past, 2), USERDATA_SECTORS) == 0, "one sector past userdata's end");
-	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", beyond, 1), USERDATA_SECTORS) == 0, "starting at its end");
-	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", wraps, 1), USERDATA_SECTORS) == 0, "a start so large that start + length wraps around");
-	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", huge, 1), USERDATA_SECTORS) == 0, "a length so large that it does");
-	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", not_linear, 1), USERDATA_SECTORS) == 0, "an extent that is not plain sectors");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", past, 2), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "one sector past userdata's end");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", beyond, 1), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "starting at its end");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", wraps, 1), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "a start so large that start + length wraps around");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", huge, 1), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "a length so large that it does");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", not_linear, 1), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "an extent that is not plain sectors");
 	CHECK(dsu_extents == 0 && dsu_bytes == 0, "nothing is kept of them: %u extents, %llu bytes", dsu_extents, (unsigned long long)dsu_bytes);
 }
 
@@ -185,12 +185,12 @@ not_of_the_shape_known(void)
 	uint32_t length = metadata(copy, "system_gsi", two, 2);
 	uint8_t *h = copy + 4096;
 
-	CHECK(dsu_parse(copy, length, USERDATA_SECTORS) == 1, "(it is taken as it is)");
+	CHECK(dsu_parse(copy, length, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 1, "(it is taken as it is)");
 	dsu_extents = 0;
-	CHECK(dsu_parse(copy, length - 1, USERDATA_SECTORS) == 0, "tables that do not fit into what was read");
-	CHECK(dsu_parse(copy, 4096 + 100, USERDATA_SECTORS) == 0, "a header that does not");
+	CHECK(dsu_parse(copy, length - 1, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "tables that do not fit into what was read");
+	CHECK(dsu_parse(copy, 4096 + 100, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "a header that does not");
 #define BROKEN(offset, value, why) do { uint32_t was; memcpy(&was, h + (offset), 4); put32(h + (offset), (value)); \
-	CHECK(dsu_parse(copy, length, USERDATA_SECTORS) == 0, why); put32(h + (offset), was); } while (0)
+	CHECK(dsu_parse(copy, length, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, why); put32(h + (offset), was); } while (0)
 	BROKEN(0, 0x12345678, "another magic");
 	BROKEN(8, 64, "a header too short");
 	BROKEN(8, 4096, "a header too long");
@@ -203,13 +203,13 @@ not_of_the_shape_known(void)
 	BROKEN(92, 0xffffff00u, "an extents' table that starts outside the tables");
 	BROKEN(80, 0xffffff00u, "a partitions' table that does");
 	CHECK(dsu_extents == 0, "nothing is kept of any");
-	CHECK(dsu_parse(copy, length, USERDATA_SECTORS) == 1 && dsu_extents == 2, "(and whole again it is taken)");
+	CHECK(dsu_parse(copy, length, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 1 && dsu_extents == 2, "(and whole again it is taken)");
 	/* system_gsi with no extent, or with more than the loader keeps */
 	put32(h + 128 + 2 * 52 + 44, 0);
-	CHECK(dsu_parse(copy, length, USERDATA_SECTORS) == 0, "an image of no extents");
+	CHECK(dsu_parse(copy, length, USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "an image of no extents");
 	put32(h + 128 + 2 * 52 + 44, DSU_MAX_EXTENTS + 1);
 	put32(h + 96, DSU_MAX_EXTENTS + 100);
-	CHECK(dsu_parse(copy, sizeof(copy), USERDATA_SECTORS) == 0, "more extents than are kept");
+	CHECK(dsu_parse(copy, sizeof(copy), USERDATA_SECTORS, "system_gsi", dsu_extent, &dsu_extents, &dsu_bytes) == 0, "more extents than are kept");
 }
 
 /* ---- a phone's two partitions ----------------------------------------------------------------------- */
@@ -404,7 +404,7 @@ copies(void)
 	}
 	phone();
 	metadata(metadata_bytes + 0x3000, "system_gsi_b", two, 2);
-	CHECK(dsu_find(&data) == 0 && strstr(said, "no lp_metadata with a system_gsi") != NULL, "none: %s", said);
+	CHECK(dsu_find(&data) == 0 && strstr(said, "no lp_metadata with a") != NULL  /* (print() keeps the format only) */, "none: %s", said);
 	phone();
 	metadata(metadata_bytes + 0x3000, "system_gsi", two, 2);
 	read_status = EFI_ERROR_BIT | 7;

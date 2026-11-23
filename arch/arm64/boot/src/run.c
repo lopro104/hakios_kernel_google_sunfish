@@ -173,6 +173,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
+		if (starts_with(c, "dsu_bytes=") && (c == pi.cmdline || c[-1] == ' ')) {
+			dsu_bytes_wanted = parse_number(c + 10, 10);
+		}
 		if (starts_with(c, "artwork_subtype=") && (c == pi.cmdline || c[-1] == ' ')) {
 			artwork_subtype = (uint32_t)parse_number(c + 16, 10);
 		}
