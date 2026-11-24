@@ -329,6 +329,13 @@ with open(sys.argv[1], 'wb') as f:
     plistlib.dump(manifest, f, fmt=plistlib.FMT_BINARY)
 PY
 printf 'd\t700\t0\t0\t/private/var/keybags\nf\t600\t0\t0\t/private/var/keybags/persona.kb\t/var/keybags/persona.kb\n' >> $T/etc/var.skel
+# The user-management skeleton UniXNU's iPadOS 27 Data volume has (UniXNU/scripts/prepare-offline-data.py: empty
+# directories, so that usermanagerd makes its own users and personas): what a restore leaves and var.skel lacks.
+# Only directories, nothing in them; a kept data volume (var_hfs) has them made once.
+for d in db/dslocal db/dslocal/nodes db/dslocal/nodes/Default db/dslocal/nodes/Default/users db/dslocal/nodes/Default/groups \
+    db/dslocal/nodes/Default/config containers/Data/System containers/Data/Application PersonaVolumes preboot keybags/backup; do
+	grep -qP "\t/private/var/$d$" $T/etc/var.skel || printf 'd\t755\t0\t0\t/private/var/%s\n' "$d" >> $T/etc/var.skel
+done
 # Feature flags (/Library/Preferences/FeatureFlags is /private/var/preferences/FeatureFlags; Domain/NAME.plist,
 # {feature: {Enabled: bool}}). MobileTimerFlags/core_data, on Darwin 26: off. With it, mobiletimerd keeps alarms
 # and timers in a Core Data store that never finishes loading here, and answers every request "System isn't
