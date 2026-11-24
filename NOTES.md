@@ -1,5 +1,9 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## PORTED USERLAND DIAGNOSTIC TOOLS (2026-11-24 ~02:35)
+- Ported `sweet-membw` (CPU memory bandwidth benchmark measuring reads/copies across buffers larger than caches to check DDR clock / RPMh BCM vote status) and `sweet-oslog` (stream the iOS unified log via LoggingSupport ActivityStream SPI, with `sweet-oslog.plist` entitlements) from Yofuness `phone/tools/{membw,oslog}.c`.
+- Added to `userland/tools/build.sh`, compiled with the Theos arm64-apple-ios16.0 toolchain and signed with `ldid`. Binary artifacts: `userland/tools/sweet-membw` and `userland/tools/sweet-oslog`.
+
 ## iOS 16.5 ON THE PIXEL 4A FROM THE HAKIOS KERNEL (state 2026-11-05; the long entries that led here are in git history)
 - WORKS, from RAM, nothing written to storage: home screen drawn by the Adreno 618 through Mesa (blur, widgets), touch, buttons, brightness and its slider, battery (read only, estimated charge), thermal governor (95 C), cores raised (cpufreq=1), Wi-Fi with internet (join from Settings; the password is asked again every boot, the root is in RAM). Vsync looks fine to the user although fb_beam does not engage here.
 - NOT YET: sound, Bluetooth, vibration, camera, flashlight, sensors, cellular, fingerprint. Metal (hakios-metal on the 618) boots but draws a red patch in the wallpaper and loses rounded corners in animations, so OpenGL stays the default (`metal=1` to try). Heavy use (Safari) can make jetsam kill backboardd: a respring.

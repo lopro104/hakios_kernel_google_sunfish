@@ -15,4 +15,12 @@ echo "Building sweet-growfs..."
 $CC -o sweet-growfs sweet-growfs.c
 $LDID -S sweet-growfs
 
+echo "Building sweet-membw..."
+$CC -o sweet-membw sweet-membw.c
+$LDID -S sweet-membw
+
+echo "Building sweet-oslog..."
+$CC -framework Foundation -o sweet-oslog sweet-oslog.c
+$LDID -Ssweet-oslog.plist sweet-oslog
+
 echo "Done."
