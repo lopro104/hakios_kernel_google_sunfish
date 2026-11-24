@@ -147,6 +147,14 @@ extern uint32_t _hfs_max_file_origins;
  */
 struct cnode {
 	lck_rw_t                c_rwlock;       /* cnode's lock */
+#if !CONFIG_PROTECT
+	/*
+	 * HakiOS: a data protection class as a label only, as ramfs keeps one (nothing is encrypted; kept while the
+	 * cnode is): iOS 27 reads the class of what it stores (F_GETPROTECTIONCLASS) and usermanagerd made no
+	 * personas on a volume that answered ENOTSUP. 0: never set, told as class D (none).
+	 */
+	uint32_t                c_hakios_dpclass;
+#endif
 	thread_t                c_lockowner;    /* cnode's lock owner (exclusive case only) */
 	lck_rw_t                c_truncatelock; /* protects file from truncation during read/write */
 	thread_t                c_truncatelockowner;    /* truncate lock owner (exclusive case only) */

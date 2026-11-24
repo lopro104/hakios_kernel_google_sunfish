@@ -1154,6 +1154,11 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
     		vap->va_dataprotect_class = cp->c_cpentry ? CP_CLASS(cp->c_cpentry->cp_pclass) : 0;
     		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
     	} 	
+#else
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		vap->va_dataprotect_class = cp->c_hakios_dpclass ? cp->c_hakios_dpclass : 4 /* PROTECTION_CLASS_D */;
+		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+	}
 #endif
 	if (VATTR_IS_ACTIVE(vap, va_write_gencount)) {
 		if (ubc_is_mapped_writable(vp)) {
@@ -1638,6 +1643,10 @@ out:
 	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
 	if (!error && VATTR_IS_ACTIVE(vap, va_dataprotect_class))
 		error = cp_vnode_setclass(vp, vap->va_dataprotect_class);
+#else
+	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+	if (!error && VATTR_IS_ACTIVE(vap, va_dataprotect_class))
+		VTOC(vp)->c_hakios_dpclass = vap->va_dataprotect_class;
 #endif
 
 	return (error);
@@ -6734,6 +6743,12 @@ hfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 		goto exit;
 
 	cp = VTOC(tvp);
+#if !CONFIG_PROTECT
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		cp->c_hakios_dpclass = vap->va_dataprotect_class;       /* (the label asked for at creation: open_dprotected_np) */
+		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+	}
+#endif
 
 	cp->c_update_txn = txn;
 

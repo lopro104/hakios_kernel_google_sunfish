@@ -476,6 +476,12 @@ hfs_readdirattr_internal(struct vnode *dvp, struct attrlist *alist,
 					    (uint32_t)class);
 				}
 			}
+#else
+			/* HakiOS: the label of hfs_cnode.h's c_hakios_dpclass, D when none was set */
+			if ((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) && vp) {
+				VATTR_RETURN(vap, va_dataprotect_class,
+				    VTOC(vp)->c_hakios_dpclass ? VTOC(vp)->c_hakios_dpclass : 4);
+			}
 #endif
 			error = vfs_attr_pack(vp, uio, alist, options, vap,
 			    NULL, ctx);
