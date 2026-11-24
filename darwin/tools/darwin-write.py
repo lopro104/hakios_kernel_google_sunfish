@@ -7,6 +7,9 @@ usage:
   darwin-write.py plan  IMAGE BLOCK     every check `write` makes, and the command it would run    (writes nothing)
   darwin-write.py write IMAGE BLOCK     with DARWIN_WRITE=yes: IMAGE at darwin's block BLOCK, read back and compared
   darwin-write.py zero  BLOCK COUNT     with DARWIN_WRITE=yes: zeros over COUNT blocks, read back and compared
+  darwin-write.py plan-data  IMAGE BLOCK   as plan, for the data part: blocks DATA_FIRST to darwin's end   (writes nothing)
+  darwin-write.py write-data IMAGE BLOCK   with DARWIN_WRITE=yes: IMAGE at darwin's block BLOCK of the data part, read
+                                           back and compared -- the HFS Plus data volume's own blocks (init's var_hfs)
   darwin-write.py selftest              the refusals, against this tool's own checks and a GPT read now (writes nothing)
 
 darwin is the port's own partition, made on the phone when the port was set up. Which one it is -- its
@@ -49,6 +52,7 @@ import boards  # noqa: E402
 NAME = 'darwin'
 BS = 4096
 SYSTEM_END = 2042368            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c
+DATA_FIRST = 2097152            # where the data volume begins: UFS_DATA_FIRST of bsd/dev/board/ufs.c (/dev/ufs_darwin_data)
 DEV = '/dev/block/by-name/darwin'
 TMP = '/data/local/tmp/darwin-write.img'
 LOG = os.path.join(ROOT, 'logs', 'darwin-write.log')
@@ -197,6 +201,17 @@ def blocks_ok(block, count):
                       % (block, block + count - 1, SYSTEM_END - 1))
 
 
+def blocks_ok_data(block, count):
+    """The data part's range rule (write-data): DATA_FIRST to darwin's end, never the system part; raises Refused."""
+    if not (isinstance(block, int) and isinstance(count, int)):
+        raise Refused('blocks must be whole numbers')
+    if count <= 0:
+        raise Refused('nothing to write (%d blocks)' % count)
+    if block < DATA_FIRST or block + count > BLOCKS:
+        raise Refused('blocks %d..%d are not inside the data part (blocks %d..%d)'
+                      % (block, block + count - 1, DATA_FIRST, BLOCKS - 1))
+
+
 def number(s):
     if not s.isdigit():
         raise Refused('%r is not a block number' % s)
@@ -240,17 +255,17 @@ def guarded(command):
             % {'dev': DEV, 'node': NODE, 'bytes': BLOCKS * BS, 'cmd': command})
 
 
-def prepare(image, block):
+def prepare(image, block, data=False):
     size = os.path.getsize(image)
     if size % BS:
         raise Refused('%s is %d bytes, not whole blocks of %d' % (image, size, BS))
     count = size // BS
-    blocks_ok(block, count)
+    (blocks_ok_data if data else blocks_ok)(block, count)
     return count
 
 
-def cmd_plan(image, block, write=False):
-    count = prepare(image, block)
+def cmd_plan(image, block, write=False, data=False):
+    count = prepare(image, block, data)
     who = identity()
     digest = sha256_file(image)
     dd = 'dd if=%s of=%s bs=%d seek=%d count=%d conv=notrunc,fsync' % (TMP, DEV, BS, block, count)
@@ -369,6 +384,8 @@ def main():
                                                                             sha256_zeros(count * BS)))
         elif len(a) == 3 and a[0] in ('plan', 'write'):
             cmd_plan(a[1], number(a[2]), write=(a[0] == 'write'))
+        elif len(a) == 3 and a[0] in ('plan-data', 'write-data'):
+            cmd_plan(a[1], number(a[2]), write=(a[0] == 'write-data'), data=True)
         elif len(a) == 3 and a[0] == 'zero':
             cmd_zero(number(a[1]), number(a[2]))
         elif a == ['selftest']:
