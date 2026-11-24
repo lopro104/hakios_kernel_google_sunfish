@@ -1170,6 +1170,9 @@ mount_writable(void)
 			 * on the kept volume only if it is not there yet -- what Darwin made of it since is what counts */
 			if (var_kept && lstat(f[4], &st) == 0) {
 				/* (kept) */
+			} else if (strcmp(f[4], "/private/var/keybags/persona.kb") == 0 && boot_arg("var_seed_persona") != NULL &&
+			    strcmp(boot_arg("var_seed_persona"), "0") == 0) {
+				/* boot-arg var_seed_persona=0: no empty persona manifest made -- usermanagerd's own first boot instead */
 			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));
