@@ -84,6 +84,10 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # CoreBluetooth's synchronous requests answered at once while there is no Bluetooth (components/bluetooth/inject_nobt.c: chronod)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-nobt.dylib -lobjc -o "$O/libhakios-nobt.dylib" "$RN/../components/bluetooth/inject_nobt.c"
+# BlueTool's boot contract answered for the controller the kernel has started, in Apple's BlueTool's place
+# (components/bluetooth/bluetool.c: a system image whose job still runs /usr/sbin/BlueTool)
+$DYN -DHAKIOS_BLUETOOL_LIBRARY -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -framework CoreFoundation \
+	-framework IOKit -o "$O/libhakios-bluetool.dylib" "$RN/../components/bluetooth/bluetool.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do

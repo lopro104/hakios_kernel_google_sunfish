@@ -64,6 +64,9 @@ pac_strip "$OBJ/var_store_guard"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# BlueTool's boot contract answered for the controller the kernel has started (components/bluetooth/bluetool.c, bt=2)
+$DYN -fblocks -framework CoreFoundation -framework IOKit -o "$OBJ/hakios-bluetool" "$RN/../components/bluetooth/bluetool.c"
+pac_strip "$OBJ/hakios-bluetool"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -83,6 +86,7 @@ cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/hakios-bluetool" "$T/bin/hakios-bluetool"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -150,6 +154,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-nobt.dylib chronod
+/hakios/lib/libhakios-bluetool.dylib BlueTool
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
@@ -260,6 +265,22 @@ PY
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# BlueTool: Apple's drives Apple's and Broadcom's chips and never answers bluetoothd's "boot" here ("BlueTool timed out
+# running boot script!", the stack never started); the kernel has started the controller already (bt=2), and
+# /hakios/bin/hakios-bluetool says so. At load and kept alive: bluetoothd asks early.
+python3 - "$J/com.apple.BlueTool.plist" <<'PY'
+import os, plistlib, sys
+if os.path.exists(sys.argv[1]):
+    with open(sys.argv[1], 'rb') as f:
+        job = plistlib.load(f)
+    for key in ('Program', 'POSIXSpawnType', 'EnablePressuredExit', 'ThrottleInterval'):
+        job.pop(key, None)
+    job.update(ProgramArguments=['/hakios/bin/hakios-bluetool'], ProcessType='Interactive', RunAtLoad=True,
+               KeepAlive={'SuccessfulExit': False})
+    with open(sys.argv[1], 'wb') as f:
+        plistlib.dump(job, f)
+    print('  BlueTool: /hakios/bin/hakios-bluetool')
+PY
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #

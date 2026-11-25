@@ -647,6 +647,10 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
+				/* (the opcode and the answer's length only: a command's parameters can hold an address) */
+				if (answered_here <= 60) {
+					say("bt: %04x answered here (%d bytes)\n", bt_opcode(to_controller, (unsigned)n), length);
+				}
 				deliver(answer, (unsigned)length);
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
