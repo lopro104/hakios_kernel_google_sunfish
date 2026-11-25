@@ -71,7 +71,8 @@ main(void)
 			printf("hakios-lsapps: no %s here\n", sel_getName(rebuild));
 			return 1;
 		}
-		BOOL ok = ((BOOL (*)(id, SEL, BOOL, BOOL, BOOL, unsigned))objc_msgSend)(workspace, rebuild, YES, NO, YES, 501);
+		/* (the last argument is a pointer to a uid -- NULL: the default domain; a uid by value faulted) */
+		BOOL ok = ((BOOL (*)(id, SEL, BOOL, BOOL, BOOL, const unsigned *))objc_msgSend)(workspace, rebuild, YES, NO, YES, NULL);
 		printf("hakios-lsapps: rebuild %s; ", ok ? "done" : "refused");
 		for (NSString *identifier in missing) {
 			printf("%s %s; ", [identifier UTF8String], known(identifier) ? "registered" : "still not registered");
