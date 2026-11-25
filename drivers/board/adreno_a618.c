@@ -88,6 +88,7 @@
 #include <sys/systm.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -3092,6 +3093,51 @@ a618_gpu_report(const char *why)
 	space_faulted(&core_space);
 }
 
+/*
+ * Boot-arg th_gpu=N (1 to 4; 0, the default: off): the 3D core follows the thermal governor (thermal.c). While the
+ * governor holds the processors back all the way it is asked for speed N (4: 430 MHz, 3: 355 MHz; see adreno_speed),
+ * and given 565 MHz again once they are held back half the way or less. The processors' floor alone did not cool the
+ * phone (2026-11-25: 83-89 C for 40 minutes, the screen drawing ~47 frames a second, the core at 565 MHz throughout).
+ * Asked the way step 17 asks (OOB_DCVS), every 2 s at most, never while the GPU is being given back (a618_gpu_stop).
+ */
+extern uint32_t hakios_thermal_step(uint32_t *of);
+static uint32_t th_gpu_speed;
+static thread_call_t th_gpu_call;
+static volatile uint32_t th_gpu_busy;
+
+static void
+gpu_speed_follow(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint32_t of = 0, held = hakios_thermal_step(&of), want = gpu_speed;
+	uint64_t deadline;
+
+	if (of != 0 && held >= of) {
+		want = th_gpu_speed;
+	} else if (held <= of / 2) {
+		want = GPU_SPEEDS - 1;
+	}
+	__atomic_store_n(&th_gpu_busy, 1, __ATOMIC_SEQ_CST);
+	if (gpu_kept && core_is_on && gmu_talks && want != gpu_speed) {
+		bool ok;
+
+		put(&gmu, "dcvs_ack_option", GMU_DCVS_ACK_OPTION, 0);
+		put(&gmu, "dcvs_perf_setting", GMU_DCVS_PERF_SETTING, 3u << 28 | want);
+		put(&gmu, "dcvs_bw_setting", GMU_DCVS_BW_SETTING, 0xff);
+		ok = oob_set("for the speed", OOB_DCVS);
+		if (ok) {
+			oob_clear(OOB_DCVS);
+			gpu_speed = want;
+		}
+		hakios_say("adreno: thermal: the processors held back %u of %u: the 3D core asked for %u MHz: %s\n", held, of,
+		    gpu_speeds[want].khz / 1000, ok ? "done" : "NO ANSWER");
+	}
+	__atomic_store_n(&th_gpu_busy, 0, __ATOMIC_SEQ_CST);
+	if (gpu_kept) {
+		clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(th_gpu_call, deadline);
+	}
+}
+
 /* After step 21, with adreno_keep=1: the GPU is the system's from here on. */
 static bool
 gpu_keep(void)
@@ -3110,6 +3156,12 @@ gpu_keep(void)
 	gpu_kept = true;
 	hakios_say("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 	HakiosGPUStart();
+	if (PE_parse_boot_argn("th_gpu", &th_gpu_speed, sizeof(th_gpu_speed)) && th_gpu_speed >= 1 &&
+	    th_gpu_speed < GPU_SPEEDS - 1 && (th_gpu_call = thread_call_allocate(gpu_speed_follow, NULL)) != NULL) {
+		hakios_say("adreno: thermal: the 3D core follows the thermal governor: %u MHz while it holds back all the way (th_gpu)\n",
+		    gpu_speeds[th_gpu_speed].khz / 1000);
+		thread_call_enter(th_gpu_call);
+	}
 	return true;
 }
 
@@ -3257,6 +3309,9 @@ a618_gpu_stop(void)
 		uint32_t waited = 0;
 
 		gpu_kept = false;
+		for (int i = 0; i < 2000 && __atomic_load_n(&th_gpu_busy, __ATOMIC_SEQ_CST); i++) {
+			delay(100);             /* (a speed request of gpu_speed_follow() under way: up to 100 ms) */
+		}
 		quiet = false;
 		while (!a618_gpu_done(gpu_fence) && waited < 5000) {
 			delay(100);
