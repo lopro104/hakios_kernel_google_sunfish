@@ -34,7 +34,9 @@
 #define BT_Q_VENDOR_EVENTS      0x08u   /* the controller's own vendor events (0xff) not handed on: bluetoothd takes them for Broadcom's */
 #define BT_Q_LEGACY_LE          0x10u   /* LE Read Periodic Advertiser List Size answered: the one extended-advertising command of the
                                          * initialisation, after which a controller may refuse legacy LE scanning (Core 5.x, Vol 4 E 3.1.1) */
-#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE)
+#define BT_Q_LE_SCAN            0x20u   /* bluetoothd's vendor scan on/off (0xfe29) also sent to the controller as LE Set Extended
+                                         * Scan Parameters and Enable (board/bt_host.c): the controller scans */
+#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_LE_SCAN)
 
 /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
 static inline unsigned

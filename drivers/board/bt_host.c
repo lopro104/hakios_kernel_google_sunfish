@@ -623,6 +623,37 @@ nodes_make(void)
 
 static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300];
 
+/*
+ * LE scanning, which bluetoothd asks of a Broadcom controller with its vendor command 0xfe29 (sub-command 1 on, 0 off,
+ * after 0xfe37's parameters) -- answered in the kernel, so a Qualcomm controller never scanned ("Scanning started
+ * successfully", then "0 Advertising Events"; the Pixel 4a, 2026-11-25). The standard commands go to the controller as
+ * well: LE Set Extended Scan Parameters (passive, 60 ms interval, 30 ms window) and Enable; their Command Completes
+ * are the kernel's, not handed to bluetoothd, and the reports the controller then sends are ordinary HCI LE
+ * extended advertising reports.
+ */
+static unsigned le_own_completes;       /* Command Completes of LE commands sent here, still to come: not bluetoothd's */
+
+static void
+le_scan(bool on)
+{
+	/* (the extended commands: the controller refuses the legacy ones, 0x200b and 0x200c, with Command Disallowed once
+	 * bluetoothd has used an extended-advertising one, as it does at its start) LE Set Extended Scan Parameters: own
+	 * address public, no filter policy, the 1M PHY passive, 60 ms interval, 30 ms window; Enable: no duplicate
+	 * filter, no duration, no period */
+	static const uint8_t parameters[] = { 1, 0x41, 0x20, 8, 0, 0, 1, 0, 0x60, 0, 0x30, 0 };
+	uint8_t enable[] = { 1, 0x42, 0x20, 6, on ? 1 : 0, 0, 0, 0, 0, 0 };
+
+	if (on && controller->send(parameters, sizeof(parameters)) == 0) {
+		le_own_completes++;
+	}
+	if (controller->send(enable, sizeof(enable)) == 0) {
+		le_own_completes++;
+	}
+	if (bt_trace) {
+		say("bt: LE scan %s at the controller (for bluetoothd's 0xfe29)\n", on ? "on" : "off");
+	}
+}
+
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
 {
@@ -666,6 +697,10 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					    n >= 5 ? to_controller[4] : 0, length);
 				}
 				deliver(answer, (unsigned)length);
+				if (n >= 5 && bt_opcode(to_controller, (unsigned)n) == 0xfe29 && to_controller[4] <= 1 &&
+				    (quirks & BT_Q_LE_SCAN)) {
+					le_scan(to_controller[4] == 1);
+				}
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
 				if (bt_trace && to_controller[0] == 1 && (sent <= 120 ||
@@ -707,6 +742,15 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				} else {
 					say("bt: event %#x (%d bytes)\n", e[1], length);
 				}
+			}
+			if (le_own_completes > 0 && length >= 7 && from_controller[0] == 4 && from_controller[1] == 0x0e &&
+			    from_controller[5] == 0x20 && (from_controller[4] == 0x41 || from_controller[4] == 0x42)) {
+				le_own_completes--;
+				if (from_controller[6] != 0) {
+					say("bt: the controller refused LE scan command %02x20: status %#x\n", from_controller[4],
+					    from_controller[6]);
+				}
+				continue;               /* (the kernel's own command: not bluetoothd's) */
 			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);

@@ -98,6 +98,7 @@ port of iOS built on it, APSL 2.0):
 | `0x04` | Read Local Supported Commands: the LE commands bluetoothd counts on, and the reporting above, said. |
 | `0x08` | The controller's own vendor events not handed on: bluetoothd would take them for Broadcom's. |
 | `0x10` | LE Read Periodic Advertiser List Size answered: after the one extended-advertising command of the initialisation, a controller may refuse legacy LE scanning. |
+| `0x20` | LE scanning: bluetoothd turns it on and off with Broadcom's 0xfe29 (answered here); the controller is also sent LE Set Extended Scan Parameters and Enable -- the legacy ones are refused (Command Disallowed) once bluetoothd has used an extended-advertising command -- their completes kept from bluetoothd, the reports handed on. |
 
 ## What the log says
 
