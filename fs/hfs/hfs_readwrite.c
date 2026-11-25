@@ -1671,6 +1671,21 @@ hfs_vnop_ioctl( struct vnop_ioctl_args /* {
 	boolean_t is64bit;
 	off_t jnl_start, jnl_size;
 	struct hfs_journal_info *jip;
+
+	/*
+	 * HakiOS: APFS's own requests ('J', what fsctl(2) hands down), asked of the data volume as if it were APFS, as
+	 * ramfs answers them (fs/ramfs/ramfs.c, ramfs_ioctl): "mark purgeable" (APFSIOC_MARK_PURGEABLE, _IOWR('J', 68,
+	 * uint64_t)) taken and nothing done -- PosterBoard marks every directory of its wallpaper store and fails the
+	 * store without it ("initialPosters is nil": no wallpaper, and the wallpaper editor brought SpringBoard down);
+	 * every other 'J' request "not supported", which a program asking an APFS feature of another volume expects.
+	 * HFS Plus's own requests are of group 'h'.
+	 */
+	if (ap->a_command == (long)_IOWR('J', 68, uint64_t)) {
+		return 0;
+	}
+	if (IOCGROUP(ap->a_command) == 'J') {
+		return ENOTSUP;
+	}
 #if HFS_COMPRESSION
 	int compressed = 0;
 	off_t uncompressed_size = -1;
