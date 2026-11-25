@@ -151,7 +151,8 @@ struct cnode {
 	/*
 	 * HakiOS: a data protection class as a label only, as ramfs keeps one (nothing is encrypted; kept while the
 	 * cnode is): iOS 27 reads the class of what it stores (F_GETPROTECTIONCLASS) and usermanagerd made no
-	 * personas on a volume that answered ENOTSUP. 0: never set, told as class D (none).
+	 * personas on a volume that answered ENOTSUP. Kept in the catalog record's flags (HAKIOS_DPCLASS below); this
+	 * field only for a class too large for them. 0: none here.
 	 */
 	uint32_t                c_hakios_dpclass;
 #endif
@@ -210,6 +211,17 @@ struct cnode {
 #endif
 };
 typedef struct cnode cnode_t;
+
+#if !CONFIG_PROTECT
+/* HakiOS: the protection class in bits 13-15 of a catalog record's flags, which HFS Plus does not use (0: none kept) */
+#define HAKIOS_DPCLASS_SHIFT            13
+#define HAKIOS_DPCLASS_MASK             (7u << HAKIOS_DPCLASS_SHIFT)
+#define HAKIOS_DPCLASS_MOST             7u
+#define HAKIOS_DPCLASS_TO_FLAGS(c)      (((uint32_t)(c) & 7u) << HAKIOS_DPCLASS_SHIFT)
+#define HAKIOS_DPCLASS_FROM_FLAGS(f)    (((uint32_t)(f) & HAKIOS_DPCLASS_MASK) >> HAKIOS_DPCLASS_SHIFT)
+uint32_t hfs_hakios_dpclass(struct cnode *cp);
+int hfs_hakios_set_dpclass(struct vnode *vp, uint32_t dpclass);
+#endif
 
 /* Aliases for common cnode fields */
 #define c_cnid		c_desc.cd_cnid

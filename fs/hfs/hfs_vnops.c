@@ -755,6 +755,46 @@ static bool hfs_should_generate_document_id(hfsmount_t *hfsmp, cnode_t *cp)
 /*
  * Get basic attributes.
  */
+#if !CONFIG_PROTECT
+/*
+ * HakiOS: a file's data protection class (a label: nothing is encrypted here), kept in three bits of its catalog
+ * record's flags that HFS Plus does not use (HAKIOS_DPCLASS_MASK), so that it outlives the cnode and the boot: kept
+ * only in memory before, every file read as class D (none) after a reboot, and SpotlightKnowledge's updater died
+ * on its directory ("DocumentProcessing directory has unexpected protection class NSURLFileProtectionNone"). A
+ * class too large for the bits stays in memory only (c_hakios_dpclass).
+ */
+uint32_t
+hfs_hakios_dpclass(struct cnode *cp)
+{
+	uint32_t kept = HAKIOS_DPCLASS_FROM_FLAGS(cp->c_attr.ca_recflags);
+
+	if (cp->c_hakios_dpclass != 0) {
+		return cp->c_hakios_dpclass;
+	}
+	return kept != 0 ? kept : 4 /* PROTECTION_CLASS_D */;
+}
+
+int
+hfs_hakios_set_dpclass(struct vnode *vp, uint32_t dpclass)
+{
+	struct cnode *cp = VTOC(vp);
+	int error;
+
+	if ((error = hfs_lock(cp, HFS_EXCLUSIVE_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		return error;
+	}
+	cp->c_hakios_dpclass = dpclass > HAKIOS_DPCLASS_MOST ? dpclass : 0;
+	if (dpclass <= HAKIOS_DPCLASS_MOST &&
+	    (cp->c_attr.ca_recflags & HAKIOS_DPCLASS_MASK) != HAKIOS_DPCLASS_TO_FLAGS(dpclass)) {
+		cp->c_attr.ca_recflags = (cp->c_attr.ca_recflags & ~HAKIOS_DPCLASS_MASK) | HAKIOS_DPCLASS_TO_FLAGS(dpclass);
+		cp->c_flag |= C_MODIFIED;
+		error = hfs_update(vp, 0);
+	}
+	hfs_unlock(cp);
+	return error;
+}
+#endif
+
 int
 hfs_vnop_getattr(struct vnop_getattr_args *ap)
 {
@@ -1156,7 +1196,7 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
     	} 	
 #else
 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
-		vap->va_dataprotect_class = cp->c_hakios_dpclass ? cp->c_hakios_dpclass : 4 /* PROTECTION_CLASS_D */;
+		vap->va_dataprotect_class = hfs_hakios_dpclass(cp);
 		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
 	}
 #endif
@@ -1646,7 +1686,7 @@ out:
 #else
 	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
 	if (!error && VATTR_IS_ACTIVE(vap, va_dataprotect_class))
-		VTOC(vp)->c_hakios_dpclass = vap->va_dataprotect_class;
+		error = hfs_hakios_set_dpclass(vp, vap->va_dataprotect_class);
 #endif
 
 	return (error);
@@ -6614,6 +6654,15 @@ hfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 
 	/* Initialize the gen counter to 1 */
 	hfs_write_gencount(&attr, (uint32_t)1);
+#if !CONFIG_PROTECT
+	/* HakiOS: the protection label kept in the record (hfs_cnode.h, HAKIOS_DPCLASS): the one asked for, else the parent's */
+	attr.ca_recflags &= ~HAKIOS_DPCLASS_MASK;
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && vap->va_dataprotect_class <= HAKIOS_DPCLASS_MOST) {
+		attr.ca_recflags |= HAKIOS_DPCLASS_TO_FLAGS(vap->va_dataprotect_class);
+	} else if (dcp != NULL) {
+		attr.ca_recflags |= dcp->c_attr.ca_recflags & HAKIOS_DPCLASS_MASK;
+	}
+#endif
 
 	attr.ca_uid = vap->va_uid;
 	attr.ca_gid = vap->va_gid;
@@ -6814,7 +6863,9 @@ hfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	cp = VTOC(tvp);
 #if !CONFIG_PROTECT
 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
-		cp->c_hakios_dpclass = vap->va_dataprotect_class;       /* (the label asked for at creation: open_dprotected_np) */
+		if (vap->va_dataprotect_class > HAKIOS_DPCLASS_MOST) {
+			cp->c_hakios_dpclass = vap->va_dataprotect_class;       /* (too large for the record: kept here only) */
+		}
 		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
 	}
 #endif
