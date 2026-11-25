@@ -4510,7 +4510,7 @@ int hfs_vnop_rename (struct vnop_rename_args *args) {
 /*
  * hakios: RENAME_SWAP of a directory, which HFS Plus does not have: three renames through a hidden name of the
  * source's own (the source to it, the target to the source's name, the source to the target's name). Not atomic, as
- * APFS's swap is: an interruption between the steps leaves ".hakios-swap-ID" behind, the source under it. PosterKit's
+ * APFS's swap is: an interruption between the steps leaves ".hakios-swap-ID-N" behind, the source under it. PosterKit's
  * temporary directory ("relocation failed: Operation not supported") and Foundation's replaceItemAtURL: for a directory
  * swap so on the HFS data volume. Two regular files go through exchangedata instead (vn_rename, kernel/patches 0007).
  */
@@ -4525,7 +4525,9 @@ hfs_hakios_swap_dirs(struct vnop_renamex_args *ap)
 	if (ap->a_fvp == ap->a_tvp) {
 		return 0;
 	}
-	snprintf(name, sizeof(name), ".hakios-swap-%u", VTOC(ap->a_fvp)->c_fileid);
+	static volatile SInt32 calls;
+
+	snprintf(name, sizeof(name), ".hakios-swap-%u-%d", VTOC(ap->a_fvp)->c_fileid, (int)OSIncrementAtomic(&calls));
 #ifdef CN_SECLUDE_RENAME
 	hidden.cn_flags &= ~CN_SECLUDE_RENAME;
 #endif
@@ -4541,7 +4543,7 @@ hfs_hakios_swap_dirs(struct vnop_renamex_args *ap)
 	step.a_fdvp = ap->a_fdvp; step.a_fvp = ap->a_fvp; step.a_fcnp = ap->a_fcnp;
 	step.a_tdvp = ap->a_fdvp; step.a_tvp = NULLVP; step.a_tcnp = &hidden;
 	if ((error = hfs_vnop_renamex(&step)) != 0) {
-		return error;
+		return ENOTSUP;
 	}
 	/* 2: the target to the source's name */
 	step.a_fdvp = ap->a_tdvp; step.a_fvp = ap->a_tvp; step.a_fcnp = ap->a_tcnp;
@@ -4566,8 +4568,9 @@ back1:
 	step.a_tdvp = ap->a_fdvp; step.a_tvp = NULLVP; step.a_tcnp = ap->a_fcnp;
 	if ((undo = hfs_vnop_renamex(&step)) != 0) {
 		printf("hfs: swap: the source left as %s (%d)\n", name, undo);
+		return error;
 	}
-	return error;
+	return ENOTSUP;         /* all undone: as before the swap was emulated, which callers know to fall back from */
 }
 
 int

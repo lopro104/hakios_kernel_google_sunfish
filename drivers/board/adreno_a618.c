@@ -3128,8 +3128,8 @@ gpu_speed_follow(__unused thread_call_param_t p0, __unused thread_call_param_t p
 			oob_clear(OOB_DCVS);
 			gpu_speed = want;
 		}
-		hakios_say("adreno: thermal: the processors held back %u of %u: the 3D core asked for %u MHz: %s\n", held, of,
-		    gpu_speeds[want].khz / 1000, ok ? "done" : "NO ANSWER");
+		hakios_say("adreno: thermal: the processors held back %u of %u: the 3D core asked for %u MHz: %s, measured %u Hz\n",
+		    held, of, gpu_speeds[want].khz / 1000, ok ? "done" : "NO ANSWER", measure_quietly(GPUCC_DEBUG_GX_GFX3D));
 	}
 	__atomic_store_n(&th_gpu_busy, 0, __ATOMIC_SEQ_CST);
 	if (gpu_kept) {
