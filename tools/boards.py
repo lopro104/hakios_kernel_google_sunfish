@@ -172,7 +172,8 @@ BOARD_SCHEMA = {
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+               'reboot_reason': ([int], False), 'reboot_cookie': ([int], False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -1276,6 +1277,11 @@ def platforms_text(socs, boards):
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
+        reason, cookie, spmi = loader.get('reboot_reason'), loader.get('reboot_cookie'), socs[name].get('spmi', {})
+        if reason and all(key in spmi for key in ('core', 'cnfg', 'channels')):
+            fields.append(f'.reboot = {{ .pmic = {reason[0]:#x}, .value = {reason[1]:#x}, .core = {spmi["core"]:#010x}, '
+                          f'.cnfg = {spmi["cnfg"]:#010x}, .channels = {spmi["channels"]:#010x}'
+                          + (f', .cookie_pa = {cookie[0]:#010x}, .cookie = {cookie[1]:#010x}' if cookie else '') + ' }')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'

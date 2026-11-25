@@ -284,6 +284,10 @@
 		//                              // step 3). Only the emulator's board goes without.
 		// log-other-cpu;               // keep notes in the log partition while a kernel starts on another core
 		// uefi-charger;                // the firmware has Qualcomm's charger protocols: the loader reads the battery
+		// reboot-reason = <0x0088f 4>; // `fastboot reboot' into the bootloader, not the active slot: SPMI slave << 16 |
+		//                              // register, and the byte (the stock kernel's `reboot bootloader' reason; the
+		//                              // Pixel 4a: the PM6150's SOFT_RB_SPARE = 2 << 1); needs spmi { } with channels
+		// reboot-cookie = <0x146aa65c 0x77665500>; // ... and the restart cookie: its IMEM address and value
 		//                              // through them and hands it to the kernel (feature "battery-uefi")
 	// };
 

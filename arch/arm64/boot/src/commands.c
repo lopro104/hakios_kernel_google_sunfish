@@ -1,4 +1,48 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+
+/*
+ * The reason a reset is for, as the stock kernel's `reboot bootloader' leaves it, when the board names it (loader {
+ * reboot-reason, reboot-cookie }): the bootloader, not the active slot -- without it a reset tried Android first
+ * (the Pixel 4a: SOFT_RB_SPARE of the PM6150's power-on block, slave 0 0x88f = 2 << 1, and the IMEM cookie
+ * 0x77665500). The byte goes through the PMIC arbiter's channel of the APID that maps the register's peripheral and
+ * that this execution environment (0) owns, as the downstream spmi-pmic-arb.c writes on version 5; nothing else is
+ * written. After the 16.5 loader's reset_to_bootloader().
+ */
+static void
+reboot_reason(void)
+{
+	const typeof(PLAT->reboot) *r = &PLAT->reboot;
+	uint32_t ppid = (r->pmic >> 16) << 8 | ((r->pmic & 0xffff) >> 8);
+	int apid = -1;
+
+	if (r->pmic == 0) {
+		return;
+	}
+	for (uint32_t i = 0; 0x900 + 4 * i < 0x1100; i++) {
+		uint32_t map = *(volatile uint32_t *)(uintptr_t)(r->core + 0x900 + 4 * i);
+
+		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (*(volatile uint32_t *)(uintptr_t)(r->cnfg + 0x700 + 4 * i) & 7) == 0) {
+			apid = (int)i;          /* (the last that fits, as the driver picks) */
+		}
+	}
+	if (apid >= 0) {
+		volatile uint32_t *ch = (volatile uint32_t *)(uintptr_t)(r->channels + 0x10000ULL * (uint32_t)apid);
+		uint32_t n;
+
+		ch[0x10 / 4] = r->value;
+		ch[0] = (r->pmic & 0xff) << 4;  /* EXT_WRITEL, one byte */
+		for (n = 0; n < 100000 && !(ch[0x08 / 4] & 1); n++) {
+			BS->stall(1);
+		}
+		print("reboot: the reason %s\n", n < 100000 && !(ch[0x08 / 4] & 0xe) ? "written" : "NOT written (the arbiter)");
+	} else {
+		print("reboot: no APID of this environment for PPID %x: the reason not written\n", ppid);
+	}
+	if (r->cookie_pa != 0) {
+		*(volatile uint32_t *)(uintptr_t)r->cookie_pa = r->cookie;
+	}
+	BS->stall(100000);
+}
 static void
 fb_command(char *cmd)
 {
@@ -329,6 +373,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
 			fb_reply("OKAY", "");
 			BS->stall(200000);
+			reboot_reason();
 			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 		} else {
 			fb_reply("FAIL", "unknown command");
