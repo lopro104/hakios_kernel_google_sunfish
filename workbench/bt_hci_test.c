@@ -154,6 +154,8 @@ vendor_events(void)
 	CHECK(bt_rewrite((uint8_t[]){ 4, 0xff, 0 }, 3, BT_Q_DEFAULT) == 0, "an empty one too");
 	CHECK(bt_rewrite(p, sizeof(p), BT_Q_DEFAULT & ~BT_Q_VENDOR_EVENTS) == sizeof(p), "without it: handed on");
 	CHECK(bt_rewrite(q, sizeof(q), BT_Q_DEFAULT) == sizeof(q) && memcmp(q, r, sizeof(q)) == 0, "HCI_Reset's answer: as it is");
+	CHECK(bt_rewrite((uint8_t[]){ 2, 0xdc, 0x2e, 1, 0, 0x55 }, 6, BT_Q_DEFAULT) == 0, "Qualcomm's debug log ACL (0x2edc): dropped");
+	CHECK(bt_rewrite((uint8_t[]){ 2, 0x03, 0x20, 1, 0, 0x55 }, 6, BT_Q_DEFAULT) == 6, "a connection's ACL: handed on");
 }
 
 /* Read Local Supported Commands: the LE commands and the reporting said, the rest as the controller has it */

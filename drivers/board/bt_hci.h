@@ -176,6 +176,12 @@ bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
 	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
 		return 0;
 	}
+	/* The controller's own diagnostic log, as ACL data on Qualcomm's debug handle (0x2edc: 0xedc, flags 2) -- which
+	 * Linux's hci_qca takes aside -- is no connection's: bluetoothd says "connection handle ... is invalid" for each (the
+	 * 16.5 port dropped it too, after which A2DP worked) */
+	if (n >= 5 && p[0] == BT_H4_ACL && ((p[1] | p[2] << 8) & 0xfff) == 0xedc && (quirks & BT_Q_VENDOR_EVENTS)) {
+		return 0;
+	}
 	/* Read Local Supported Commands (0x1002): 64 bytes of bits after the status */
 	if ((quirks & BT_Q_LE_COMMANDS) && n >= 7 + 64 && p[0] == BT_H4_EVENT && p[1] == 0x0e && p[2] >= 4 + 64 && p[4] == 0x02 &&
 	    p[5] == 0x10 && p[6] == 0) {

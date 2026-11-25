@@ -66,6 +66,7 @@ static uintptr_t pipe_context;
 static kern_channel_ring_t tx_ring, rx_ring;
 static kern_pbufpool_t tx_pool, rx_pool;
 static int bt_trace;
+static uint32_t acl_in, acl_out;         /* ACL data packets from and to the controller (bt_trace=2 says) */
 static uint32_t vsc_opsub;            /* bt_vsc=: opcode << 8 | sub-command */
 static unsigned vsc_length;
 static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
@@ -703,8 +704,10 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				}
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
-				if (bt_trace && to_controller[0] == 1 && (sent <= 120 ||
-				    (bt_trace >= 2 && (bt_opcode(to_controller, (unsigned)n) >> 10) == 0x08))) {
+				if (to_controller[0] == 2) {
+					acl_out++;
+				}
+				if (bt_trace && to_controller[0] == 1 && (sent <= 120 || bt_trace >= 2)) {
 					say("bt: %04x to the controller\n", bt_opcode(to_controller, (unsigned)n));
 				}
 			} else {
@@ -718,6 +721,14 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * command to stop it would wait behind them */
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
+			if (from_controller[0] == 2) {
+				acl_in++;
+				if (bt_trace >= 2 && (acl_in <= 20 || acl_in % 200 == 0)) {
+					/* (the handle and length only) */
+					say("bt: ACL in #%u handle %#x, %d bytes; %u out so far\n", acl_in,
+					    (from_controller[1] | from_controller[2] << 8) & 0xfff, length, acl_out);
+				}
+			}
 			/* bt_trace=1: a Command Complete's opcode and status, a Command Status's, an event's code; nothing else of it */
 			if (bt_trace >= 2 && length >= 4 && from_controller[0] == 4 && from_controller[1] == 0x3e &&
 			    (from_controller[3] == 0x02 || from_controller[3] == 0x0d)) {
@@ -731,8 +742,10 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					say("bt: %u LE advertising reports heard so far\n", reports);
 				}
 			} else if (bt_trace && length >= 3 && from_controller[0] == 4 && (received <= 160 || (bt_trace >= 2 &&
-			    ((from_controller[1] == 0x0e && length >= 7 && from_controller[5] >> 2 == 0x08) ||
-			    (from_controller[1] == 0x0f && length >= 7 && from_controller[6] >> 2 == 0x08))))) {
+			    !(from_controller[1] == 0x0e && length >= 7 && from_controller[5] == 0x20 &&
+			    (from_controller[4] == 0x41 || from_controller[4] == 0x42)) && from_controller[1] != 0x13))) {
+				/* (bt_trace=2: every event but the LE reports above, the scan's own completes and Number Of Completed
+				 * Packets) */
 				const uint8_t *e = from_controller;
 
 				if (e[1] == 0x0e && length >= 7) {

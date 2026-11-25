@@ -218,12 +218,6 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
-			/* the audio server's plug-ins: ours and Apple's Bluetooth one (root26-darwin.sh puts both in /hal; the
-			 * image's own HAL directory has ours alone), for audio to Bluetooth headphones and speakers */
-			if (stat("/hakios/hal/BTAudioHALPlugin.driver", &fw_st) == 0) {
-				check(bind_dir("/hakios/hal", "/System/Library/Audio/Plug-Ins/HAL"),
-				    "our audio device and Apple's Bluetooth one on the HAL directory");
-			}
 		}
 		return;
 	}
@@ -2248,6 +2242,24 @@ configure_vnodes(void)
 	}
 }
 
+/*
+ * The audio server's plug-ins when the root is a system image of ours (/sbin/launchd.darwin; stage0dsu switched to it
+ * and this image is on /hakios): its HAL directory has ours alone -- the image's pruning left Apple's Bluetooth one out,
+ * and with it no audio goes to Bluetooth headphones or speakers ("no available xpc client connections" in bluetoothd).
+ * root26-darwin.sh puts both in this image's /hal; bound over the system's here, before launchd starts the audio server.
+ */
+static void
+system_image_hal(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/hal/BTAudioHALPlugin.driver", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/hakios/hal", "/System/Library/Audio/Plug-Ins/HAL"),
+	    "our audio device and Apple's Bluetooth one on the HAL directory");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2299,6 +2311,7 @@ main(int argc, char **argv, char **envp)
 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
 	/* daemons that do not run as root get the console as their standard error too */
 	chmod("/dev/console", 0666);
+	system_image_hal();
 	configure_inject();
 	configure_vnodes();
 	run_rc(in_image("/etc/rc"));
