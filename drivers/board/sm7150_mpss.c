@@ -5245,7 +5245,17 @@ ew_a80211_link_events(void)
 		/* Darwin 27, as UniXNU's verified order: the join's end first, then the name, the access point and the link */
 		ew_a80211_assoc_done(jn.connected && ew.up ? 1 : (g_join_result != 0 ? g_join_result : 2), aev);
 		ew_a80211_event(2, NULL, 0);
-		ew_a80211_event(3, NULL, 0);
+		{
+			/*
+			 * BSSID_CHANGED: Darwin 27's CoreWiFi drops it unless it is 28 bytes ("Unexpected event payload length for
+			 * APPLE80211_M_BSSID_CHANGED (expected=28, actual=0)"), and of them reads a 32-bit reason at 24 (CoreWiFi's
+			 * event handler); the access point's address first, as the event is about it
+			 */
+			uint8_t b[28] = { 0 };
+
+			memcpy(b, aev, 6);
+			ew_a80211_event(3, b, sizeof(b));
+		}
 		ew_a80211_event(4, z, 32);
 		return;
 	}
