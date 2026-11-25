@@ -4507,6 +4507,69 @@ int hfs_vnop_rename (struct vnop_rename_args *args) {
  * been locked.  By taking the rsrc fork vnodes up front we ensure that they 
  * cannot be recycled, and that the situation mentioned above cannot happen.
  */
+/*
+ * hakios: RENAME_SWAP of a directory, which HFS Plus does not have: three renames through a hidden name of the
+ * source's own (the source to it, the target to the source's name, the source to the target's name). Not atomic, as
+ * APFS's swap is: an interruption between the steps leaves ".hakios-swap-ID" behind, the source under it. PosterKit's
+ * temporary directory ("relocation failed: Operation not supported") and Foundation's replaceItemAtURL: for a directory
+ * swap so on the HFS data volume. Two regular files go through exchangedata instead (vn_rename, kernel/patches 0007).
+ */
+static int
+hfs_hakios_swap_dirs(struct vnop_renamex_args *ap)
+{
+	struct vnop_renamex_args step = *ap;
+	struct componentname hidden = *ap->a_fcnp;
+	char name[48];
+	int error, undo;
+
+	if (ap->a_fvp == ap->a_tvp) {
+		return 0;
+	}
+	snprintf(name, sizeof(name), ".hakios-swap-%u", VTOC(ap->a_fvp)->c_fileid);
+#ifdef CN_SECLUDE_RENAME
+	hidden.cn_flags &= ~CN_SECLUDE_RENAME;
+#endif
+	hidden.cn_pnbuf = name;
+	hidden.cn_pnlen = sizeof(name);
+	hidden.cn_nameptr = name;
+	hidden.cn_namelen = (int)strlen(name);
+	hidden.cn_hash = 0;
+	step.a_flags = 0;
+	step.a_vap = NULL;
+
+	/* 1: the source out of the way */
+	step.a_fdvp = ap->a_fdvp; step.a_fvp = ap->a_fvp; step.a_fcnp = ap->a_fcnp;
+	step.a_tdvp = ap->a_fdvp; step.a_tvp = NULLVP; step.a_tcnp = &hidden;
+	if ((error = hfs_vnop_renamex(&step)) != 0) {
+		return error;
+	}
+	/* 2: the target to the source's name */
+	step.a_fdvp = ap->a_tdvp; step.a_fvp = ap->a_tvp; step.a_fcnp = ap->a_tcnp;
+	step.a_tdvp = ap->a_fdvp; step.a_tvp = NULLVP; step.a_tcnp = ap->a_fcnp;
+	if ((error = hfs_vnop_renamex(&step)) != 0) {
+		goto back1;
+	}
+	/* 3: the source to the target's name */
+	step.a_fdvp = ap->a_fdvp; step.a_fvp = ap->a_fvp; step.a_fcnp = &hidden;
+	step.a_tdvp = ap->a_tdvp; step.a_tvp = NULLVP; step.a_tcnp = ap->a_tcnp;
+	if ((error = hfs_vnop_renamex(&step)) == 0) {
+		return 0;
+	}
+	/* undo 2, then 1 */
+	step.a_fdvp = ap->a_fdvp; step.a_fvp = ap->a_tvp; step.a_fcnp = ap->a_fcnp;
+	step.a_tdvp = ap->a_tdvp; step.a_tvp = NULLVP; step.a_tcnp = ap->a_tcnp;
+	if ((undo = hfs_vnop_renamex(&step)) != 0) {
+		printf("hfs: swap: %s left under the source's name (%d)\n", ap->a_tcnp->cn_nameptr, undo);
+	}
+back1:
+	step.a_fdvp = ap->a_fdvp; step.a_fvp = ap->a_fvp; step.a_fcnp = &hidden;
+	step.a_tdvp = ap->a_fdvp; step.a_tvp = NULLVP; step.a_tcnp = ap->a_fcnp;
+	if ((undo = hfs_vnop_renamex(&step)) != 0) {
+		printf("hfs: swap: the source left as %s (%d)\n", name, undo);
+	}
+	return error;
+}
+
 int
 hfs_vnop_renamex(struct vnop_renamex_args *ap)
 {
@@ -4556,6 +4619,9 @@ hfs_vnop_renamex(struct vnop_renamex_args *ap)
 
 	hfsmp = VTOHFS(tdvp);
 	
+	if (ap->a_flags == VFS_RENAME_SWAP && tvp != NULLVP && (vnode_isdir(fvp) || vnode_isdir(tvp))) {
+		return hfs_hakios_swap_dirs(ap);
+	}
 	/* Check the flags first, so we can avoid grabbing locks if necessary */
 	if (ap->a_flags) {
 		/* These are the only flags we support for now */
