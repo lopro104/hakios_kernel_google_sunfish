@@ -148,7 +148,7 @@ ev(const char *format, ...)
 		va_start(copy, format);
 		vsnprintf(line, sizeof(line), format, copy);
 		va_end(copy);
-		hakios_say("mpss-ev: %s\n", line);
+		hakios_say("mpss-ev: %llu ms %s\n", (unsigned long long)(mach_absolute_time() / 19200), line);   /* (19.2 MHz: ms since boot) */
 	}
 	va_list arguments;
 	size_t room = sizeof(g_events) - g_events_length;
@@ -5203,6 +5203,7 @@ static bool g_assoc_modern;
 static void
 ew_a80211_assoc_done(uint32_t result, const uint8_t *bssid)
 {
+	ev("A80211: join result %u posted to wifid", result);
 	if (g_assoc_modern) {
 		uint8_t *e = kalloc_data(540, Z_WAITOK | Z_ZERO);
 
@@ -6635,6 +6636,16 @@ wlan_station_loop(void)
 		for (unsigned att = 0; att < 4 && !found && !g_wlan_crashed && !g_modem_crashed; att++) {
 			if (att > 0 && g_ujoin_pending && !g_ujoin_valid) {
 				break;          /* a join Settings asked for came while this one (the stored network) went on: that one first */
+			}
+			/*
+			 * A join asked for in Settings, its network already heard by the scans before (they run every 30 s): joined
+			 * at once. A scan of all 38 channels first took ~6 s; wifid gave up on the join at 12 s ("failed to connect",
+			 * and the network's auto-join off) while the link came up at 16 s (the Pixel 4a, 2026-11-25).
+			 */
+			if (att == 0 && g_ujoin_valid && wp.nbss > 0 && wp.scan_setup && jn_read_conf() && jn_pick()) {
+				ev("JOIN: the network asked for is in the last scan: joined without scanning again");
+				found = true;
+				break;
 			}
 			wp_scan();
 			wp_fault_check("scan");
