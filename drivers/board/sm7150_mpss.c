@@ -4097,6 +4097,12 @@ ujoin_pmk(const uint8_t *pass, size_t plen, const uint8_t *ssid, size_t slen, ui
 	}
 }
 
+/* no stored network (/fw/wlan/net.conf): the loop below does not look for one every 5 s, only now and then and when asked */
+static bool g_no_conf;
+static volatile uint32_t g_scan_req;
+static uint64_t g_last_scan_us;
+static void ew_a80211_event(uint32_t code, const void *payload, size_t plen);
+
 static bool
 jn_read_conf(void)
 {
@@ -4115,9 +4121,13 @@ jn_read_conf(void)
 	err = tftp_file("/hakios/fw/wlan/net.conf", 0, NULL, 0, &size);
 
 	if (err != 0 || size < 70 || size >= (off_t)sizeof(buf)) {
-		ev("JOIN: no usable /fw/wlan/net.conf (error %d, %lld bytes)", err, (long long)size);
+		if (!g_no_conf) {
+			ev("JOIN: no usable /fw/wlan/net.conf (error %d, %lld bytes)", err, (long long)size);
+		}
+		g_no_conf = true;
 		return false;
 	}
+	g_no_conf = false;
 	if (tftp_file("/hakios/fw/wlan/net.conf", 0, buf, (int)size, NULL) != 0) {
 		return false;
 	}
@@ -5090,8 +5100,6 @@ struct sweet_a80211req {
  * (the cache would otherwise keep them for ever) once they were missed in three scans in a row, keeping the one we are connected to,
  * and jn.bss is found again.
  */
-static volatile uint32_t g_scan_req;
-static uint64_t g_last_scan_us;
 /* protects wp.bss against the pruning in the service thread while the Apple80211 ioctls read it (allocated in ew_if_create) */
 static lck_mtx_t *g_bss_lock;
 #define BSS_LOCK()      do { if (g_bss_lock != NULL) { lck_mtx_lock(g_bss_lock); } } while (0)
@@ -5554,8 +5562,8 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 				ev("A80211: scan request #%u (%u networks cached)", nscan, wp.nbss);
 			}
 			err = 0;
-			if (up && nt_us() - g_last_scan_us >= 20000000ull) {
-				g_scan_req = 1;                         /* the service loop scans and then posts SCAN_DONE */
+			if (nt_us() - g_last_scan_us >= 20000000ull && (up || g_wlan_thread_running)) {
+				g_scan_req = 1;                         /* the service loop scans and then posts SCAN_DONE (connected or not) */
 			} else {
 				ew_a80211_event(10, NULL, 0);           /* the cache is fresh enough (or there is no service loop to scan for us) */
 			}
@@ -6633,7 +6641,16 @@ wlan_station_loop(void)
 			if (!wp.scan_done) {
 				break;
 			}
+			if (g_scan_req != 0) {
+				/* (wifid asked for this one while not connected: its answer is this scan) */
+				g_scan_req = 0;
+				g_last_scan_us = nt_us();
+				ew_a80211_event(10, NULL, 0);
+			}
 			found = jn_read_conf() && jn_pick();
+			if (!found && g_no_conf && !g_ujoin_valid) {
+				break;          /* nothing to look for: one scan a round is the list Settings shows */
+			}
 		}
 		if (!found || !jn_join()) {
 			ev("EW: no connection (found %u): trying again in 5 s", found);
@@ -6648,7 +6665,10 @@ wlan_station_loop(void)
 				jn_cleanup();
 			}
 			/* (a join asked for in Settings ends the wait: wifid gives a join some seconds, and it came during this attempt) */
-			for (unsigned t = 0; t < 5000 && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending; t += 10) {
+			/* (5 s while there is a network to look for; 30 s without one, or until wifid asks for a scan: the radio
+			 * left its channel for a scan every 5 s for good -- 72 in 6 minutes -- with nothing to join) */
+			for (unsigned t = 0, wait = g_no_conf && !g_ujoin_valid ? 30000 : 5000;
+			    t < wait && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending && !g_scan_req; t += 10) {
 				wp_poll();
 				sleep_ms(10);
 			}
