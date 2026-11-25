@@ -738,6 +738,60 @@ wait_segment(uint32_t number)
 	return false;
 }
 
+/*
+ * 3,000,000 baud (board speed-index 14; what A2DP needs: 115200 carries about 11 KB/s), as the 16.5 port and btqca do
+ * it: the controller told by the vendor command 0xfc48 (index 14), at the old speed; then the serial engine's source
+ * made 96 MHz (GPLL0 300 MHz x 8/25) and the divider 1 at the sampling that answered; a Read Local Version at the new
+ * speed is the proof. The NVM sent next is given the same index (it would otherwise put the controller back at its own
+ * after the reset). CTS/RTS keeps a full receive FIFO from losing bytes. false: no answer at the new speed.
+ */
+static unsigned link_sampling = 32;
+static uint8_t link_speed_index;        /* 0: 115200 */
+
+static bool
+speed_up(void)
+{
+	static const uint8_t set_speed[] = { 1, 0x48, 0xfc, 1, 14 }, version[] = { 1, 1, 0x10, 0 };
+	uint8_t event[258];
+	int length;
+
+	hakios_say("bt-uart: raising the link to 3,000,000 baud\n");
+	if (!transmit(set_speed, sizeof(set_speed))) {
+		return false;
+	}
+	bt_wait_us(10000);
+	uart_stop_rx();
+	wr(RCG(8), 8);
+	wr(RCG(12), (~(25u - 8)) & 0xffff);
+	wr(RCG(16), (~25u) & 0xffff);
+	wr(RCG(4), 1 | (6 << 8) | (2 << 12));
+	wr(RCG(0), rd(RCG(0)) | 1);
+	if (!wait_clear(RCG(0), 1, 500)) {
+		hakios_say("bt-uart: RCG update to 96 MHz timed out\n");
+		return false;
+	}
+	wr(SE(0x48), ((96000000 / (3000000 * link_sampling)) << 4) | 1);
+	wr(SE(0x4c), ((96000000 / (3000000 * link_sampling)) << 4) | 1);
+	wr(SE(0x630), START);
+	bt_wait_us(50000);
+	/* (what the controller said about the change, if anything, thrown away) */
+	while ((length = receive_event(event, now_us() + 20000, false)) > 0) {
+	}
+	uart_stop_rx();
+	wr(SE(0x630), START);
+	if (!transmit(version, sizeof(version))) {
+		return false;
+	}
+	length = receive_event(event, now_us() + 500000, true);
+	if (length < 7 || event[1] != 0x0e || event[4] != 0x01 || event[5] != 0x10 || event[6] != 0) {
+		hakios_say("bt-uart: no answer at 3,000,000 baud\n");
+		return false;
+	}
+	link_speed_index = 14;
+	hakios_say("bt-uart: the link runs at 3,000,000 baud\n");
+	return true;
+}
+
 /* The phone's own Bluetooth address (the loader's /chosen/hakios-bluetooth-address: its bootloader's), written order */
 static bool
 phone_address(uint8_t address[6])
@@ -790,9 +844,9 @@ download(const char *name)
 		}
 		memcpy(copy, data, (size_t)size);
 		if (W->nvm_baud_byte) {
-			changed = bt_qca_nvm_transport(copy, (uint32_t)size, W->nvm_baud_byte);
-			hakios_say("bt-uart: /%s/%s: %u HCI transport record(s) set to 115200 baud, without in-band sleep\n",
-			    directory, name, changed);
+			changed = bt_qca_nvm_transport_at(copy, (uint32_t)size, W->nvm_baud_byte, link_speed_index);
+			hakios_say("bt-uart: /%s/%s: %u HCI transport record(s) set to %s baud, without in-band sleep\n",
+			    directory, name, changed, link_speed_index == 14 ? "3,000,000" : "115200");
 			if (changed == 0) {
 				return false;
 			}
@@ -986,13 +1040,15 @@ static void
 bt_thread(__unused void *arg, __unused wait_result_t result)
 {
 	const struct hakios_board *b = hakios_board();
-	int mode = 0, fw = 1;
+	int mode = 0, fw = 1, fast = 1;
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
 	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
 
 	PE_parse_boot_argn("bt", &mode, sizeof(mode));
 	/* bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names */
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
+	/* bt_speed=0: the link stays at 115200 even where the board raises it (speed-index) */
+	PE_parse_boot_argn("bt_speed", &fast, sizeof(fast));
 	/* bt_delay=SECONDS: wait that long first (a WCN3990 answers only once the modem runs: the 16.5 port started at
 	 * 30 s) */
 	{
@@ -1027,6 +1083,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	{
 		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
 		bool answered = false;
+		unsigned used = 0;
 
 		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
 		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
@@ -1044,13 +1101,18 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			hakios_say("bt-uart: sending HCI_Reset\n");
 			answered = transmit(reset, sizeof(reset)) && wait_event(false);
 			uart_state(answered ? "answered" : "no answer");
+			used = w;
 		}
+		link_sampling = ways[used].sampling;
 		if (!answered) {
 			goto failed;
 		}
 	}
 	hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
 	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+		goto failed;
+	}
+	if (mode == 2 && W->rampatch != NULL && fw && W->speed_index == 14 && fast && !speed_up()) {
 		goto failed;
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {

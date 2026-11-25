@@ -110,7 +110,7 @@ bt_qca_identify(const uint8_t *data, uint32_t size)
 /* The tags of the NVM records in NVM[AT..END) (each: tag, length, 8 reserved bytes, data): tag 17 changed as
  * bt_qca_nvm_transport() says. How many tag 17 records were changed. */
 static inline unsigned
-bt_qca_nvm_tags(uint8_t *nvm, uint32_t at, uint32_t end, unsigned baud_byte)
+bt_qca_nvm_tags(uint8_t *nvm, uint32_t at, uint32_t end, unsigned baud_byte, uint8_t speed)
 {
 	unsigned changed = 0;
 
@@ -122,7 +122,7 @@ bt_qca_nvm_tags(uint8_t *nvm, uint32_t at, uint32_t end, unsigned baud_byte)
 		}
 		if (tag == 17 && length > baud_byte) {
 			nvm[at + 12] &= (uint8_t)~0x80;         /* in-band sleep off */
-			nvm[at + 12 + baud_byte] = 0;           /* QCA_BAUDRATE_115200 */
+			nvm[at + 12 + baud_byte] = speed;       /* QCA's speed index: 0 115200, 14 3000000 */
 			changed++;
 		}
 		at += 12 + length;
@@ -137,7 +137,7 @@ bt_qca_nvm_tags(uint8_t *nvm, uint32_t at, uint32_t end, unsigned baud_byte)
  * records were changed: 0, the file left as it was (no such tag, or not an NVM).
  */
 static inline unsigned
-bt_qca_nvm_transport(uint8_t *nvm, uint32_t size, unsigned baud_byte)
+bt_qca_nvm_transport_at(uint8_t *nvm, uint32_t size, unsigned baud_byte, uint8_t speed)
 {
 	uint32_t length;
 	unsigned changed = 0;
@@ -150,7 +150,7 @@ bt_qca_nvm_transport(uint8_t *nvm, uint32_t size, unsigned baud_byte)
 		return 0;
 	}
 	if (nvm[0] == 2) {
-		return bt_qca_nvm_tags(nvm, 4, 4 + length, baud_byte);
+		return bt_qca_nvm_tags(nvm, 4, 4 + length, baud_byte, speed);
 	}
 	for (uint32_t at = 4; nvm[0] == 4 && at + 4 <= 4 + length;) {
 		uint32_t inner = bt_qca_le32(nvm + at) >> 8;
@@ -159,11 +159,18 @@ bt_qca_nvm_transport(uint8_t *nvm, uint32_t size, unsigned baud_byte)
 			break;
 		}
 		if (nvm[at] == 2) {
-			changed += bt_qca_nvm_tags(nvm, at + 4, at + 4 + inner, baud_byte);
+			changed += bt_qca_nvm_tags(nvm, at + 4, at + 4 + inner, baud_byte, speed);
 		}
 		at += 4 + inner;
 	}
 	return changed;
+}
+
+/* ... at 115200 */
+static inline unsigned
+bt_qca_nvm_transport(uint8_t *nvm, uint32_t size, unsigned baud_byte)
+{
+	return bt_qca_nvm_transport_at(nvm, size, baud_byte, 0);
 }
 
 /* Tag 2 (BD_ADDR, six bytes, least significant first) of each NVM record in NVM[AT..END) set to ADDRESS (written

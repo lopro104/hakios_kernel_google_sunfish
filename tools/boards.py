@@ -149,7 +149,7 @@ BOARD_SCHEMA = {
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
                   'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, False),
                   'sw_ctrl': (int, False), 'supplies': ([str], False), 'supply_mv': ([int], False), 'rf_clock': (str, False),
-                  'power': (str, False), 'tlmm': (int, False), 'nvm_baud_byte': (int, False),
+                  'power': (str, False), 'tlmm': (int, False), 'nvm_baud_byte': (int, False), 'speed_index': (int, False),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
@@ -579,6 +579,9 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
     if 'tlmm' in bt and (not 0 < bt['tlmm'] <= 0xffffffff or bt['tlmm'] & 0xfffff):
         problems.add(where, 'tlmm is the base of the TLMM tile the UART\'s pins are in (a whole megabyte)')
+    if bt.get('speed_index', 0) not in (0, 14) or ('speed_index' in bt and 'nvm_baud_byte' not in bt):
+        problems.add(where, 'speed_index is 14 (3,000,000 baud, the one rate the driver raises to) and needs nvm_baud_byte: the '
+                     'NVM is told the same speed')
     if bt.get('nvm_baud_byte', 1) not in (1, 2):
         problems.add(where, 'nvm_baud_byte is the byte of the NVM\'s tag 17 that holds the UART speed: 2 before the WCN3991, 1 from it')
     if 'enable_ppid' in bt and (not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88):
@@ -1110,7 +1113,7 @@ def table_text(socs, boards):
         if bt:
             out.append('\t\t.bluetooth = {')
             for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl',
-                        'tlmm', 'nvm_baud_byte'):
+                        'tlmm', 'nvm_baud_byte', 'speed_index'):
                 if key in bt:
                     out.append(f'\t\t\t.{key} = {bt[key]:#x},')
             if bt.get('power') == 'pulses':

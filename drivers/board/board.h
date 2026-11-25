@@ -302,6 +302,8 @@ struct hakios_board {
 		uint8_t nvm_baud_byte;          /* the byte of the NVM's tag 17 with the UART speed (2 before the WCN3991, 1 from
 		                                 * it): set to 115200 and the in-band sleep bit cleared; 0: the NVM as it is */
 		uint32_t tlmm;                  /* the TLMM tile the UART's pins are in; 0: pins { }'s */
+		uint8_t speed_index;            /* QCA speed index the link is raised to before the firmware (14: 3,000,000 baud from
+		                                 * a 96 MHz source); 0: it stays at 115200 */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];

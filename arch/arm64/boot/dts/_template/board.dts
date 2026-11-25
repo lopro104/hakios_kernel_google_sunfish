@@ -333,6 +333,9 @@
 		// nvm-baud-byte = <2>;            // the NVM's tag 17 has in-band sleep or a faster UART on: the byte with
 		//                                 // its speed (2 before the WCN3991, 1 from it); both are turned off
 		//                                 // (115200) in what is sent. Left out: the NVM is sent as it is
+		// speed-index = <14>;             // the link raised to 3,000,000 baud (QCA command 0xfc48, the serial engine's
+		//                                 // clock 96 MHz) before the firmware, and the NVM told so: what audio needs.
+		//                                 // Needs nvm-baud-byte. Left out: 115200 (bt_speed=0 keeps 115200 too)
 		// firmware = "fw-bt";          // the small image's directory with the controller's firmware (default fw)
 		// rampatch = "msbtfw11.mbn";   // the patch to its ROM, from the phone's own vendor/firmware (bt_fw=0: not sent)
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
