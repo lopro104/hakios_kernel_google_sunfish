@@ -31,6 +31,7 @@
 
 #define BT_QCA_SEGMENT          243u    /* the most a segment carries */
 #define BT_QCA_TLV_REQUEST      0x1e    /* the sub-command of 0xfc00 that carries a segment */
+#define BT_QCA_TLV_ANSWER_WCN3990 0x04    /* the response type a WCN3990's answer to a segment has */
 #define BT_QCA_OPCODE           0xfc00u /* EDL: Qualcomm's vendor command */
 #define BT_QCA_COMMAND_MOST     (4 + 2 + BT_QCA_SEGMENT)        /* a segment's H4 command, whole */
 
@@ -212,8 +213,11 @@ bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
 static inline int
 bt_qca_segment_answer(const uint8_t *event, unsigned n)
 {
-	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 && event[4] == BT_QCA_TLV_REQUEST) {
-		return event[5] == 0 ? 1 : -1;          /* a vendor event: response to a request, of the TLV request */
+	/* a vendor event: response to a request, of the TLV request -- or of type 4, which a WCN3990 gives (the Pixel 4a:
+	 * ff 03 00 04 00 for each answered segment of its rampatch, as the 16.5 port took it) */
+	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 &&
+	    (event[4] == BT_QCA_TLV_REQUEST || event[4] == BT_QCA_TLV_ANSWER_WCN3990)) {
+		return event[5] == 0 ? 1 : -1;
 	}
 	if (n >= 7 && event[0] == 4 && event[1] == 0x0e && event[2] >= 4 && event[4] == (uint8_t)BT_QCA_OPCODE &&
 	    event[5] == (uint8_t)(BT_QCA_OPCODE >> 8)) {

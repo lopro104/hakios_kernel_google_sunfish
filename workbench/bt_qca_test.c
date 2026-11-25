@@ -119,6 +119,11 @@ answered(void)
 static void
 answers(void)
 {
+	static const uint8_t wcn3990[] = { 4, 0xff, 3, 0, 4, 0 }, wcn3990_refused[] = { 4, 0xff, 3, 0, 4, 9 };
+
+	CHECK(bt_qca_segment_answer(wcn3990, sizeof(wcn3990)) == 1, "a WCN3990's answer (type 4)");
+	CHECK(bt_qca_segment_answer(wcn3990_refused, sizeof(wcn3990_refused)) == -1, "a WCN3990's refusal");
+
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x00 }, 6) == 1, "the vendor event, status 0");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x05 }, 6) == -1, "the vendor event, an error");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 4, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "a Command Complete, status 0");

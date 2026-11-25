@@ -730,6 +730,8 @@ wait_segment(uint32_t number)
 			}
 			return answer > 0;
 		}
+		hakios_say("bt-uart: segment %u: passed over an event %02x %02x %02x %02x %02x %02x\n", number, event[0], event[1],
+		    event[2], length > 3 ? event[3] : 0, length > 4 ? event[4] : 0, length > 5 ? event[5] : 0);
 	}
 	hakios_say("bt-uart: segment %u: no answer within 2 s\n", number);
 	return false;
