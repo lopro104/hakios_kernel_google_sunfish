@@ -189,6 +189,14 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# The audio server's plug-ins once the system image is the root (init binds this over its HAL directory): ours, as the
+# image links it, and Apple's Bluetooth one (BTAudioHALPlugin), which the image's pruning left out -- without it audio
+# cannot go to Bluetooth headphones or speakers (bt=2)
+mkdir -p "$T/hal"
+ln -sfn /hakios/lib/HakiosAudio.driver "$T/hal/HakiosAudio.driver"
+if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ]; then
+	cp -R "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" "$T/hal/"
+fi
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
 if [ -f "$OBJ/HakiosMetal" ]; then

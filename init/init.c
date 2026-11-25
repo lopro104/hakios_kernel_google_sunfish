@@ -218,6 +218,12 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+			/* the audio server's plug-ins: ours and Apple's Bluetooth one (root26-darwin.sh puts both in /hal; the
+			 * image's own HAL directory has ours alone), for audio to Bluetooth headphones and speakers */
+			if (stat("/hakios/hal/BTAudioHALPlugin.driver", &fw_st) == 0) {
+				check(bind_dir("/hakios/hal", "/System/Library/Audio/Plug-Ins/HAL"),
+				    "our audio device and Apple's Bluetooth one on the HAL directory");
+			}
 		}
 		return;
 	}
