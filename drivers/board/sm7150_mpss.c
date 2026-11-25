@@ -5555,6 +5555,17 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			err = 0;
 		}
 		break;
+	case 552:                                               /* DEVICE_TYPE_IN_DHCP_ALLOW: none (0) */
+		/*
+		 * wifid reads it in its link-up handling (WFMacRandomisation, __WiFiDeviceProcessLinkEvent); refused
+		 * (-3903) it never went on to look whether en0 became routable, gave the join up after 120 s ("failed to
+		 * become routable interface"), and so never kept the network: its password asked again after every boot
+		 */
+		if (!set) {
+			rq->req_val = 0;
+			err = 0;
+		}
+		break;
 	case 43:                                                /* DRIVER_VERSION / HARDWARE_VERSION: 256 bytes, a C string from offset 0 */
 	case 44: {
 		char out[256] = { 0 };
