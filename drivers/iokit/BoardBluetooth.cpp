@@ -83,8 +83,7 @@ board_bt_publish(void)
 	}
 	made->registerService();
 	published = made;
-	IOLog("bt: service \"bluetooth\" registered (address %02x:%02x:%02x:%02x:%02x:%02x, transport H4BC)\n", address[0], address[1],
-	    address[2], address[3], address[4], address[5]);
+	IOLog("bt: service \"bluetooth\" registered (the loader's address, not logged; transport H4BC)\n");
 	return 0;
 }
 
