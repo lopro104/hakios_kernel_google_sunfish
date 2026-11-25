@@ -64,6 +64,9 @@ pac_strip "$OBJ/var_store_guard"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# files from the computer into the Files app's "On My iPhone" at boot (components/files/drop.c; DROP=DIR below)
+$DYN -o "$OBJ/hakios-drop" "$RN/../components/files/drop.c"
+pac_strip "$OBJ/hakios-drop"
 # BlueTool's boot contract answered for the controller the kernel has started (components/bluetooth/bluetool.c, bt=2)
 $DYN -fblocks -framework CoreFoundation -framework IOKit -o "$OBJ/hakios-bluetool" "$RN/../components/bluetooth/bluetool.c"
 pac_strip "$OBJ/hakios-bluetool"
@@ -87,6 +90,13 @@ cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/hakios-bluetool" "$T/bin/hakios-bluetool"
+cp "$OBJ/hakios-drop" "$T/bin/hakios-drop"
+# DROP=DIR: that directory's files go to "On My iPhone" (rc.jobs: /hakios/bin/hakios-drop &). Yours, not the repository's.
+if [ -n "${DROP:-}" ] && [ -d "$DROP" ]; then
+	mkdir -p "$T/share/drop"
+	cp "$DROP"/* "$T/share/drop/" 2>/dev/null || true
+	echo "  drop: $(ls "$T/share/drop" | wc -l) file(s) for On My iPhone"
+fi
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
