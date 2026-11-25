@@ -1052,9 +1052,12 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	/* bt_delay=SECONDS: wait that long first (a WCN3990 answers only once the modem runs: the 16.5 port started at
 	 * 30 s) */
 	{
-		int delay = 0;
+		/* (60 s by default for a controller woken by pulses: poked before the modem runs, the Pixel 4a's WCN3990
+		 * stayed stuck -- CTS held, no answer -- even 130 s after boot, while at 60 s it answers at once) */
+		int delay = W->power_pulses ? 60 : 0;
 
-		if (PE_parse_boot_argn("bt_delay", &delay, sizeof(delay)) && delay > 0 && delay <= 600) {
+		(void)PE_parse_boot_argn("bt_delay", &delay, sizeof(delay));
+		if (delay > 0 && delay <= 600) {
 			hakios_say("bt-uart: waiting %d s first (bt_delay)\n", delay);
 			sleep_ms((uint32_t)delay * 1000);
 		}
@@ -1085,7 +1088,17 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		bool answered = false;
 		unsigned used = 0;
 
+		/* A controller woken by pulses (a WCN3990) answers only once the modem runs, a minute or so after boot: the
+		 * four ways again every 10 s, for two minutes -- bt_delay= is not needed (it still waits first if given) */
+		unsigned rounds = W->power_pulses ? 13 : 1;
+
 		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
+		for (unsigned round = 0; round < rounds && !answered; round++) {
+		if (round > 0) {
+			uart_stop_rx();
+			hakios_say("bt-uart: no answer yet: again in 10 s (%u of %u)\n", round + 1, rounds);
+			sleep_ms(10000);
+		}
 		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
 			if (w > 0) {
 				uart_stop_rx();
@@ -1096,12 +1109,15 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			uart_state("after setup");
 			uart_loopback();
 			if (W->power_pulses && !power_pulses(ways[w].sampling)) {
-				goto failed;
+				/* (a controller not up yet holds CTS and the pulse does not go out: no answer this way, not a failure) */
+				uart_state("pulse not sent");
+				continue;
 			}
 			hakios_say("bt-uart: sending HCI_Reset\n");
 			answered = transmit(reset, sizeof(reset)) && wait_event(false);
 			uart_state(answered ? "answered" : "no answer");
 			used = w;
+		}
 		}
 		link_sampling = ways[used].sampling;
 		if (!answered) {
