@@ -770,6 +770,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
  * A loader that watches from another core also listens to the host, and passes on a request to
  * end the run ("bench stop") by setting loader_live.stop. Look once a second.
  */
+extern int sync_internal(void);         /* bsd/vfs/vfs_syscalls.c */
 static thread_call_t loader_stop_call;
 
 static void
@@ -781,6 +782,19 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
+		}
+		/*
+		 * The volumes' writes to the flash first: a reset after this run otherwise lost what had not reached the
+		 * disk yet -- a 234 MB application copied in over SSH minutes before, and every answer to a system prompt
+		 * (Wallet asked again after each run) on the Pixel 4a's HFS /private/var. XNU's in-kernel sync, bounded.
+		 */
+		{
+			static const char syncing[] = "--- the volumes synced first ---\n";
+
+			(void)sync_internal();
+			for (const char *c = syncing; *c; c++) {
+				loader_log_putc(*c);
+			}
 		}
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
