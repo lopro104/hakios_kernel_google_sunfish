@@ -161,6 +161,15 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
  * panel is worked out from the four of the picture around where it falls (bilinear).
  */
 static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+/*
+ * Boot-arg fb_same=1: whether a frame shown differs from the one before at all, for the 5-second report: every 8th row
+ * of the bottom layer's surface hashed (rows that differ found, not columns), the frames alike counted, and the rows
+ * that changed between the first and last that did. The screen redrew ~47 times a second for hours on an untouched
+ * lock screen (2026-11-25): what changes there, if anything.
+ */
+static TUNABLE(uint32_t, gSame, "fb_same", 0);
+#define SAME_STEP       8
+#define SAME_ROWS       512
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
 /*
@@ -466,6 +475,9 @@ public:
 	uint64_t        fBeat;                  /* the beat the last frame was shown on */
 	uint64_t        fReady;                 /* when the last frame was ready to be shown */
 	uint32_t        fStatOnBeat;            /* frames that waited for a refresh, and for how long together */
+	uint64_t        fSameRow[SAME_ROWS];    /* fb_same: the hash of every 8th row of the bottom layer last shown */
+	uint32_t        fSameRows;              /* ... how many of them are kept */
+	uint32_t        fStatSame, fStatSameRows, fStatSameLo, fStatSameHi;
 	uint64_t        fStatBeatWait;
 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
@@ -509,6 +521,7 @@ public:
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+	void compareRows(MiniIOSurface * s);
 	bool drawYUV(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	void drawShare(const struct RowJob * job, unsigned share, uint32_t * blendRow);
@@ -1422,6 +1435,49 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 	return true;
 }
 
+/* fb_same=1: the bottom layer's rows (every SAME_STEP-th) against the frame before's */
+void
+IOMobileFramebuffer::compareRows(MiniIOSurface * s)
+{
+	const uint8_t * base = s->pixels();
+	uint32_t rows = s->info.height / SAME_STEP, width = s->info.width, changed = 0, lo = UINT32_MAX, hi = 0;
+
+	if (base == NULL || rows == 0 || s->info.bytesPerElement != 4 || !s->holds((uint64_t) (rows - 1) * SAME_STEP * s->info.bytesPerRow, (uint64_t) width * 4)) {
+		return;
+	}
+	if (rows > SAME_ROWS) {
+		rows = SAME_ROWS;
+	}
+	for (uint32_t r = 0; r < rows; r++) {
+		const uint32_t * p = (const uint32_t *) (base + (size_t) r * SAME_STEP * s->info.bytesPerRow);
+		uint64_t h = 1469598103934665603ull;
+
+		for (uint32_t x = 0; x < width; x++) {
+			h = (h ^ p[x]) * 1099511628211ull;
+		}
+		if (r >= fSameRows || h != fSameRow[r]) {
+			changed++;
+			lo = r < lo ? r : lo;
+			hi = r;
+		}
+		fSameRow[r] = h;
+	}
+	if (rows != fSameRows) {
+		fSameRows = rows;
+		return;
+	}
+	if (changed == 0) {
+		fStatSame++;
+		return;
+	}
+	if (fStatSameRows == 0) {
+		fStatSameLo = UINT32_MAX;
+	}
+	fStatSameRows += changed;
+	fStatSameLo = lo * SAME_STEP < fStatSameLo ? lo * SAME_STEP : fStatSameLo;
+	fStatSameHi = hi * SAME_STEP > fStatSameHi ? hi * SAME_STEP : fStatSameHi;
+}
+
 /*
  * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
  * panel may be of another size, and the layer itself may be scaled: both are done in one
@@ -1890,6 +1946,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			if (gSame && layer == 0) {
+				compareRows(s);
+			}
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			if (layer == 0) {
@@ -1961,6 +2020,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatHeld, fStatLost, fStatSwapsLate);
 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
 		    fStatStale, fStatStaleShown);
+		if (gSame) {
+			IOLog("MiniIOMobileFramebuffer: fb_same: %u of %u frames the same as the one before; the others changed %u sampled rows "
+			    "in all, within surface rows %u to %u\n", fStatSame, fStatFrames, fStatSameRows,
+			    fStatSameLo == UINT32_MAX ? 0 : fStatSameLo, fStatSameHi);
+			fStatSame = fStatSameRows = fStatSameHi = 0;
+			fStatSameLo = UINT32_MAX;
+		}
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
 			    surfaces[0]->sid, surfaces[0]->drawn);
