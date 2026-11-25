@@ -131,7 +131,7 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 	 * A vendor command: done. Its answer has what the command's parser in bluetoothd reads after the status, zeros:
 	 * 0xfd1b (calibration) 64 bytes, the first 0x51; 0xfce2 (a family) by its sub-command -- 0x15 and 0x36 (antennas) 16,
 	 * 0x0d (profiling statistics, parsed as four 16-bit numbers: bluetoothd aborts with fewer) 8, 0x2d 4, 0x05 and 0x0a 1;
-	 * 0xfd48 1; every other none. More than a parser reads is not harmless: 0xfce9's stalled the initialisation.
+	 * 0xfd48 1; 0xfdda (Read Proprietary Local Features) 4; 0xfce2 0x2c and 0x13 2, the sub-command first; 0xfe2c 1, the sub-command; every other none. More than a parser reads is not harmless: 0xfce9's stalled the initialisation.
 	 * (Write_BD_ADDR, 0xfc01, is among them: the controller keeps the address it has.)
 	 */
 	{
@@ -144,8 +144,19 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 			first = 0x51;
 		} else if (op == 0xfce2) {
 			data = sub == 0x15 || sub == 0x36 ? 16 : sub == 0x0d ? 8 : sub == 0x2d ? 4 : sub == 0x05 || sub == 0x0a ? 1 : 0;
+			if (sub == 0x2c || sub == 0x13) {
+				/* SET_EXT_SCAN_LIMITS, COUNTRY_CODE_SELECTION: the sub-command again and a byte (bcm_vsc.c's parser
+				 * wants two or more: "Invalid data size", then VSCommandStall; iOS 27.2, the Pixel 4a) */
+				data = 2;
+				first = sub;
+			}
 		} else if (op == 0xfd48) {
 			data = 1;
+		} else if (op == 0xfe2c) {
+			data = 1;       /* MATCHTABLE_CONFIG: its sub-command again (bcm_vsc.c:470 asserts without, then checks it) */
+			first = sub;
+		} else if (op == 0xfdda) {
+			data = 4;       /* BD_VSC_READ_PROP_LOCAL_FEATURES: a 32-bit mask (bcm_vsc.c asserts on fewer), none */
 		}
 		return bt_command_complete(event, room, op, data, first);
 	}

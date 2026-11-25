@@ -55,6 +55,7 @@ static uint8_t tx_bytes[16384], rx_bytes[32768];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
+static uint32_t answered_at_connect;    /* answered_here when the last session began: each one's first 60 said */
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
 
@@ -64,6 +65,9 @@ static bool pipe_ready;
 static uintptr_t pipe_context;
 static kern_channel_ring_t tx_ring, rx_ring;
 static kern_pbufpool_t tx_pool, rx_pool;
+static int bt_trace;
+static uint32_t vsc_opsub;            /* bt_vsc=: opcode << 8 | sub-command */
+static unsigned vsc_length;
 static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
 static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
 
@@ -403,6 +407,7 @@ control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused 
 		    address->sc_unit, had);
 		return EBUSY;
 	}
+	answered_at_connect = answered_here;
 	say("bt: com.apple.uart.sk.bluetooth connected by %s (pid %d, unit %u)\n", name, proc_selfpid(), address->sc_unit);
 	return 0;
 }
@@ -647,13 +652,25 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
+				/* bt_vsc=OPCODESUB,LENGTH (hex, e.g. fce22c,1): that vendor command's answer has LENGTH bytes of data,
+				 * the first its sub-command -- to find what bluetoothd's parser of one wants */
+				if (vsc_opsub != 0 && n >= 5 && bt_opcode(to_controller, (unsigned)n) == (vsc_opsub >> 8) &&
+				    to_controller[4] == (vsc_opsub & 0xff)) {
+					length = (int)bt_command_complete(answer, sizeof(answer), (uint16_t)(vsc_opsub >> 8), vsc_length,
+					    vsc_length != 0 ? to_controller[4] : -1);
+				}
 				/* (the opcode and the answer's length only: a command's parameters can hold an address) */
-				if (answered_here <= 60) {
-					say("bt: %04x answered here (%d bytes)\n", bt_opcode(to_controller, (unsigned)n), length);
+				if (answered_here - answered_at_connect <= 400) {
+					/* (a vendor command's first byte is its sub-command, no address) */
+					say("bt: %04x sub %#x answered here (%d bytes)\n", bt_opcode(to_controller, (unsigned)n),
+					    n >= 5 ? to_controller[4] : 0, length);
 				}
 				deliver(answer, (unsigned)length);
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
+				if (bt_trace && sent <= 120 && to_controller[0] == 1) {
+					say("bt: %04x to the controller\n", bt_opcode(to_controller, (unsigned)n));
+				}
 			} else {
 				lck_mtx_lock(&bt_host_lock);
 				tx_dropped += (unsigned)n;
@@ -665,6 +682,18 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * command to stop it would wait behind them */
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
+			/* bt_trace=1: a Command Complete's opcode and status, a Command Status's, an event's code; nothing else of it */
+			if (bt_trace && received <= 160 && length >= 3 && from_controller[0] == 4) {
+				const uint8_t *e = from_controller;
+
+				if (e[1] == 0x0e && length >= 7) {
+					say("bt: complete %04x status %#x\n", e[4] | e[5] << 8, e[6]);
+				} else if (e[1] == 0x0f && length >= 7) {
+					say("bt: status %04x %#x\n", e[5] | e[6] << 8, e[3]);
+				} else {
+					say("bt: event %#x (%d bytes)\n", e[1], length);
+				}
+			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
 			}
@@ -688,6 +717,19 @@ board_bt_start(const struct board_bt_controller *given)
 		return EBUSY;
 	}
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
+	/* bt_trace=1: the opcodes sent to the controller and what it answers them, said (never a parameter: an address) */
+	PE_parse_boot_argn("bt_trace", &bt_trace, sizeof(bt_trace));
+	{
+		char arg[32] = { 0 };
+
+		if (PE_parse_boot_argn("bt_vsc", arg, sizeof(arg) - 1)) {
+			char *comma = strchr(arg, ',');
+
+			vsc_opsub = (uint32_t)strtoul(arg, NULL, 16);
+			vsc_length = comma != NULL ? (unsigned)strtoul(comma + 1, NULL, 10) : 1;
+			say("bt: %06x answered with %u bytes (bt_vsc)\n", vsc_opsub, vsc_length);
+		}
+	}
 	if ((error = nodes_make()) != 0) {
 		return error;
 	}

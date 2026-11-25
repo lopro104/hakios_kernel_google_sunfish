@@ -455,6 +455,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "board-id", 0x06);
 	dt_prop(&w, "mac-address-wifi0", unit.wifi_address, sizeof(unit.wifi_address));
 	dt_prop(&w, "mac-address-bluetooth0", unit.bluetooth_address, sizeof(unit.bluetooth_address));
+	{
+		/* the phone's own, for its controller and bluetoothd (the kernel's board/bt_uart.c, BoardBluetooth); not printed */
+		uint8_t own[6];
+
+		if (abl_address("bt_addr", "androidboot.btmacaddr=", own)) {
+			dt_prop(&w, "hakios-bluetooth-address", own, sizeof(own));
+			print("bluetooth: the phone's own address passed on (not shown)\n");
+		}
+	}
 	dt_prop(&w, "boot-manifest-hash", unit.manifest_hash, sizeof(unit.manifest_hash));
 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
 	dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");

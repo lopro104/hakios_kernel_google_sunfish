@@ -37,8 +37,14 @@ static bool
 loader_address(uint8_t address[6])
 {
 	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
+	/* the phone's own (the loader's hakios-bluetooth-address: the Pixel 4a's bootloader's bt_addr), else this unit's
+	 * (mac-address-bluetooth0, MobileGestalt's): the controller is given the same one (board/bt_uart.c, NVM tag 2) */
+	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("hakios-bluetooth-address")) : NULL;
 	bool found = false;
+
+	if (data == NULL || data->getLength() < 6) {
+		data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
+	}
 
 	if (data != NULL && data->getLength() >= 6) {
 		memcpy(address, data->getBytesNoCopy(), 6);

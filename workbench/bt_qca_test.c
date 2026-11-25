@@ -200,12 +200,33 @@ nvm_transport(void)
 	CHECK(bt_qca_nvm_transport(file, n, 2) == 0 && memcmp(file, before, n) == 0, "an inner TLV too long: nothing changed");
 }
 
+/* tag 2 given the phone's address, least significant byte first, in a plain NVM and inside a type 4; nothing else */
+static void
+nvm_address(void)
+{
+	static const uint8_t old_address[6] = { 1, 2, 3, 4, 5, 6 }, hci[] = { 0x82, 0x01, 0x11 };
+	static const uint8_t own[6] = { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5 };
+	uint8_t before[512];
+	uint32_t n = 8;
+
+	n += record(file + n, 2, old_address, 6);
+	n += record(file + n, 17, hci, sizeof(hci));
+	tlv_header(file + 4, 2, n - 8);
+	tlv_header(file, 4, n - 4);
+	memcpy(before, file, n);
+	CHECK(bt_qca_nvm_address(file, n, own) == 1, "the address record inside a type 4");
+	CHECK(file[8 + 12] == 0xa5 && file[8 + 17] == 0xa0, "least significant byte first");
+	CHECK(memcmp(file + 8 + 18, before + 8 + 18, n - 8 - 18) == 0 && memcmp(file, before, 8 + 12) == 0, "nothing else");
+	CHECK(bt_qca_nvm_address(file, n - 1, own) == 0, "a header longer than the file");
+	CHECK(bt_qca_nvm_address(NULL, n, own) == 0 && bt_qca_nvm_address(file, n, NULL) == 0, "nothing given");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
-		{ "nvm_transport", nvm_transport },
+		{ "nvm_transport", nvm_transport }, { "nvm_address", nvm_address },
 	};
 
 	if (argc < 2) {

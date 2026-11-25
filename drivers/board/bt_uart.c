@@ -11,6 +11,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
 #include <sys/errno.h>
@@ -737,6 +738,22 @@ wait_segment(uint32_t number)
 	return false;
 }
 
+/* The phone's own Bluetooth address (the loader's /chosen/hakios-bluetooth-address: its bootloader's), written order */
+static bool
+phone_address(uint8_t address[6])
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "hakios-bluetooth-address", &value, &size) != kSuccess || size != 6) {
+		return false;
+	}
+	memcpy(address, value, 6);
+	return (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) != 0;
+}
+
 /* The file NAME of the board's firmware directory sent to the controller, in segments: true when all were taken */
 static bool
 download(const char *name)
@@ -758,10 +775,13 @@ download(const char *name)
 		hakios_say("bt-uart: /%s/%s (%llu bytes) is neither a TLV file nor an ELF one\n", directory, name, (unsigned long long)size);
 		return false;
 	}
-	if (f.kind == BT_QCA_NVM && W->nvm_baud_byte) {
+	uint8_t own[6];
+	bool have_own = phone_address(own);
+
+	if (f.kind == BT_QCA_NVM && (W->nvm_baud_byte || have_own)) {
 		/* (a copy, changed: the image's file is read only) */
 		static uint8_t copy[16384];
-		unsigned changed;
+		unsigned changed = 0;
 
 		if (size > sizeof(copy)) {
 			hakios_say("bt-uart: /%s/%s: %llu bytes, more than the %u a configuration may have here\n", directory, name,
@@ -769,11 +789,18 @@ download(const char *name)
 			return false;
 		}
 		memcpy(copy, data, (size_t)size);
-		changed = bt_qca_nvm_transport(copy, (uint32_t)size, W->nvm_baud_byte);
-		hakios_say("bt-uart: /%s/%s: %u HCI transport record(s) set to 115200 baud, without in-band sleep\n", directory,
-		    name, changed);
-		if (changed == 0) {
-			return false;
+		if (W->nvm_baud_byte) {
+			changed = bt_qca_nvm_transport(copy, (uint32_t)size, W->nvm_baud_byte);
+			hakios_say("bt-uart: /%s/%s: %u HCI transport record(s) set to 115200 baud, without in-band sleep\n",
+			    directory, name, changed);
+			if (changed == 0) {
+				return false;
+			}
+		}
+		if (have_own) {
+			/* (the address itself never in a log) */
+			hakios_say("bt-uart: /%s/%s: %u address record(s) given the phone's own address\n", directory, name,
+			    bt_qca_nvm_address(copy, (uint32_t)size, own));
 		}
 		data = copy;
 	}

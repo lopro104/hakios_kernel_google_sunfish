@@ -166,6 +166,65 @@ bt_qca_nvm_transport(uint8_t *nvm, uint32_t size, unsigned baud_byte)
 	return changed;
 }
 
+/* Tag 2 (BD_ADDR, six bytes, least significant first) of each NVM record in NVM[AT..END) set to ADDRESS (written
+ * order, most significant first). How many were set. */
+static inline unsigned
+bt_qca_nvm_address_tags(uint8_t *nvm, uint32_t at, uint32_t end, const uint8_t address[6])
+{
+	unsigned set = 0;
+
+	while (at + 12 <= end) {
+		uint32_t tag = nvm[at] | (uint32_t)nvm[at + 1] << 8, length = nvm[at + 2] | (uint32_t)nvm[at + 3] << 8;
+
+		if (length > end - at - 12) {
+			break;
+		}
+		if (tag == 2 && length == 6) {
+			for (unsigned i = 0; i < 6; i++) {
+				nvm[at + 12 + i] = address[5 - i];
+			}
+			set++;
+		}
+		at += 12 + length;
+	}
+	return set;
+}
+
+/*
+ * The NVM file NVM (SIZE bytes, a copy) given the phone's own Bluetooth address ADDRESS: its tag 2, in a plain NVM and
+ * in each one inside a type 4 (the controller otherwise keeps the NVM's, the same on every phone of a model, and
+ * bluetoothd's Write_BD_ADDR is answered in the kernel, not sent). How many were set: 0, the file as it was.
+ */
+static inline unsigned
+bt_qca_nvm_address(uint8_t *nvm, uint32_t size, const uint8_t address[6])
+{
+	uint32_t length;
+	unsigned set = 0;
+
+	if (nvm == NULL || address == NULL || size < 4) {
+		return 0;
+	}
+	length = bt_qca_le32(nvm) >> 8;
+	if (length > size - 4) {
+		return 0;
+	}
+	if (nvm[0] == 2) {
+		return bt_qca_nvm_address_tags(nvm, 4, 4 + length, address);
+	}
+	for (uint32_t at = 4; nvm[0] == 4 && at + 4 <= 4 + length;) {
+		uint32_t inner = bt_qca_le32(nvm + at) >> 8;
+
+		if (inner > 4 + length - at - 4) {
+			break;
+		}
+		if (nvm[at] == 2) {
+			set += bt_qca_nvm_address_tags(nvm, at + 4, at + 4 + inner, address);
+		}
+		at += 4 + inner;
+	}
+	return set;
+}
+
 /* How many segments a file of SIZE bytes goes in */
 static inline uint32_t
 bt_qca_segments(uint32_t size)

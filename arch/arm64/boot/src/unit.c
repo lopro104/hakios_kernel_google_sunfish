@@ -121,3 +121,127 @@ unit_seed_from_args(const char *args, uint64_t *seed)
 	}
 	return 0;
 }
+
+/*
+ * The phone's own Bluetooth address, as its bootloader gives it to Android (the 16.5 loader's abl_address): bt_addr
+ * in /chosen/cdt/cdb2 of the device tree ABL hands over -- U-Boot passes it on as the EFI table b1b621d5-... -- the
+ * text "AA:BB:CC:DD:EE:FF", or androidboot.btmacaddr= in its /chosen/bootargs. The six bytes in the order written
+ * when it is there. Never printed. It goes to the kernel as /chosen/hakios-bluetooth-address (run.c), apart from
+ * mac-address-bluetooth0, which MobileGestalt makes the device's identifier from and which stays this unit's own.
+ */
+static int starts_with(const char *s, const char *prefix);
+
+static uint32_t
+unit_be32_at(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static int __attribute__((unused))
+abl_address(const char *cdb2_name, const char *cmdline_key, uint8_t out[6])
+{
+	const uint8_t *fdt = NULL;
+
+	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 32; i++) {
+		const efi_guid *g = &ST->tables[i].guid;
+
+		if (g->a == 0xb1b621d5u && g->b == 0xf19c && g->c == 0x41a5 && g->d[0] == 0x83 && g->d[1] == 0x0b && g->d[7] == 0xe0) {
+			fdt = (const uint8_t *)ST->tables[i].table;
+		}
+	}
+	if (fdt == NULL || unit_be32_at(fdt) != 0xd00dfeedu) {
+		return 0;
+	}
+	uint32_t total = unit_be32_at(fdt + 4), off_struct = unit_be32_at(fdt + 8), off_strings = unit_be32_at(fdt + 12);
+	const uint8_t *p = fdt + off_struct, *end = fdt + total;
+	int depth = 0, in_chosen = 0, in_cdt = 0, in_cdb2 = 0;
+
+	while (p + 4 <= end) {
+		uint32_t token = unit_be32_at(p);
+
+		p += 4;
+		if (token == 1) {                       /* BEGIN_NODE: a name, padded to 4 */
+			const char *name = (const char *)p;
+			uint64_t len = str_len(name);
+
+			depth++;
+			if (depth == 2) {
+				in_chosen = len == 6 && starts_with(name, "chosen");
+			} else if (depth == 3) {
+				in_cdt = in_chosen && len == 3 && starts_with(name, "cdt");
+			} else if (depth == 4) {
+				in_cdb2 = in_cdt && len == 4 && starts_with(name, "cdb2");
+			}
+			p += (len + 1 + 3) & ~3ull;
+		} else if (token == 2) {                /* END_NODE */
+			if (depth == 2) {
+				in_chosen = 0;
+			} else if (depth == 3) {
+				in_cdt = 0;
+			} else if (depth == 4) {
+				in_cdb2 = 0;
+			}
+			depth--;
+		} else if (token == 3) {                /* PROP: length, name offset, value */
+			uint32_t len = unit_be32_at(p), nameoff = unit_be32_at(p + 4);
+			const char *value = (const char *)p + 8, *name = (const char *)fdt + off_strings + nameoff;
+
+			/*
+			 * The Pixel 4a's ABL keeps it in its configuration data: /chosen/cdt/cdb2/bt_addr, the text
+			 * "AA:BB:CC:DD:EE:FF" (found by the user in Android's /proc/device-tree)
+			 */
+			if (in_cdb2 && depth == 4 && starts_with(name, cdb2_name) && name[str_len(cdb2_name)] == 0 && len >= 17) {
+				int ok = 1;
+
+				for (int b = 0; b < 6 && ok; b++) {
+					int v = 0;
+
+					for (int t = 0; t < 2; t++) {
+						int c = value[3 * b + t], d = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' &&
+						    (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+
+						ok = ok && d >= 0;
+						v = v << 4 | (d & 15);
+					}
+					ok = ok && (b == 5 || value[3 * b + 2] == ':');
+					out[b] = (uint8_t)v;
+				}
+				if (ok) {
+					return 1;
+				}
+			}
+			if (cmdline_key != NULL && in_chosen && depth == 2 && starts_with(name, "bootargs") && name[8] == 0) {
+				const char *key = cmdline_key;
+				uint32_t key_len = (uint32_t)str_len(key);
+
+				for (uint32_t k = 0; k + key_len + 17 <= len; k++) {
+					if ((k == 0 || value[k - 1] == ' ') && starts_with(value + k, key)) {
+						const char *a = value + k + key_len;
+						int ok = 1;
+
+						for (int b = 0; b < 6 && ok; b++) {
+							int hi = a[3 * b], lo = a[3 * b + 1], v = 0;
+
+							for (int t = 0; t < 2; t++) {
+								int c = t == 0 ? hi : lo, d = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' &&
+								    (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+
+								ok = ok && d >= 0;
+								v = v << 4 | (d & 15);
+							}
+							ok = ok && (b == 5 || a[3 * b + 2] == ':');
+							out[b] = (uint8_t)v;
+						}
+						if (ok) {
+							return 1;
+						}
+					}
+				}
+			}
+			p += 8 + ((len + 3) & ~3u);
+		} else if (token == 4) {                /* NOP */
+		} else {
+			break;                          /* END, or something not understood */
+		}
+	}
+	return 0;
+}
