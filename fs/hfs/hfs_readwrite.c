@@ -1756,8 +1756,9 @@ hfs_hakios_apfs_request(vnode_t vp, uint32_t cmd, caddr_t data, vfs_context_t ct
 			}
 		}
 		said[nsaid++] = cmd;
-		snprintf(line, sizeof(line), "hfs: APFS request 'J' %u (%#x, %u bytes) on a %s by %s: not supported\n",
-		    cmd & 0xff, cmd, (unsigned)IOCPARM_LEN(cmd), vnode_isdir(vp) ? "directory" : "file",
+		snprintf(line, sizeof(line), "hfs: APFS request 'J' %u (%#x, %u bytes %s) on a %s by %s: not supported\n",
+		    cmd & 0xff, cmd, (unsigned)IOCPARM_LEN(cmd), (cmd & IOC_INOUT) == IOC_INOUT ? "in and out" :
+		    (cmd & IOC_IN) ? "in" : "out", vnode_isdir(vp) ? "directory" : "file",
 		    proc_best_name(vfs_context_proc(ctx)));
 		loader_log_line(line);
 	}
