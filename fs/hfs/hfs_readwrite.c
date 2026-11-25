@@ -43,6 +43,13 @@
 #include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
+
+extern void loader_log_line(const char *line);   /* hakios: the loader's log (drivers/board/log.h) */
+/* (vnode_internal.h's, which a kext's sources do not include) */
+int vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
+int vn_setxattr(vnode_t, const char *, uio_t, int, vfs_context_t);
+int vn_removexattr(vnode_t, const char *, int, vfs_context_t);
 #include <sys/vfs_context.h>
 #include <sys/disk.h>
 #include <sys/sysctl.h>
@@ -1653,6 +1660,110 @@ out_unlock:
 /*
  * Control filesystem operating characteristics.
  */
+/*
+ * FileProvider (FPFS, built for APFS) marks each domain's storage directory as a sync root and asks, for an item,
+ * which sync root holds it; without the answers the Files app's "On My iPhone" fails ("can't obtain VFSItem").
+ * On HFS the mark is an extended attribute, and the question walks up to the volume's root. (After ios-guacamole's
+ * 0265-guacamole-fpfs-syncroot-hfs.)
+ */
+#define HAKIOS_FPFS_SET_SYNCROOT        ((uint32_t)_IOW('J', 72, uint32_t))
+#define HAKIOS_FPFS_GET_SYNCROOT        ((uint32_t)_IOR('J', 72, uint32_t))
+#define HAKIOS_FPFS_GET_PARENT_SYNCROOT ((uint32_t)_IOR('J', 74, uint64_t))
+#define HAKIOS_APFSIOC_MARK_PURGEABLE   ((uint32_t)_IOWR('J', 68, uint64_t))
+#define HAKIOS_SYNCROOT_XATTR           "com.hakios.syncroot"
+
+static bool
+hfs_hakios_is_syncroot(vnode_t vp, vfs_context_t ctx)
+{
+	size_t size = 0;
+
+	return vnode_isdir(vp) && vn_getxattr(vp, HAKIOS_SYNCROOT_XATTR, NULL, &size, XATTR_NOSECURITY, ctx) == 0;
+}
+
+/*
+ * APFS's own requests ('J', what fsctl(2) hands down), asked of the data volume as if it were APFS. "Mark
+ * purgeable" (APFSIOC_MARK_PURGEABLE) is taken and nothing done, as ramfs does (fs/ramfs/ramfs.c, ramfs_ioctl):
+ * PosterBoard marks every directory of its wallpaper store and failed the store without it ("initialPosters is
+ * nil": no wallpaper, and the wallpaper editor brought SpringBoard down). FileProvider's sync roots as above. Every
+ * other one "not supported", which a program asking an APFS feature of another volume expects; each such request
+ * is said once (the loader's log), so that the next one missing can be found. HFS Plus's own requests are 'h'.
+ */
+static int
+hfs_hakios_apfs_request(vnode_t vp, uint32_t cmd, caddr_t data, vfs_context_t ctx)
+{
+	static uint32_t said[24];
+	static int nsaid;
+	char line[160];
+
+	if (cmd == HAKIOS_APFSIOC_MARK_PURGEABLE) {
+		return 0;
+	}
+	if (cmd == HAKIOS_FPFS_SET_SYNCROOT) {
+		if (!vnode_isdir(vp)) {
+			return ENOTDIR;
+		}
+		if (*(uint32_t *)data != 0) {
+			uint8_t one = 1;
+			uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+			int error;
+
+			if (uio == NULL) {
+				return ENOMEM;
+			}
+			uio_addiov(uio, CAST_USER_ADDR_T(&one), sizeof(one));
+			error = vn_setxattr(vp, HAKIOS_SYNCROOT_XATTR, uio, XATTR_NOSECURITY, ctx);
+			uio_free(uio);
+			return error;
+		} else {
+			int error = vn_removexattr(vp, HAKIOS_SYNCROOT_XATTR, XATTR_NOSECURITY, ctx);
+
+			return error == ENOATTR ? 0 : error;
+		}
+	}
+	if (cmd == HAKIOS_FPFS_GET_SYNCROOT) {
+		*(uint32_t *)data = hfs_hakios_is_syncroot(vp, ctx) ? 1 : 0;
+		return 0;
+	}
+	if (cmd == HAKIOS_FPFS_GET_PARENT_SYNCROOT) {
+		vnode_t at = vp, up;
+		bool held = false;
+		uint64_t id = 0;
+
+		for (int depth = 0; depth < 256; depth++) {
+			if (hfs_hakios_is_syncroot(at, ctx)) {
+				id = VTOC(at)->c_fileid;
+				break;
+			}
+			if (vnode_isvroot(at) || (up = vnode_getparent(at)) == NULLVP) {
+				break;
+			}
+			if (held) {
+				vnode_put(at);
+			}
+			at = up;
+			held = true;
+		}
+		if (held) {
+			vnode_put(at);
+		}
+		*(uint64_t *)data = id;
+		return 0;
+	}
+	if (nsaid < (int)(sizeof(said) / sizeof(said[0]))) {
+		for (int i = 0; i < nsaid; i++) {
+			if (said[i] == cmd) {
+				return ENOTSUP;
+			}
+		}
+		said[nsaid++] = cmd;
+		snprintf(line, sizeof(line), "hfs: APFS request 'J' %u (%#x, %u bytes) on a %s by %s: not supported\n",
+		    cmd & 0xff, cmd, (unsigned)IOCPARM_LEN(cmd), vnode_isdir(vp) ? "directory" : "file",
+		    proc_best_name(vfs_context_proc(ctx)));
+		loader_log_line(line);
+	}
+	return ENOTSUP;
+}
+
 int
 hfs_vnop_ioctl( struct vnop_ioctl_args /* {
 		vnode_t a_vp;
@@ -1672,19 +1783,9 @@ hfs_vnop_ioctl( struct vnop_ioctl_args /* {
 	off_t jnl_start, jnl_size;
 	struct hfs_journal_info *jip;
 
-	/*
-	 * HakiOS: APFS's own requests ('J', what fsctl(2) hands down), asked of the data volume as if it were APFS, as
-	 * ramfs answers them (fs/ramfs/ramfs.c, ramfs_ioctl): "mark purgeable" (APFSIOC_MARK_PURGEABLE, _IOWR('J', 68,
-	 * uint64_t)) taken and nothing done -- PosterBoard marks every directory of its wallpaper store and fails the
-	 * store without it ("initialPosters is nil": no wallpaper, and the wallpaper editor brought SpringBoard down);
-	 * every other 'J' request "not supported", which a program asking an APFS feature of another volume expects.
-	 * HFS Plus's own requests are of group 'h'.
-	 */
-	if (ap->a_command == (long)_IOWR('J', 68, uint64_t)) {
-		return 0;
-	}
+	/* HakiOS: APFS's own requests (hfs_hakios_apfs_request above) */
 	if (IOCGROUP(ap->a_command) == 'J') {
-		return ENOTSUP;
+		return hfs_hakios_apfs_request(vp, (uint32_t)ap->a_command, ap->a_data, context);
 	}
 #if HFS_COMPRESSION
 	int compressed = 0;
