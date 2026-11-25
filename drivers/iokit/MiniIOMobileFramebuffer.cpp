@@ -181,6 +181,17 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
  */
 static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
 /*
+ * Boot-arg fb_damage=1: the frame is drawn into the back buffer (as fb_double=1, which it implies), and only the panel
+ * rows that changed since the frame before are copied to the panel's memory -- device memory, slow to write, which
+ * took most of each frame's 9-16 ms. Each row of the back buffer is hashed after the drawing and compared with its
+ * hash when last copied. iOS 27's glass animates by itself while nothing is touched (a system alert: 10 frames a
+ * second, only some 80 of 1792 rows changing; the lock screen ~47 a second): each such frame cost a whole-panel copy.
+ * Every row is copied when more than half changed, for the first frame, after anything else wrote the panel, and when
+ * the soft dimming changed. fb_damage=2 also reads back the rows left alone and counts those that differ from the back
+ * buffer (the 5-second report; it should stay 0).
+ */
+static TUNABLE(uint32_t, gDamage, "fb_damage", 0);
+/*
  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
@@ -478,6 +489,12 @@ public:
 	uint64_t        fSameRow[SAME_ROWS];    /* fb_same: the hash of every 8th row of the bottom layer last shown */
 	uint32_t        fSameRows;              /* ... how many of them are kept */
 	uint32_t        fStatSame, fStatSameRows, fStatSameLo, fStatSameHi;
+	uint64_t *      fRowHash;               /* fb_damage: each panel row's hash when it was last copied */
+	uint8_t *       fRowDirty;              /* ... and whether it changed this frame */
+	bool            fRowHashValid;          /* ... and whether the panel holds exactly those rows */
+	uint32_t        fRowHashDim;            /* ... the dimming they were copied with */
+	uint64_t        fStatDamageRows;        /* fb_damage: rows copied over the report's frames */
+	uint32_t        fStatDamageFull, fStatDamageBad;
 	uint64_t        fStatBeatWait;
 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
@@ -527,6 +544,7 @@ public:
 	void drawShare(const struct RowJob * job, unsigned share, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
 	void copyBackBuffer(void);
+	bool copyDamage(void);
 	void redrawForLight(void);
 	static void lightChanged(void);
 	static void lightCall(thread_call_param_t self, thread_call_param_t unused);
@@ -793,7 +811,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gScan) {
 		scanCalibrate();
 	}
-	if (gDoubleBuffer || hakios_backlight_soft()) {
+	if (gDoubleBuffer || gDamage || hakios_backlight_soft()) {
 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 		    kIODirectionInOut, backBufferSize, 64);
@@ -803,6 +821,17 @@ IOMobileFramebuffer::start(IOService * provider)
 			bzero(fBackBuffer, backBufferSize);
 			IOLog("MiniIOMobileFramebuffer: backbuffer allocated (%u KB) for double buffering\n",
 			    (unsigned) (backBufferSize >> 10));
+			if (gDamage) {
+				fRowHash = IONewZero(uint64_t, fPanelHeight);
+				fRowDirty = IONewZero(uint8_t, fPanelHeight);
+				if (fRowDirty == NULL && fRowHash != NULL) {
+					IODelete(fRowHash, uint64_t, fPanelHeight);
+					fRowHash = NULL;
+				}
+				fRowHashValid = false;
+				IOLog("MiniIOMobileFramebuffer: fb_damage=%u: only the rows that changed are copied to the panel%s\n", gDamage,
+				    fRowHash != NULL ? "" : " -- NOT: no memory for the row hashes");
+			}
 		} else {
 			IOLog("MiniIOMobileFramebuffer: backbuffer allocation failed, using direct framebuffer\n");
 			fBackBuffer = NULL;
@@ -1265,14 +1294,90 @@ IOMobileFramebuffer::redrawForLight(void)
 	IOLockLock(fLock);
 	if (fBackBuffer != NULL && fGraphics) {
 		toPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+		fRowHashValid = false;
 	}
 	IOLockUnlock(fLock);
+}
+
+/* fb_damage: a panel row's hash, of the back buffer */
+static inline uint64_t
+rowHash(const uint8_t * row, uint32_t pixels)
+{
+	const uint64_t * p = (const uint64_t *) row;
+	uint64_t h = 1469598103934665603ull;
+
+	for (uint32_t i = 0; i < pixels / 2; i++) {
+		h = (h ^ p[i]) * 1099511628211ull;
+	}
+	return h;
+}
+
+/*
+ * fb_damage: copy only the rows that changed, band by band, each band in the panel's time for it. Says false (nothing
+ * copied) when the whole panel should be: no valid hashes, the dimming changed, or more than half the rows changed --
+ * the hashes are kept up to date for the next frame either way.
+ */
+bool
+IOMobileFramebuffer::copyDamage(void)
+{
+	uint32_t changed = 0, dim = hakios_backlight_dim();
+	bool valid = fRowHashValid && dim == fRowHashDim;
+
+	for (uint32_t y = 0; y < fPanelHeight; y++) {
+		uint64_t h = rowHash(fBackBuffer + (size_t) y * fRowBytes, fPanelWidth);
+
+		fRowDirty[y] = h != fRowHash[y];
+		changed += fRowDirty[y];
+		fRowHash[y] = h;
+	}
+	fRowHashDim = dim;
+	fRowHashValid = true;
+	if (!valid || changed * 2 > fPanelHeight) {
+		fStatDamageFull++;
+		fStatDamageRows += fPanelHeight;
+		return false;                   /* (the caller copies the whole panel, which the hashes now describe) */
+	}
+	for (uint32_t y = 0; y < fPanelHeight;) {
+		uint32_t y1;
+		bool timely;
+
+		if (!fRowDirty[y]) {
+			y++;
+			continue;
+		}
+		for (y1 = y; y1 < fPanelHeight && fRowDirty[y1]; y1++) {
+		}
+		timely = scanWaitRows((int32_t) y, (int32_t) y1, fScanTarget);
+		toPanel(fBase + (size_t) y * fRowBytes, fBackBuffer + (size_t) y * fRowBytes, (size_t) (y1 - y) * fRowBytes);
+		if (!timely || !scanInTime((int32_t) y, fScanTarget)) {
+			__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
+		}
+		fStatDamageRows += y1 - y;
+		y = y1;
+	}
+	if (gDamage >= 2 && dim >= 256) {
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			const volatile uint64_t * panel = (const volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
+			const uint64_t * back = (const uint64_t *) (fBackBuffer + (size_t) y * fRowBytes);
+
+			for (uint32_t i = 0; i < fPanelWidth / 2; i++) {
+				if (panel[i] != back[i]) {
+					fStatDamageBad++;
+					break;
+				}
+			}
+		}
+	}
+	return true;
 }
 
 void
 IOMobileFramebuffer::copyBackBuffer(void)
 {
 	if (fBackBuffer == NULL || !fGraphics) {
+		return;
+	}
+	if (fRowHash != NULL && copyDamage()) {
 		return;
 	}
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
@@ -2020,6 +2125,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatHeld, fStatLost, fStatSwapsLate);
 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
 		    fStatStale, fStatStaleShown);
+		if (fRowHash != NULL) {
+			IOLog("MiniIOMobileFramebuffer: fb_damage: %llu panel rows copied a frame (of %u), %u frames whole; rows left alone "
+			    "that differ from the back buffer: %u (counted with fb_damage=2)\n", fStatDamageRows / fStatFrames, fPanelHeight,
+			    fStatDamageFull, fStatDamageBad);
+			fStatDamageRows = 0;
+			fStatDamageFull = fStatDamageBad = 0;
+		}
 		if (gSame) {
 			IOLog("MiniIOMobileFramebuffer: fb_same: %u of %u frames the same as the one before; the others changed %u sampled rows "
 			    "in all, within surface rows %u to %u\n", fStatSame, fStatFrames, fStatSameRows,
