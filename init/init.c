@@ -2260,6 +2260,29 @@ system_image_hal(void)
 	    "our audio device and Apple's Bluetooth one on the HAL directory");
 }
 
+/*
+ * Applications added to a system image of ours without writing it: /private/var/jb/Applications (the data volume,
+ * written over SSH) over the system's /Applications as a union mount, through which the system's own are found
+ * below. iOS 27's LaunchServices registers an application only from an installer's record or from the system's
+ * /Applications ("You cannot use -[LSApplicationWorkspace registerApplicationDictionary:] to register applications
+ * anymore": uicache no longer works), so an application put there is a system application from the next boot on.
+ */
+static void
+system_image_applications(void)
+{
+	struct stat st;
+	int ok;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/private/var/jb/Applications", &st) != 0) {
+		return;
+	}
+	ok = mount("bindfs", "/Applications", MNT_RDONLY | MNT_UNION, (void *)"/private/var/jb/Applications") == 0;
+	if (!ok) {
+		printf("  bindfs /private/var/jb/Applications on /Applications, union: %s\n", strerror(errno));
+	}
+	check(ok, "the applications in /private/var/jb/Applications among the system's own");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2312,6 +2335,7 @@ main(int argc, char **argv, char **envp)
 	/* daemons that do not run as root get the console as their standard error too */
 	chmod("/dev/console", 0666);
 	system_image_hal();
+	system_image_applications();
 	configure_inject();
 	configure_vnodes();
 	run_rc(in_image("/etc/rc"));
