@@ -668,7 +668,8 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				deliver(answer, (unsigned)length);
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
-				if (bt_trace && sent <= 120 && to_controller[0] == 1) {
+				if (bt_trace && to_controller[0] == 1 && (sent <= 120 ||
+				    (bt_trace >= 2 && (bt_opcode(to_controller, (unsigned)n) >> 10) == 0x08))) {
 					say("bt: %04x to the controller\n", bt_opcode(to_controller, (unsigned)n));
 				}
 			} else {
@@ -683,7 +684,20 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
 			/* bt_trace=1: a Command Complete's opcode and status, a Command Status's, an event's code; nothing else of it */
-			if (bt_trace && received <= 160 && length >= 3 && from_controller[0] == 4) {
+			if (bt_trace >= 2 && length >= 4 && from_controller[0] == 4 && from_controller[1] == 0x3e &&
+			    (from_controller[3] == 0x02 || from_controller[3] == 0x0d)) {
+				/* an LE advertising report (legacy, extended): counted, said every 10 s; nothing of it */
+				static uint32_t reports, said_at;
+				uint32_t now = (uint32_t)(mach_absolute_time() / 19200000);     /* (seconds: the 19.2 MHz counter) */
+
+				reports++;
+				if (now - said_at >= 10) {
+					said_at = now;
+					say("bt: %u LE advertising reports heard so far\n", reports);
+				}
+			} else if (bt_trace && length >= 3 && from_controller[0] == 4 && (received <= 160 || (bt_trace >= 2 &&
+			    ((from_controller[1] == 0x0e && length >= 7 && from_controller[5] >> 2 == 0x08) ||
+			    (from_controller[1] == 0x0f && length >= 7 && from_controller[6] >> 2 == 0x08))))) {
 				const uint8_t *e = from_controller;
 
 				if (e[1] == 0x0e && length >= 7) {
