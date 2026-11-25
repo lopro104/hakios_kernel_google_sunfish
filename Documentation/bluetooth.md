@@ -46,7 +46,17 @@ What the bridge does when the two sides go at different speeds, or bluetoothd co
 | `bt=1` | Power, clocks, pins, the UART in four configurations in turn until HCI_Reset is answered, the version read; then powered down at the run's end. |
 | `bt=2` | All of `bt=1`, the firmware the board names sent, HCI_Reset, and the controller handed to Darwin (`phone_bt`). |
 | `bt_fw=0` | With `bt=2`: no firmware, the controller as its ROM runs. |
+| `bt_delay=SECONDS` | Wait that long first: a WCN3990 answers only once the modem runs (the Pixel 4a: 60 s works, at once it does not). |
 | `bt_quirks=BITS` | What is answered or changed between bluetoothd and the controller (below); default all of them. |
+
+## A WCN3990 (the Pixel 4a)
+
+Its supplies are the Wi-Fi half's and on already, and it has no BT_EN: `power = "pulses"` in `bluetooth { }` leaves the
+supplies, the RF clock, BT_EN and sw-ctrl out, and wakes it as Linux's hci_qca does -- 0xC0 at 2400 baud (its boot
+mode), 0xFC at 115200 (on), 100 ms. Its UART pins may be in another TLMM tile than `pins { }`'s (`tlmm =`). Its
+crnv21.bin is a TLV of type 4 holding the NVM, whose tag 17 asks for in-band sleep and 3.2 Mbaud: `nvm-baud-byte = <2>`
+turns both off in what is sent. Seen on the phone (2026-11-25, `bt=1 bt_delay=60`): HCI_Reset answered at sampling 32,
+the version read (SoC 0x40010224, ROM 0x1001).
 
 ## What the board says
 

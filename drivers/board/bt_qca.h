@@ -15,8 +15,12 @@
  *     response type is that sub-command and whose status is 0 -- or with a Command Complete of 0xfc00, status 0 --
  *     unless the download mode says it leaves that answer out; the last segment is answered whatever the mode says.
  *
- * The NVM is sent as it is: Linux changes two of its tags to turn on the controller's in-band sleep and a faster UART,
- * which board/bt_uart.c, at 115200 baud without that sleep protocol, does not want.
+ * The NVM: Linux changes its tag 17 (the HCI transport) to turn on the controller's in-band sleep and a faster UART,
+ * which board/bt_uart.c, at 115200 baud without that sleep protocol, does not want. A board whose NVM has them on
+ * already (the Pixel 4a's crnv21.bin: in-band sleep, 3.2 Mbaud) names the byte of the speed (bluetooth { }
+ * nvm-baud-byte) and bt_qca_nvm_transport() turns both off in a copy; otherwise the NVM is sent as it is. Some NVMs
+ * (the WCN3990's) are a TLV of type 4 that holds TLVs: an NVM (type 2) and another (type 3); sent whole, as btqca sends
+ * a type it does not know, and only the NVM inside is changed.
  */
 #ifndef BOARD_BT_QCA_H
 #define BOARD_BT_QCA_H
@@ -94,11 +98,71 @@ bt_qca_identify(const uint8_t *data, uint32_t size)
 		f.patch_version = (uint16_t)(data[4 + 16] | data[4 + 17] << 8);
 		return f;
 	case 2:
+	case 4:                 /* (a TLV of TLVs, one of them the NVM) */
 		f.kind = BT_QCA_NVM;
 		return f;
 	default:
 		return f;
 	}
+}
+
+/* The tags of the NVM records in NVM[AT..END) (each: tag, length, 8 reserved bytes, data): tag 17 changed as
+ * bt_qca_nvm_transport() says. How many tag 17 records were changed. */
+static inline unsigned
+bt_qca_nvm_tags(uint8_t *nvm, uint32_t at, uint32_t end, unsigned baud_byte)
+{
+	unsigned changed = 0;
+
+	while (at + 12 <= end) {
+		uint32_t tag = nvm[at] | (uint32_t)nvm[at + 1] << 8, length = nvm[at + 2] | (uint32_t)nvm[at + 3] << 8;
+
+		if (length > end - at - 12) {
+			break;
+		}
+		if (tag == 17 && length > baud_byte) {
+			nvm[at + 12] &= (uint8_t)~0x80;         /* in-band sleep off */
+			nvm[at + 12 + baud_byte] = 0;           /* QCA_BAUDRATE_115200 */
+			changed++;
+		}
+		at += 12 + length;
+	}
+	return changed;
+}
+
+/*
+ * The NVM file NVM (SIZE bytes, a copy: it is changed) made to keep the controller at 115200 baud without in-band
+ * sleep: its tag 17's in-band sleep bit (bit 7 of the first byte) cleared and its speed byte BAUD_BYTE (2 before the
+ * WCN3991, 1 from it) set to 0, 115200 -- in a plain NVM (type 2) and in each NVM inside a type 4. How many tag 17
+ * records were changed: 0, the file left as it was (no such tag, or not an NVM).
+ */
+static inline unsigned
+bt_qca_nvm_transport(uint8_t *nvm, uint32_t size, unsigned baud_byte)
+{
+	uint32_t length;
+	unsigned changed = 0;
+
+	if (nvm == NULL || size < 4 || baud_byte == 0 || baud_byte > 2) {
+		return 0;
+	}
+	length = bt_qca_le32(nvm) >> 8;
+	if (length > size - 4) {
+		return 0;
+	}
+	if (nvm[0] == 2) {
+		return bt_qca_nvm_tags(nvm, 4, 4 + length, baud_byte);
+	}
+	for (uint32_t at = 4; nvm[0] == 4 && at + 4 <= 4 + length;) {
+		uint32_t inner = bt_qca_le32(nvm + at) >> 8;
+
+		if (inner > 4 + length - at - 4) {
+			break;
+		}
+		if (nvm[at] == 2) {
+			changed += bt_qca_nvm_tags(nvm, at + 4, at + 4 + inner, baud_byte);
+		}
+		at += 4 + inner;
+	}
+	return changed;
 }
 
 /* How many segments a file of SIZE bytes goes in */

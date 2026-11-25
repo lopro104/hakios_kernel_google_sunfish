@@ -557,10 +557,11 @@ static void
 packing_and_clock(void)
 {
 	uint32_t cfg[2] = { 0, 0 };
-	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
-	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
+	/* Linux geni_se_config_packing(8, 4, false, true, true): start index [9:5], direction [4], length-1 [3:1],
+	 * final vector stop [0]; the starts 0, 8, 16, 24 (0x4380e, 0xc3e0e: what the Pixel 4a's engine takes -- starts
+	 * 7, 15, 23, 31 lost a loopback's first and last byte there, 2026-11-25). */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = ((7 + i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&
@@ -852,7 +853,7 @@ main(int argc, char **argv)
 			CHECK(loopbacks == 1 && read_starts == 2 && rx_cancels == 1, "first configuration succeeds after loopback RX restart");
 			if (garbled) {
 				/* (said, and nothing more: the controller may still answer, and it does) */
-				CHECK(logged("loopback: 5 of 5 bytes back\n") && !logged(", the same"), "a changed byte is not the same: %s", log_text);
+				CHECK(logged("loopback: 5 of 5 bytes back (") && !logged(", the same"), "a changed byte is not the same: %s", log_text);
 			} else {
 				CHECK(logged("loopback: 5 of 5 bytes back, the same"), "all probe bytes echoed intact");
 			}

@@ -31,6 +31,8 @@ static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5];
 static unsigned rails_added;
 static bool rf_added;
 #define W (&hakios_board()->bluetooth)
+/* the pins saved and restored: the UART's four and, with BT_EN, sw-ctrl */
+#define BT_SAVED_PINS (W->power_pulses ? 4u : 5u)
 #define HAKIOS_TLMM tlmm
 #include "tlmm.h"
 
@@ -100,6 +102,9 @@ resources(void)
 {
 	const struct cmd_db_header *header = (const struct cmd_db_header *)db;
 
+	if (W->supply_count == 0 && W->rf_clock == NULL) {
+		return true;
+	}
 	if (!hakios_cmd_db_valid(header)) {
 		hakios_say("bt-uart: invalid command database\n");
 		return false;
@@ -166,7 +171,7 @@ inspect(void)
 
 	hakios_say("bt-uart: GCC votes %#x, halt %#x %#x %#x; RCG cmd %#x cfg %#x\n", rd(VOTE),
 	    rd(gcc + W->clocks[0]), rd(gcc + W->clocks[1]), rd(gcc + W->clocks[2]), rd(RCG(0)), rd(RCG(4)));
-	for (unsigned i = 0; i < 5; i++) {
+	for (unsigned i = 0; i < BT_SAVED_PINS; i++) {
 		unsigned pin = i == 4 ? W->sw_ctrl : W->uart_pins[i];
 
 		saved_pins[i] = rd(GPIO_CFG(pin));
@@ -176,6 +181,11 @@ inspect(void)
 		hakios_say("bt-uart: the serial engine's clocks are off: its registers are read once they are on, not before\n");
 	} else if (!engine_ready()) {
 		return false;
+	}
+	if (W->power_pulses) {
+		/* (a WCN3990: no BT_EN, its supplies are the Wi-Fi half's and on already; woken over the UART) */
+		hakios_say("bt-uart: woken by power pulses over the UART: no enable GPIO, the supplies left as they are\n");
+		return resources();
 	}
 	if (!mapped) {
 		hakios_say("bt-uart: unsupported SPMI arbiter version %#x; stopping\n", arb.version);
@@ -217,6 +227,10 @@ inspect(void)
 static bool
 power_on(void)
 {
+	if (W->power_pulses) {
+		pins_changed = true;    /* (the UART's pins are given to it by uart_init, restored by bt_cleanup) */
+		return true;
+	}
 	for (unsigned i = 0; i < W->supply_count; i++) {
 		uint32_t address[] = { rail[i], rail[i] + 4, rail[i] + 8 };
 		uint32_t value[] = { W->supply_mv[i], 1, 7 };
@@ -353,11 +367,13 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	/* Linux packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
-	wr(SE(0x260), 0x0007b8ee);
-	wr(SE(0x264), 0x000fbeee);
-	wr(SE(0x284), 0x0007b8ee);
-	wr(SE(0x288), 0x000fbeee);
+	/* Packing as Linux's geni_se_config_packing(8 bits, 4 a word, LSB first) makes it: two 10-bit entries a register,
+	 * each start << 5 | (8 - 1) << 1, the starts 0, 8, 16, 24, the stop bit on the last: 0x4380e, 0xc3e0e. (Starts
+	 * 7, 15, 23, 31 -- 0x7b8ee, 0xfbeee -- lost the first and last byte of a loopback on the Pixel 4a, 2026-11-25.) */
+	wr(SE(0x260), 0x0004380e);
+	wr(SE(0x264), 0x000c3e0e);
+	wr(SE(0x284), 0x0004380e);
+	wr(SE(0x288), 0x000c3e0e);
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), 0);
 	wr(SE(0x48), (div << 4) | 1);
@@ -365,6 +381,63 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
 	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, RX started\n", flow ? "CTS/RTS" : "no flow control",
 	    sampling, div);
+	return true;
+}
+
+/* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
+static uint32_t rx_word;
+static unsigned rx_left;
+
+static bool transmit(const uint8_t *bytes, unsigned length);
+static void uart_stop_rx(void);
+
+/* The UART's speed: BAUD from the 7,372,800 Hz source, the engine sampling SAMPLING times a bit */
+static void
+uart_speed(unsigned baud, unsigned sampling)
+{
+	unsigned div = 7372800 / (baud * sampling);
+
+	wr(SE(0x48), (div << 4) | 1);
+	wr(SE(0x4c), (div << 4) | 1);
+}
+
+/*
+ * A WCN3990 woken as Linux's hci_qca wakes it (qca_power_on for the WCN399x): 0xC0 at 2400 baud puts it into its boot
+ * mode, 0xFC at 115200 turns it on, then 100 ms. What it said meanwhile is thrown away, the read started again.
+ */
+static bool
+power_pulses(unsigned sampling)
+{
+	static const uint8_t boot = 0xc0, on = 0xfc;
+
+	uart_speed(2400, sampling);
+	if (!transmit(&boot, 1)) {
+		return false;
+	}
+	bt_wait_us(10000);
+	uart_speed(115200, sampling);
+	if (!transmit(&on, 1)) {
+		return false;
+	}
+	bt_wait_us(100000);
+	/* What came meanwhile thrown away -- the words in the FIFO, the interrupts -- with the read left running: a
+	 * cancelled and restarted read (uart_stop_rx) left its done, overrun and cancel bits (0x13) to the next read,
+	 * which took them for an error. Restarted only if it has stopped. */
+	{
+		unsigned dropped = 0;
+
+		for (unsigned i = 0; i < 64 && (rd(SE(0x804)) & 0x1ffffff); i++, dropped++) {
+			(void)rd(SE(0x780));
+		}
+		hakios_say("bt-uart: power pulses sent (0xC0 at 2400 baud, 0xFC at 115200); %u words and S_IRQ %#x thrown away\n",
+		    dropped, rd(SE(0x640)));
+	}
+	wr(SE(0x648), 0xffffffff);
+	rx_word = 0;
+	rx_left = 0;
+	if (!(rd(SE(0x40)) & 0x1000)) {
+		wr(SE(0x630), START);
+	}
 	return true;
 }
 
@@ -432,9 +505,6 @@ transmit(const uint8_t *bytes, unsigned length)
 	return transmit_failed();
 }
 
-/* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
-static uint32_t rx_word;
-static unsigned rx_left;
 
 /*
  * A byte from the controller: one the FIFO's last word still holds whatever the time, else one that comes before
@@ -541,8 +611,9 @@ uart_loopback(void)
 	}
 	wr(SE(0x22c), 0);
 	/* (said, and nothing more: the controller may answer whatever the engine's own loop gave back) */
-	hakios_say("bt-uart: loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
-	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "");
+	hakios_say("bt-uart: loopback: %u of %u bytes back%s (%02x %02x %02x %02x %02x)\n", got, (unsigned)sizeof(probe),
+	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "", got > 0 ? back[0] : 0,
+	    got > 1 ? back[1] : 0, got > 2 ? back[2] : 0, got > 3 ? back[3] : 0, got > 4 ? back[4] : 0);
 	uart_stop_rx();
 	wr(SE(0x630), START);
 }
@@ -685,6 +756,25 @@ download(const char *name)
 		hakios_say("bt-uart: /%s/%s (%llu bytes) is neither a TLV file nor an ELF one\n", directory, name, (unsigned long long)size);
 		return false;
 	}
+	if (f.kind == BT_QCA_NVM && W->nvm_baud_byte) {
+		/* (a copy, changed: the image's file is read only) */
+		static uint8_t copy[16384];
+		unsigned changed;
+
+		if (size > sizeof(copy)) {
+			hakios_say("bt-uart: /%s/%s: %llu bytes, more than the %u a configuration may have here\n", directory, name,
+			    (unsigned long long)size, (unsigned)sizeof(copy));
+			return false;
+		}
+		memcpy(copy, data, (size_t)size);
+		changed = bt_qca_nvm_transport(copy, (uint32_t)size, W->nvm_baud_byte);
+		hakios_say("bt-uart: /%s/%s: %u HCI transport record(s) set to 115200 baud, without in-band sleep\n", directory,
+		    name, changed);
+		if (changed == 0) {
+			return false;
+		}
+		data = copy;
+	}
 	count = bt_qca_segments((uint32_t)size);
 	hakios_say("bt-uart: sending /%s/%s: %s, %llu bytes in %u segments (download mode %u, product %#x, ROM build %#x, "
 	    "patch %#x)\n", directory, name, f.kind == BT_QCA_PATCH ? "a TLV patch" : f.kind == BT_QCA_NVM ? "a TLV configuration" :
@@ -750,7 +840,7 @@ bt_cleanup(void)
 		rcg_changed = false;
 	}
 	if (pins_changed) {
-		for (unsigned i = 0; i < 5; i++) {
+		for (unsigned i = 0; i < BT_SAVED_PINS; i++) {
 			wr(GPIO_CFG(i == 4 ? W->sw_ctrl : W->uart_pins[i]), saved_pins[i]);
 		}
 		pins_changed = false;
@@ -874,13 +964,26 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	PE_parse_boot_argn("bt", &mode, sizeof(mode));
 	/* bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names */
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
+	/* bt_delay=SECONDS: wait that long first (a WCN3990 answers only once the modem runs: the 16.5 port started at
+	 * 30 s) */
+	{
+		int delay = 0;
+
+		if (PE_parse_boot_argn("bt_delay", &delay, sizeof(delay)) && delay > 0 && delay <= 600) {
+			hakios_say("bt-uart: waiting %d s first (bt_delay)\n", delay);
+			sleep_ms((uint32_t)delay * 1000);
+		}
+	}
 	se = ml_io_map(W->serial_engine, 0x4000);
 	wrapper = ml_io_map(W->wrapper, 0x1000);
 	gcc = ml_io_map(b->clocks.gcc, 0x60000);
-	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
-	db = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
-	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
-	if (!se || !wrapper || !gcc || !tlmm || !db || !rsc_base) {
+	tlmm = ml_io_map(W->tlmm ? W->tlmm : b->pins.tlmm, TLMM_SIZE);
+	/* (RPMh only for the supplies and the RF clock: a controller woken by pulses has its supplies on already) */
+	if (W->supply_count || W->rf_clock) {
+		db = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
+		rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
+	}
+	if (!se || !wrapper || !gcc || !tlmm || ((W->supply_count || W->rf_clock) && (!db || !rsc_base))) {
 		hakios_say("bt-uart: mapping failed\n");
 		goto done;
 	}
@@ -906,6 +1009,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			uart_state("after setup");
 			uart_loopback();
+			if (W->power_pulses && !power_pulses(ways[w].sampling)) {
+				goto failed;
+			}
 			hakios_say("bt-uart: sending HCI_Reset\n");
 			answered = transmit(reset, sizeof(reset)) && wait_event(false);
 			uart_state(answered ? "answered" : "no answer");
@@ -963,8 +1069,10 @@ hakios_bt_uart_init(void)
 	}
 	const struct hakios_board *b = hakios_board();
 
-	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
-	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db || !b->spmi.channels) {
+	if (!W->serial_engine || !W->wrapper || W->supply_count > 8 ||
+	    (!W->power_pulses && (!W->supply_count || !W->rf_clock || !W->enable_ppid || !b->spmi.channels)) ||
+	    ((W->supply_count || W->rf_clock) && (!b->rpmh.rsc || !b->rpmh.cmd_db)) ||
+	    !b->clocks.gcc || (!b->pins.tlmm && !W->tlmm)) {
 		hakios_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;
 	}

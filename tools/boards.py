@@ -147,8 +147,9 @@ BOARD_SCHEMA = {
                   'analog_enable': (int, False)},
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
-                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
-                  'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
+                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, False),
+                  'sw_ctrl': (int, False), 'supplies': ([str], False), 'supply_mv': ([int], False), 'rf_clock': (str, False),
+                  'power': (str, False), 'tlmm': (int, False), 'nvm_baud_byte': (int, False),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
@@ -317,8 +318,11 @@ def feature_needs(feature, board, soc):
     """What a board that lists the feature must have and has not, in words; [] when it has everything."""
     soc_file = 'soc.dtsi'
     needs = []
+    bt = board.get('bluetooth')
+    pulses = feature == 'bluetooth-wcn-uart' and isinstance(bt, dict) and bt.get('power') == 'pulses'
     for section in FEATURE_NEEDS.get(feature, ()):
-        if section not in soc:
+        # (a controller woken by pulses asks nothing of RPMh: its supplies are on already, there is no BT_EN)
+        if section not in soc and not (pulses and section == 'rpmh'):
             needs.append(f'[{section}] in {soc_file}')
     section = FEATURE_NEEDS_OF_BOARD.get(feature)
     if section and section not in board:
@@ -560,17 +564,30 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x60000')
     if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
         problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
-    pins = bt['uart_pins'] + [bt['sw_ctrl']]
-    if len(bt['uart_pins']) != 4 or len(set(pins)) != 5 or any(not 0 <= n <= 255 for n in pins):
-        problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are five distinct TLMM pins, 0 to 255')
+    pulses = bt.get('power', 'enable') == 'pulses'
+    if bt.get('power', 'enable') not in ('enable', 'pulses'):
+        problems.add(where, 'power is "enable" (the PMIC\'s BT_EN GPIO, the supplies voted: a WCN6750) or "pulses" (the '
+                     'controller woken over the UART, its supplies already on: a WCN3990)')
+    if not pulses and any(key not in bt for key in ('enable_ppid', 'sw_ctrl', 'supplies', 'supply_mv', 'rf_clock')):
+        problems.add(where, 'enable_ppid, sw_ctrl, supplies, supply_mv and rf_clock are needed unless power is "pulses"')
+        return
+    pins = bt['uart_pins'] + ([bt['sw_ctrl']] if 'sw_ctrl' in bt else [])
+    if len(bt['uart_pins']) != 4 or len(set(pins)) != len(pins) or any(not 0 <= n <= 255 for n in pins):
+        problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are distinct TLMM pins, 0 to 255')
     if not 1 <= bt['uart_function'] <= 15:
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
-    if not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88:
+    if 'tlmm' in bt and (not 0 < bt['tlmm'] <= 0xffffffff or bt['tlmm'] & 0xfffff):
+        problems.add(where, 'tlmm is the base of the TLMM tile the UART\'s pins are in (a whole megabyte)')
+    if bt.get('nvm_baud_byte', 1) not in (1, 2):
+        problems.add(where, 'nvm_baud_byte is the byte of the NVM\'s tag 17 that holds the UART speed: 2 before the WCN3991, 1 from it')
+    if 'enable_ppid' in bt and (not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88):
         problems.add(where, 'enable_ppid is a PMIC GPIO PPID (sid << 8 | base >> 8)')
-    names = bt['supplies'] + [bt['rf_clock']]
-    if not 1 <= len(bt['supplies']) <= 8 or len(names) != len(set(names)) or any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
+    supplies = bt.get('supplies', [])
+    names = supplies + ([bt['rf_clock']] if 'rf_clock' in bt else [])
+    if (not pulses and not 1 <= len(supplies)) or len(supplies) > 8 or len(names) != len(set(names)) or \
+            any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
         problems.add(where, 'supplies and rf_clock are distinct command database names, 1 to 8 characters; at most eight supplies')
-    if len(bt['supplies']) != len(bt['supply_mv']) or any(not 1 <= n <= 5000 for n in bt['supply_mv']):
+    if len(supplies) != len(bt.get('supply_mv', [])) or any(not 1 <= n <= 5000 for n in bt.get('supply_mv', [])):
         problems.add(where, 'supply_mv matches supplies in order, each 1 to 5000 millivolts')
     for key in ('firmware', 'rampatch', 'nvm'):
         if key in bt and not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', bt[key]):
@@ -1091,12 +1108,19 @@ def table_text(socs, boards):
         bt = board.get('bluetooth')
         if bt:
             out.append('\t\t.bluetooth = {')
-            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
-                out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl',
+                        'tlmm', 'nvm_baud_byte'):
+                if key in bt:
+                    out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            if bt.get('power') == 'pulses':
+                out.append('\t\t\t.power_pulses = 1,')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
-                out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
-            out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
-            out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
+                if key in bt:
+                    out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
+            if bt.get('supplies'):
+                out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
+            if 'rf_clock' in bt:
+                out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
             files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
         touch = board.get('touch')

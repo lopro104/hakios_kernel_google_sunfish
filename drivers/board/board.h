@@ -296,7 +296,12 @@ struct hakios_board {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
-		uint16_t enable_ppid;
+		uint16_t enable_ppid;           /* 0 with power_pulses: no BT_EN */
+		uint8_t power_pulses;           /* power = "pulses": the supplies already on (shared with Wi-Fi), the controller
+		                                 * woken over the UART (0xC0 at 2400 baud, 0xFC at 115200), no sw-ctrl: a WCN3990 */
+		uint8_t nvm_baud_byte;          /* the byte of the NVM's tag 17 with the UART speed (2 before the WCN3991, 1 from
+		                                 * it): set to 115200 and the in-band sleep bit cleared; 0: the NVM as it is */
+		uint32_t tlmm;                  /* the TLMM tile the UART's pins are in; 0: pins { }'s */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];

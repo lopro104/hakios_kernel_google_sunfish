@@ -320,6 +320,15 @@
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order
 		// supply-mv = <1800 864 1840 1256 1200 2156>; // millivolts, same order
 		// rf-clock = "C1A_E0";            // VRM clock: enable register at resource address +4
+		// power = "enable";               // "enable": BT_EN (enable-ppid) raised, the supplies and the RF clock voted,
+		//                                 // sw-ctrl waited for (a WCN6750); "pulses": the supplies on already (shared
+		//                                 // with Wi-Fi), the controller woken over the UART (0xC0 at 2400 baud, 0xFC at
+		//                                 // 115200), and enable-ppid, sw-ctrl, supplies, supply-mv, rf-clock left out
+		//                                 // (a WCN3990: the Pixel 4a)
+		// tlmm = <0x03d00000>;            // the TLMM tile the UART's pins are in, when it is not pins { }'s
+		// nvm-baud-byte = <2>;            // the NVM's tag 17 has in-band sleep or a faster UART on: the byte with
+		//                                 // its speed (2 before the WCN3991, 1 from it); both are turned off
+		//                                 // (115200) in what is sent. Left out: the NVM is sent as it is
 		// firmware = "fw-bt";          // the small image's directory with the controller's firmware (default fw)
 		// rampatch = "msbtfw11.mbn";   // the patch to its ROM, from the phone's own vendor/firmware (bt_fw=0: not sent)
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
