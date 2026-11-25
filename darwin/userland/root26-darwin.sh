@@ -64,6 +64,10 @@ pac_strip "$OBJ/var_store_guard"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# does a keychain item survive a reboot? (components/tests/keychain_test.c: read the last boot's, write this one's)
+$DYN -framework CoreFoundation -framework Security -o "$OBJ/keychain_test" "$RN/../components/tests/keychain_test.c"
+pac_strip "$OBJ/keychain_test"
+"$LDID" -S"$RN/../components/tests/keychain_test.entitlements" "$OBJ/keychain_test"
 # files from the computer into the Files app's "On My iPhone" at boot (components/files/drop.c; DROP=DIR below)
 $DYN -o "$OBJ/hakios-drop" "$RN/../components/files/drop.c"
 pac_strip "$OBJ/hakios-drop"
@@ -91,6 +95,7 @@ cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/hakios-bluetool" "$T/bin/hakios-bluetool"
 cp "$OBJ/hakios-drop" "$T/bin/hakios-drop"
+cp "$OBJ/keychain_test" "$T/bin/keychain_test"
 # DROP=DIR: that directory's files go to "On My iPhone" (rc.jobs: /hakios/bin/hakios-drop &). Yours, not the repository's.
 if [ -n "${DROP:-}" ] && [ -d "$DROP" ]; then
 	mkdir -p "$T/share/drop"
