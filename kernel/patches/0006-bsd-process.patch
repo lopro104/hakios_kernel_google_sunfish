@@ -114,12 +114,59 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  #if CONFIG_DTRACE
  extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
  extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
-@@ -181,6 +267,10 @@ unix_syscall(
+@@ -48,6 +134,43 @@ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const
+ static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
+ static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
+ static void     arm_prepare_syscall_return(const struct sysent *, struct arm_saved_state *, uthread_t, int);
++
++/*
++ * hakios: boot-arg errtrace=NAME [errtrace_errno=N]: every system call of a process called NAME (p_comm) that fails
++ * (with N alone, when given) is said in the loader's log: number, error, first three arguments, and where it was
++ * called from (pc, lr), at most 300 lines a boot. For finding which call gives a daemon the errno it dies of
++ * (fileindexerd: "Failed to init after preparing dependencies: ... Code=19").
++ */
++extern void loader_log_line(const char *line);
++
++static void
++hakios_errtrace(struct proc *proc, int code, int error, uthread_t uthread, struct arm_saved_state *state)
++{
++	static int ready, wanted, told;         /* ready: 0 not looked yet, 1 on, 2 off */
++	static char name[MAXCOMLEN + 1];
++	char line[200];
++
++	if (ready == 0) {
++		if (PE_parse_boot_argn("errtrace", name, sizeof(name)) && name[0] != 0) {
++			if (!PE_parse_boot_argn("errtrace_errno", &wanted, sizeof(wanted))) {
++				wanted = 0;
++			}
++			ready = 1;
++		} else {
++			ready = 2;
++		}
++	}
++	if (ready != 1 || error <= 0 || (wanted != 0 && error != wanted) || told >= 300 ||
++	    strncmp(proc->p_comm, name, sizeof(name)) != 0) {
++		return;
++	}
++	told++;
++	snprintf(line, sizeof(line), "errtrace: %s[%d] syscall %d error %d args 0x%llx 0x%llx 0x%llx pc 0x%llx lr 0x%llx\n",
++	    proc->p_comm, proc_getpid(proc), code, error, (unsigned long long)uthread->uu_arg[0],
++	    (unsigned long long)uthread->uu_arg[1], (unsigned long long)uthread->uu_arg[2],
++	    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state));
++	loader_log_line(line);
++}
+ static unsigned short arm_get_syscall_number(struct arm_saved_state *);
+ static void     arm_trace_unix_syscall(int, struct arm_saved_state *);
+ static void     arm_clear_syscall_error(struct arm_saved_state *);
+@@ -181,6 +304,13 @@ unix_syscall(
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
 +	if (__improbable(systrace_level != 0)) {
 +		systrace_report(proc, syscode, uthread, error);
++	}
++	if (__improbable(error != 0)) {
++		hakios_errtrace(proc, code, error, uthread, state);
 +	}
 +
  #if CONFIG_MACF
