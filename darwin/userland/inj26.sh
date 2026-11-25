@@ -83,7 +83,7 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # CoreBluetooth's synchronous requests answered at once while there is no Bluetooth (components/bluetooth/inject_nobt.c: chronod)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-nobt.dylib -lobjc -o "$O/libhakios-nobt.dylib" "$RN/../components/bluetooth/inject_nobt.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-nobt.dylib -framework IOKit -lobjc -o "$O/libhakios-nobt.dylib" "$RN/../components/bluetooth/inject_nobt.c"
 # BlueTool's boot contract answered for the controller the kernel has started, in Apple's BlueTool's place
 # (components/bluetooth/bluetool.c: a system image whose job still runs /usr/sbin/BlueTool)
 $DYN -DHAKIOS_BLUETOOL_LIBRARY -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -framework CoreFoundation \

@@ -153,7 +153,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
-/hakios/lib/libhakios-nobt.dylib chronod
+/hakios/lib/libhakios-nobt.dylib chronod Preferences
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
