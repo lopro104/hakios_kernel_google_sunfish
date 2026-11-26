@@ -557,7 +557,46 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
 --- a/osfmk/kern/thread_policy.c
 +++ b/osfmk/kern/thread_policy.c
-@@ -404,6 +404,16 @@ thread_policy_set_internal(
+@@ -49,6 +49,7 @@ static KALLOC_TYPE_DEFINE(thread_qos_override_zone,
+ #ifdef MACH_BSD
+ extern int      proc_selfpid(void);
+ extern char *   proc_name_address(void *p);
++extern int      proc_pid(struct proc *p);
+ extern void     rethrottle_thread(void * uthread);
+ #endif /* MACH_BSD */
+ 
+@@ -337,6 +338,30 @@ static_assert(offsetof(thread_time_constraint_with_priority_policy_data_t, compu
+ static_assert(offsetof(thread_time_constraint_with_priority_policy_data_t, constraint) == offsetof(thread_time_constraint_policy_data_t, constraint));
+ static_assert(offsetof(thread_time_constraint_with_priority_policy_data_t, preemptible) == offsetof(thread_time_constraint_policy_data_t, preemptible));
+ 
++/*
++ * HakiOS: a realtime request cut or refused, said for the first 24 of them: which program's numbers
++ * were made for a 24 MHz clock (the limits here are in this counter's ticks: min_rt_quantum 50 us,
++ * max_rt_quantum 50 ms).
++ */
++extern void loader_log_line(const char *line);   /* osfmk/arm64/loader_return.c */
++
++static void
++hakios_rt_note(thread_t thread, thread_time_constraint_with_priority_policy_t info, const char *what)
++{
++	static uint32_t said;
++	void *p = get_bsdtask_info(get_threadtask(thread));
++
++	if (os_atomic_inc_orig(&said, relaxed) >= 24) {
++		return;
++	}
++	char line[200];
++
++	snprintf(line, sizeof(line), "hakios: realtime request of %s[%d] %s: period %u computation %u constraint %u (limits %u..%u)\n",
++	    p ? proc_name_address(p) : "?", p ? proc_pid((struct proc *)p) : -1, what, info->period, info->computation,
++	    info->constraint, min_rt_quantum, max_rt_quantum);
++	loader_log_line(line);           /* (the loader's log: printf alone does not reach it) */
++}
++
+ kern_return_t
+ thread_policy_set_internal(
+ 	thread_t                     thread,
+@@ -404,10 +429,22 @@ thread_policy_set_internal(
  
  		info = (thread_time_constraint_with_priority_policy_t)policy_info;
  
@@ -569,11 +608,17 @@ diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
 +		 * limit instead of refused.
 +		 */
 +		if (info->computation > max_rt_quantum && info->constraint >= max_rt_quantum) {
++			hakios_rt_note(thread, info, "cut to the limit");
 +			info->computation = max_rt_quantum;
 +		}
  
  		if (info->constraint < info->computation ||
  		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {
++			hakios_rt_note(thread, info, "refused");
+ 			result = KERN_INVALID_ARGUMENT;
+ 			break;
+ 		}
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
