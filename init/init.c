@@ -997,6 +997,29 @@ boot_arg_preferences(void)
 			write_preferences(path, plist, "bluetoothd's low-power-core scan off");
 		}
 	}
+
+	/*
+	 * ipconfig_verbose=1: configd's IPConfiguration (DHCP, ARP, the Wi-Fi lease) says what it does -- its
+	 * SCPreferences "com.apple.IPConfiguration.control.plist", Verbose. Without it a Wi-Fi join's ~64 s in which
+	 * configd answered nothing (2026-11-26) left no line at all.
+	 */
+	{
+		const char *d = boot_arg("ipconfig_verbose");
+
+		if (d && *d == '1') {
+			static const char path[] =
+			    "/private/var/preferences/SystemConfiguration/com.apple.IPConfiguration.control.plist";
+			static const char plist[] =
+			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+			    "<plist version=\"1.0\">\n<dict>\n\t<key>Verbose</key>\n\t<true/>\n</dict>\n</plist>\n";
+			int put = put_preferences(path, plist, strlen(plist), 0644, 0, 0, "IPConfiguration verbose");
+
+			if (put != -2) {
+				printf("  IPConfiguration verbose: %s\n", put == 0 ? "set" : strerror(errno));
+			}
+		}
+	}
 }
 
 #define EPOCH_2100      4102444800L     /* 1 January 2100, in seconds since 1970 */
