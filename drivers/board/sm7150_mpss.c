@@ -5166,17 +5166,49 @@ ew_find_cur(void)
 	}
 	return -1;
 }
-/* true if another cache entry with the same SSID is the one to report instead of entry i; call with the lock held */
+/*
+ * The channels the last SCAN_REQ asked for (none: all). Darwin 27's request is 5528 bytes: the number of channels at 0x44,
+ * then {version, channel, flags} of 12 bytes each from 0x48. Auto-join asks for the known network's own channel only and
+ * CoreWiFi drops every result on another (CWFFilteredScanResults, "channel list"): answered from the whole cache, one
+ * record per SSID on its strongest band, no network was ever left for it and the phone never joined by itself.
+ */
+#define EW_SCAN_CHANS 64
+static uint32_t g_scan_chan[EW_SCAN_CHANS];
+static unsigned g_scan_nchan;
+
+static uint32_t ew_a80211_channel(uint16_t mhz);
+
+static bool
+ew_bss_in_scan(unsigned i)
+{
+	if (g_scan_nchan == 0) {
+		return true;
+	}
+	uint32_t ch = ew_a80211_channel(wp.bss[i].mhz);
+
+	for (unsigned c = 0; c < g_scan_nchan; c++) {
+		if (g_scan_chan[c] == ch) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* true if entry i is not to be reported: on a channel not asked for, or another cache entry with the same SSID (on one
+ * asked for) is the one to report instead; call with the lock held */
 static bool
 ew_bss_shadowed(unsigned i)
 {
+	if (!ew_bss_in_scan(i)) {
+		return true;
+	}
 	if (wp.bss[i].ssid[0] == '\0') {
 		return false;
 	}
 	bool imine = jn.connected && memcmp(wp.bss[i].bssid, jn.bssid, 6) == 0;
 
 	for (unsigned k = 0; k < wp.nbss && k < 48; k++) {
-		if (k == i || strcmp(wp.bss[k].ssid, wp.bss[i].ssid) != 0) {
+		if (k == i || strcmp(wp.bss[k].ssid, wp.bss[i].ssid) != 0 || !ew_bss_in_scan(k)) {
 			continue;
 		}
 		bool kmine = jn.connected && memcmp(wp.bss[k].bssid, jn.bssid, 6) == 0;
@@ -5400,6 +5432,16 @@ ew_a80211_scanrec(uint8_t out[1160], unsigned k)
 	memcpy(out + 0x1c, wp.bss[k].bssid, 6);
 	out[0x60] = (uint8_t)slen;
 	memcpy(out + 0x61, ssid, MIN(slen, (unsigned)32));
+	{
+		/* AGE (ms since the access point was heard): a real driver never says 0; a80211_age=N tries another value */
+		static uint32_t age = 0xffffffffu;
+
+		if (age == 0xffffffffu) {
+			age = 1;
+			PE_parse_boot_argn("a80211_age", &age, sizeof(age));
+		}
+		memcpy(out + 0x84, &age, 4);
+	}
 
 	uint32_t max_out_ie = MIN((uint32_t)wp.bss[k].ie_len, (uint32_t)(1160 - 0x8c));
 	uint32_t valid_out_ie = 0;
@@ -5651,6 +5693,75 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 
 			if (nscan++ < 40) {
 				ev("A80211: scan request #%u (%u networks cached)", nscan, wp.nbss);
+			}
+			{
+				/* the channels it asks for (see g_scan_chan): kept for the SCAN_RESULTs that follow */
+				uint32_t head[0x48 / 4], n = 0;
+				unsigned got = 0;
+
+				if (rq->req_len >= 0x48 && copyin((user_addr_t)rq->req_data, head, sizeof(head)) == 0) {
+					n = head[0x44 / 4];
+				}
+				if (n > 0 && n <= EW_SCAN_CHANS && rq->req_len >= 0x48 + 12 * n) {
+					uint32_t ent[3 * EW_SCAN_CHANS];
+
+					if (copyin((user_addr_t)rq->req_data + 0x48, ent, 12 * n) == 0) {
+						for (unsigned c = 0; c < n; c++) {
+							g_scan_chan[c] = ent[3 * c + 1];
+						}
+						got = n;
+					}
+				}
+				BSS_LOCK();
+				g_scan_nchan = got;
+				BSS_UNLOCK();
+				{
+					static unsigned nsaid;
+
+					if (got > 0 && got <= 3 && nsaid++ < 20) {
+						ev("A80211: scan request for %u channel(s): %u %u %u", got, g_scan_chan[0], got > 1 ? g_scan_chan[1] : 0,
+						    got > 2 ? g_scan_chan[2] : 0);
+					}
+				}
+			}
+			{
+				/*
+				 * a80211_scan_dump=N: the first N scan requests' non-zero 32-bit words (offset:value), to learn Darwin 27's
+				 * 5528-byte request (its channel list and SSIDs) -- the scans auto-join asks for found nothing it kept
+				 */
+				static uint32_t dumps = 0xffffffffu;
+
+				if (dumps == 0xffffffffu) {
+					dumps = 0;
+					PE_parse_boot_argn("a80211_scan_dump", &dumps, sizeof(dumps));
+				}
+				if (dumps > 0 && rq->req_len >= 4) {
+					size_t len = MIN((size_t)rq->req_len, (size_t)6144);
+					uint32_t *req = kalloc_data(len, Z_WAITOK | Z_ZERO);
+
+					dumps--;
+					if (req != NULL && copyin((user_addr_t)rq->req_data, req, len) == 0) {
+						char line[200];
+						size_t at = 0;
+
+						for (size_t w = 0; w < len / 4; w++) {
+							if (req[w] == 0) {
+								continue;
+							}
+							at += (size_t)snprintf(line + at, sizeof(line) - at, " %zx:%x", w * 4, req[w]);
+							if (at > sizeof(line) - 24) {
+								ev("A80211: scan req words%s", line);
+								at = 0;
+							}
+						}
+						if (at > 0) {
+							ev("A80211: scan req words%s", line);
+						}
+					}
+					if (req != NULL) {
+						kfree_data(req, len);
+					}
+				}
 			}
 			err = 0;
 			if (nt_us() - g_last_scan_us >= 20000000ull && (up || g_wlan_thread_running)) {
