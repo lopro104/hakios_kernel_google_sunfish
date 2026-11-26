@@ -3372,6 +3372,7 @@ have_pool:
 }
 
 static void wp_hist(uint32_t key);
+static void jn_note_frame(const char *dir, const uint8_t *eth, size_t len);
 static void wp_hist_dump(void);
 
 /* HTC send on source ring r (0 = CE0, 1 = CE3): 8-byte header + payload; the write index goes through the shadow registers */
@@ -4324,6 +4325,7 @@ jn_tx_eth(const uint8_t *eth, size_t len, bool eapol)
 	}
 	fr = wp.pool + JN_TXFR_OFF + (uint64_t)id * 2048;
 	n = swu_eth_to_nwifi(eth, len, jn.bssid, fr, 2048);
+	jn_note_frame(jn.ptk_installed ? "tx" : "tx (before the key)", eth, len);
 	{
 		/* what kind of frame this is, for the history ring: class (1 arp, 2 udp, 3 tcp, 4 icmp, 5 ipv6, 6 other), multicast bit, length */
 		uint16_t et = (uint16_t)((eth[12] << 8) | eth[13]);
@@ -4757,6 +4759,53 @@ jn_rx_repost(uint64_t pa)
 	wp.rx_idx = (wp.rx_idx + 1) & (WP_HTT_RINGSZ - 1);
 }
 
+/*
+ * Every DHCP message (BOOTP, UDP 67/68) and ARP frame through the station, both ways, in the event log (mpss_log=1):
+ * the type, transaction and size, no addresses. A join's IPv4 address came ~66 s after the link (run 2026-11-26 04:50)
+ * although the access point answered in 0.13 s: this says which of DHCP's messages go out and come back.
+ */
+static void
+jn_note_frame(const char *dir, const uint8_t *eth, size_t len)
+{
+	uint16_t et;
+
+	if (len < 14) {
+		return;
+	}
+	et = (uint16_t)((eth[12] << 8) | eth[13]);
+	if (et == 0x0806 && len >= 42) {
+		ev("NET %s ARP op %u%s", dir, (unsigned)((eth[20] << 8) | eth[21]), memcmp(eth + 28, eth + 38, 4) == 0 ? " (announcement/probe for its own address)" : "");
+		return;
+	}
+	if (et == 0x0800 && len >= 14 + 20 + 8 + 240 && eth[23] == 17) {
+		const uint8_t *ip = eth + 14, *udp = ip + (ip[0] & 0xf) * 4u, *d = udp + 8;
+		uint16_t sp, dp;
+		unsigned type = 0;
+
+		if ((size_t)(d - eth) + 240 > len) {
+			return;
+		}
+		sp = (uint16_t)((udp[0] << 8) | udp[1]);
+		dp = (uint16_t)((udp[2] << 8) | udp[3]);
+		if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) {
+			return;
+		}
+		for (const uint8_t *o = d + 240; o + 2 <= eth + len && o[0] != 255;) {
+			if (o[0] == 0) {
+				o++;
+				continue;
+			}
+			if (o[0] == 53 && o[1] >= 1 && o + 3 <= eth + len) {
+				type = o[2];
+				break;
+			}
+			o += 2 + o[1];
+		}
+		ev("NET %s DHCP type %u (1 discover 2 offer 3 request 5 ack 6 nak) xid %02x%02x%02x%02x, %zu bytes, %s", dir, type,
+		    d[4], d[5], d[6], d[7], len, (eth[0] & 1) ? "broadcast" : "unicast");
+	}
+}
+
 static void
 jn_rx_frame(const uint8_t *buf, uint16_t mlen)
 {
@@ -4790,6 +4839,7 @@ jn_rx_frame(const uint8_t *buf, uint16_t mlen)
 		wp_hist(0x60000000u | (cls << 20) | ((eth[0] & 1u) << 16) | (uint32_t)MIN(n, (size_t)0xffff));
 	}
 	jn.rx_frames++;
+	jn_note_frame("rx", eth, n);
 	if (jn.rx_logged < 3) {
 		jn.rx_logged++;
 		ev("JOIN: rx %zu bytes type %02x%02x from %02x%02x%02x%02x%02x%02x", n, eth[12], eth[13], eth[6], eth[7], eth[8], eth[9], eth[10], eth[11]);
