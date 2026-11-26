@@ -19,6 +19,14 @@ with something the user can see or hear, and a NOTES entry.
 | Boot time | backboardd ~55 s to first frame; makes 4 daemons abort once per boot |
 | Sensors, camera, cellular, fingerprint, Files app | not started / broken |
 
+## Phase 0 — A trail for freezes (do first, small)
+
+The phone froze overnight 2026-11-26/27 with the PC in Windows: USB dead ('device not accepting address'), and
+nothing in logdump (written only when a run returns to the loader). Until a kernel-side save exists, keep
+scratchpad trail/trail.sh running on the PC (live log every 60 s, last 120 kept, summary.txt: uptime, temp,
+battery, newest os_log time). Then: the kernel writes its log ring to the logdump partition every N minutes
+(boot-arg), so a freeze with the PC off still leaves the last minutes.
+
 ## Phase 1 — Sound out of the phone (speaker)  ← next
 
 Goal: ringtones, alerts, keyboard clicks, video sound from the bottom speaker, at a safe level.
