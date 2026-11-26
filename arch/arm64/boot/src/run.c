@@ -463,6 +463,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			dt_prop(&w, "hakios-bluetooth-address", own, sizeof(own));
 			print("bluetooth: the phone's own address passed on (not shown)\n");
 		}
+		/*
+		 * the Wi-Fi station's, for the WLAN driver (board/sm7150_mpss.c reads hakios-wlan-address before its
+		 * VDEV_CREATE): ABL's wlan_mac1, the address Android uses; without it every build had one made-up address.
+		 * Not mac-address-wifi0, which stays this unit's own (MobileGestalt). Not printed.
+		 */
+		if (abl_address("wlan_mac1", "androidboot.wifimacaddr=", own)) {
+			dt_prop(&w, "hakios-wlan-address", own, sizeof(own));
+			print("wlan: the phone's own address passed on (not shown)\n");
+		}
 	}
 	dt_prop(&w, "boot-manifest-hash", unit.manifest_hash, sizeof(unit.manifest_hash));
 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
