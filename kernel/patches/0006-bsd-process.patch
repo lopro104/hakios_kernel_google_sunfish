@@ -236,6 +236,30 @@ diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
  	{
  		void *naked_ptr = model_cred->cr_label;
  		void *signed_ptr;
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,18 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
++	/*
++	 * HakiOS: an event too big for one mbuf goes in a cluster (up to 2 KB) instead of being refused. Darwin 27's
++	 * APPLE80211_M_ASSOC_DONE carries 540 bytes (580 with the header and the interface's name), which Apple's
++	 * DriverKit driver hands over through its user client; our Wi-Fi driver posts it as a kernel event, and with
++	 * EMSGSIZE here it never reached wifid: every join was given up after 30 s (-3905) although the station had joined.
++	 */
++	if (total_size > MCLBYTES) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+-	m = m_get(wait, MT_DATA);
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c

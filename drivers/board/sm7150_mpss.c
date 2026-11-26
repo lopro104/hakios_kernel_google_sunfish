@@ -5237,7 +5237,14 @@ ew_a80211_event(uint32_t code, const void *payload, size_t plen)
 		km.dv[1].data_length = (uint32_t)plen;
 		km.dv[1].data_ptr = __DECONST(void *, payload);
 	}
-	(void)kev_post_msg(&km);
+	{
+		/* (a refused event is said: the 540-byte ASSOC_DONE was refused, EMSGSIZE, for one mbuf, and nobody knew) */
+		int err = kev_post_msg(&km);
+
+		if (err != 0) {
+			ev("A80211: event %u (%u bytes) NOT posted: error %d", code, (unsigned)plen, err);
+		}
+	}
 }
 
 /*
