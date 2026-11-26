@@ -2283,6 +2283,23 @@ system_image_applications(void)
 	check(ok, "the applications in /private/var/jb/Applications among the system's own");
 }
 
+/*
+ * Launchd jobs added to a system image of ours without installing it again (4.3 GB through Android): launchd takes
+ * its jobs from the cache in System/Library/xpc (launchd.plist), not from the LaunchDaemons directory, so this image's
+ * /jobcache -- the installed image's xpc directory with the extra jobs in its cache (root26-darwin.sh, EXTRA_JOBS) --
+ * is bound over it, before the rc file starts launchd.
+ */
+static void
+system_image_jobcache(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/jobcache/launchd.plist", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/hakios/jobcache", "/System/Library/xpc"), "this image's launchd job cache (extra jobs) on the system's");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2336,6 +2353,7 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	system_image_hal();
 	system_image_applications();
+	system_image_jobcache();
 	configure_inject();
 	configure_vnodes();
 	run_rc(in_image("/etc/rc"));

@@ -28,10 +28,13 @@ JOBS=${JOBS-"
 	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.SpringBoard
-	com.apple.wifid
+	com.apple.wifid com.apple.wifianalyticsd
 "}
 # (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
 # bsd/dev/board/apple80211.c. Where there is no radio it starts, finds none and waits.)
+# (wifianalyticsd: named because mkjobs.py's DENY word 'wifi' stops it. Without it each of wifid's WAClient calls
+# waits 15 s for a service nobody serves. With it those stalls are gone, but a join still fails the same way --
+# IPv4 callback ~66 s after link up, "Failed to join -3905" ~93 s after the request: fixed timers, not this.)
 [ -f "$OBJ/libhakios.dylib" ] || { echo "root26-darwin.sh: no libraries in $OBJ: darwin/userland/inj26.sh first" >&2; exit 1; }
 [ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
 
@@ -290,6 +293,30 @@ PY
 # airplayd: the audio server starts it to look for AirPlay routes, and it dies at once (SIGSEGV), every 5 s.
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
+# EXTRA_JOBS: jobs that reach the phone in this (small) image, not in the installed system image, until that is made
+# again (4.3 GB through Android): launchd takes its jobs from the cache launchd_cache_loader hands it, not from the
+# LaunchDaemons directory (a union mount over that changed nothing), so /jobcache here is the installed image's
+# System/Library/xpc ($IOS/image-tree, which made it) with these jobs added to its launchd.plist; init's
+# system_image_jobcache binds it over the system's. (Not by launchd_unsecure_cache=PATH: with a path the loader
+# asks AMFI, which this kernel has not got, and the boot panics, "launchd_cache_loader exited: Unable to find AMFI".)
+rm -rf "$T/jobs-extra" "$T/jobcache"
+mkdir -p "$T/jobcache"
+cp -p "$IOS/image-tree/System/Library/xpc/"* "$T/jobcache/"
+python3 - "$IOS/image-tree/System/Library/xpc/launchd.plist" "$J" "$T/jobcache/launchd.plist" ${EXTRA_JOBS-com.apple.wifianalyticsd} <<'PY'
+import os, plistlib, sys
+src, jobs, out, labels = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+with open(src, 'rb') as f:
+    cache = plistlib.load(f)
+for label in labels:
+    path = os.path.join(jobs, label + '.plist')
+    if os.path.exists(path):
+        with open(path, 'rb') as f:
+            cache['LaunchDaemons']['/System/Library/LaunchDaemons/' + label + '.plist'] = plistlib.load(f)
+        print('  extra job', label)
+with open(out, 'wb') as f:
+    plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
+print('  job cache:', len(cache['LaunchDaemons']), 'jobs')
+PY
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
