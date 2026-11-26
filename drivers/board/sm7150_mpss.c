@@ -5555,6 +5555,18 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			err = 0;
 		}
 		break;
+	case 564:                                               /* the event filter (Apple80211FilterMonitoringEvent): taken */
+		/*
+		 * 33 bytes: a flag and a 32-byte bitmap of the events wifid wants (IO80211.framework sets it with
+		 * Apple80211SetWithIOCTL(0x234, 33)). Refused, WiFiDeviceScheduleWithQueue failed ("monitoring
+		 * Apple80211FilterMonitoringEvent failed"), the device was never scheduled and its dynamic store
+		 * session never made: wifid never saw en0 become routable, gave each join up after 120 s and never kept
+		 * a network. The few events this driver posts go out whatever the filter says.
+		 */
+		if (set) {
+			err = 0;
+		}
+		break;
 	case 552:                                               /* DEVICE_TYPE_IN_DHCP_ALLOW: none (0) */
 		/*
 		 * wifid reads it in its link-up handling (WFMacRandomisation, __WiFiDeviceProcessLinkEvent); refused
@@ -5821,6 +5833,15 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		break;
 	}
 	default:
+		/*
+		 * A setting this driver has no use for is taken, not refused: wifid tells the driver its IPv4 and IPv6
+		 * parameters, a DHCP renewal wake event and more once a link is up, and refused (-3903, "Setting IPv4
+		 * params failed") it never counted the join done and gave it up ("Failed to join -3905"). An unknown GET
+		 * stays unsupported: an answer made up would be worse than none.
+		 */
+		if (set) {
+			err = 0;
+		}
 		break;
 	}
 	{
