@@ -767,6 +767,42 @@ loader_return_timer_init(void)
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
 
 /*
+ * stacks_every=N: the processes of stacks= (default backboardd SpringBoard) every N seconds, from N on,
+ * for a stall that comes at a time nobody can pick -- configd's ~64 s silence after a Wi-Fi join
+ * (stacks="configd wifid" stacks_every=10): the threads' user stacks while it lasts.
+ */
+static thread_call_t stacks_every_call;
+static uint32_t stacks_every;
+
+static void
+stacks_every_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	hk_stack_snapshot();
+	clock_interval_to_deadline(stacks_every, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(stacks_every_call, deadline);
+}
+
+__startup_func
+static void
+stacks_every_init(void)
+{
+	uint64_t deadline;
+
+	if (!PE_parse_boot_argn("stacks_every", &stacks_every, sizeof(stacks_every)) || stacks_every == 0) {
+		return;
+	}
+	if (stacks_every < 2) {
+		stacks_every = 2;
+	}
+	stacks_every_call = thread_call_allocate(stacks_every_fire, NULL);
+	clock_interval_to_deadline(stacks_every, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(stacks_every_call, deadline);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, stacks_every_init);
+
+/*
  * A loader that watches from another core also listens to the host, and passes on a request to
  * end the run ("bench stop") by setting loader_live.stop. Look once a second.
  */
@@ -1080,6 +1116,12 @@ hk_stack_snapshot(void)
 		return;
 	}
 	PE_parse_boot_arg_str("stacks", wanted, sizeof(wanted));
+	/* (a boot-arg ends at a space: stacks=configd,wifid names two) */
+	for (char *c = wanted; *c; c++) {
+		if (*c == ',') {
+			*c = ' ';
+		}
+	}
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, task, task_t, tasks) {
 		void *p = get_bsdtask_info(task);
