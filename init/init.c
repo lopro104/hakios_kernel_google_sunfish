@@ -1196,8 +1196,9 @@ mount_writable(void)
 		} else if (count == 6 && f[0][0] == 'f') {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image;
 			 * on the kept volume only if it is not there yet -- what Darwin made of it since is what counts */
-			if (var_kept && lstat(f[4], &st) == 0) {
-				/* (kept) */
+			if (var_kept && lstat(f[4], &st) == 0 && strncmp(f[4], "/private/var/preferences/Logging/", sizeof("/private/var/preferences/Logging/") - 1) != 0) {
+				/* (kept; a logging profile of the image's LOGGING_DEBUG is laid over what is there: wifid writes its own
+				 * com.apple.WiFiPolicy.plist at Default, and the kept one won) */
 			} else if (strcmp(f[4], "/private/var/keybags/persona.kb") == 0 && boot_arg("var_seed_persona") != NULL &&
 			    strcmp(boot_arg("var_seed_persona"), "0") == 0) {
 				/* boot-arg var_seed_persona=0: no empty persona manifest made -- usermanagerd's own first boot instead */
