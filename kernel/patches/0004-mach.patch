@@ -554,6 +554,26 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -404,6 +404,16 @@ thread_policy_set_internal(
+ 
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
++		/*
++		 * HakiOS: Apple's code asks for at most 1200000 ticks of computation -- the 50 ms limit on a 24 MHz
++		 * clock (the audio HAL's IO thread: period 1638400, computation 1200000). On a 19.2 MHz counter 50 ms
++		 * is 960000 ticks, so the request was refused, the HAL's IO thread failed to start and audiomxd
++		 * aborted ~80 s into every boot ('RPC timeout within audiomxd'). Too much computation is cut to the
++		 * limit instead of refused.
++		 */
++		if (info->computation > max_rt_quantum && info->constraint >= max_rt_quantum) {
++			info->computation = max_rt_quantum;
++		}
+ 
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
