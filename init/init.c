@@ -1239,10 +1239,24 @@ mount_writable(void)
 		tv.tv_sec = e != NULL ? decimal_at_most(e, EPOCH_2100) : 0;
 		host_rtc_offset_known = 0;
 		if (tv.tv_sec > 1600000000 && tv.tv_sec < EPOCH_2100) {
-			int set = settimeofday(&tv, NULL) == 0;
+			/*
+			 * (the kernel took epoch= as the time of its own start and has counted on since: a clock already at or
+			 * past it is the better one -- set back to epoch= here, the phone ran ~a minute slow until the network
+			 * corrected it, a jump of the wall clock that looked like a 64 s stall of configd after a Wi-Fi join)
+			 */
+			struct timeval now = { 0, 0 };
+			int set;
 			long rtc;
 
-			printf("  wall clock set to %ld: %s\n", (long)tv.tv_sec, set ? "ok" : strerror(errno));
+			gettimeofday(&now, NULL);
+			if (now.tv_sec >= tv.tv_sec) {
+				printf("  wall clock already at %ld, %ld s past epoch=: kept\n", (long)now.tv_sec, (long)(now.tv_sec - tv.tv_sec));
+				tv = now;
+				set = 1;
+			} else {
+				set = settimeofday(&tv, NULL) == 0;
+				printf("  wall clock set to %ld: %s\n", (long)tv.tv_sec, set ? "ok" : strerror(errno));
+			}
 			/* (the count read at once: the host's time and it are of the same moment) */
 			host_rtc_offset_known = set && rtc_count(&rtc);
 			host_rtc_offset = host_rtc_offset_known ? tv.tv_sec - rtc : 0;

@@ -215,9 +215,16 @@ GenericARMPE::probe(IOService * provider, SInt32 * score)
 	return this;
 }
 
+static void findBootEpoch(void);
+
 bool
 GenericARMPE::start(IOService * provider)
 {
+	/*
+	 * The time of day from epoch= now, near the kernel's start, which is when the host took it: the first to ask the
+	 * time used to fix it, ~85 s later, and the phone's clock ran that much slow until the network set it right
+	 */
+	findBootEpoch();
 	if (!super::start(provider)) {
 		return false;
 	}
