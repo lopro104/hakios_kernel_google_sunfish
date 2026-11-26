@@ -1149,9 +1149,14 @@ mount_writable(void)
 		/*
 		 * MobileGestalt's cache is made anew at every boot: what this machine has depends on the boot's arguments
 		 * (torch=N gives the camera its flash), which a cache of an earlier boot knows nothing of (var_store skips
-		 * it for the same reason)
+		 * it for the same reason). mg_keep=1 keeps it: a cache edited by hand (ArtworkDeviceSubType for the Dynamic
+		 * Island, ...) lives only as long as nothing removes it, and stays right only while the boot's arguments do.
 		 */
-		if (unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+		const char *keep = boot_arg("mg_keep");
+
+		if (keep != NULL && strcmp(keep, "0") != 0) {
+			printf("  MobileGestalt's cache kept (mg_keep)\n");
+		} else if (unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
 		    "com.apple.MobileGestalt.plist") == 0) {
 			printf("  MobileGestalt's cache of the last boot removed\n");
 		}
