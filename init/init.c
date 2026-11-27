@@ -2335,6 +2335,25 @@ system_image_applications(void)
 		printf("  bindfs /private/var/jb/Applications on /Applications, union: %s\n", strerror(errno));
 	}
 	check(ok, "the applications in /private/var/jb/Applications among the system's own");
+	/*
+	 * The ringtones: the pruned system image leaves /Library/Ringtones out (darwin/tools/select-system.py skipped
+	 * it), and Settings' Ringtone page then plays nothing and falls back to Reflection. A copy kept on the data volume
+	 * (/private/var/hakios/Library/Ringtones, put there over SSH) is bound over it, until a system image carries them.
+	 */
+	{
+		struct stat rt;
+
+		/* (the pruned image has no /Library/Ringtones to mount on: /private/var/hakios/Library is laid over /Library as a
+		 * union, as /Applications is above, and the system's own entries of /Library are found below it) */
+		if (stat("/private/var/hakios/Library/Ringtones/Reflection.m4r", &rt) == 0) {
+			int union_ok = mount("bindfs", "/Library", MNT_RDONLY | MNT_UNION, (void *)"/private/var/hakios/Library") == 0;
+
+			if (!union_ok) {
+				printf("  bindfs /private/var/hakios/Library on /Library, union: %s\n", strerror(errno));
+			}
+			check(union_ok, "the ringtones (/private/var/hakios/Library) among /Library's own");
+		}
+	}
 }
 
 /*
