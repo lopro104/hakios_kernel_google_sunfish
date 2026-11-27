@@ -27,7 +27,7 @@ scratchpad trail/trail.sh running on the PC (live log every 60 s, last 120 kept,
 battery, newest os_log time). Then: the kernel writes its log ring to the logdump partition every N minutes
 (boot-arg), so a freeze with the PC off still leaves the last minutes.
 
-## Phase 1 — Sound out of the phone (speaker)  ← next
+## Phase 1 — Sound out of the phone (speaker)  ✓ DONE 2026-11-27 (hakios26 475a0393, adsp=9 default; loudness tuning left)
 
 Goal: ringtones, alerts, keyboard clicks, video sound from the bottom speaker, at a safe level.
 
@@ -59,6 +59,11 @@ Risks: speaker damage from too much power (guard + start quiet; never bypass); t
 Goal: music to Bluetooth headphones/speaker. *User: connect a device, play something.* If silent: log
 bluetoothd + audiomxd routing (`exec_env=…` hung the boot once on 2026-11-26 21:19 — use `stacks=` instead or log only
 one daemon), A2DP over our UART link (3 Mbaud is enough for SBC).
+
+## Phase 2b — 3.5 mm headphone jack (user's ask, after Bluetooth audio)
+
+The Pixel 4a's jack: the codec, its detection and the headphone path through the DSP (another AFE port); find them in
+Android's device tree and the 16.5 research (Yofuness/ios-sunfish), then a HAL output device for Darwin.
 
 ## Phase 3 — Microphone
 
