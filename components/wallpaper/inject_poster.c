@@ -657,3 +657,57 @@ poster_init(void)
 	original_create_descriptor = (create_descriptor_fn)method_setImplementation(create_d, (IMP)create_descriptor);
 	say("hakios: PosterBoard: a hero poster asked of Mercury becomes the collections poster\n");
 }
+
+/*
+ * HEIC written as PNG. PosterBoard saves some of its snapshots as HEIC; this phone has no HEVC encoder
+ * (CMPhotoCompressionSessionAddImage: kCMBaseObjectError_UnsupportedOperation, codec 'hvc1'), the write fails, and
+ * Settings > Wallpaper showed a grey card. An image destination asked for HEIC/HEIF is made a PNG one instead:
+ * CGImageSource finds the format from the bytes, whatever the file is called.
+ */
+typedef struct CGImageDestination *CGImageDestinationRef;
+typedef struct CGDataConsumer *CGDataConsumerRef;
+extern CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStringRef type, size_t count, CFDictionaryRef options);
+extern CGImageDestinationRef CGImageDestinationCreateWithData(CFMutableDataRef data, CFStringRef type, size_t count, CFDictionaryRef options);
+extern CGImageDestinationRef CGImageDestinationCreateWithDataConsumer(CGDataConsumerRef consumer, CFStringRef type, size_t count,
+    CFDictionaryRef options);
+
+static CFStringRef
+no_heic(CFStringRef type)
+{
+	static int said;
+
+	if (type != NULL && (CFEqual(type, CFSTR("public.heic")) || CFEqual(type, CFSTR("public.heics")) ||
+	    CFEqual(type, CFSTR("public.heif")) || CFEqual(type, CFSTR("public.avci")))) {
+		if (said++ < 4) {
+			say("hakios: PosterBoard: a HEIC image written as PNG (no HEVC encoder)\n");
+		}
+		return CFSTR("public.png");
+	}
+	return type;
+}
+
+static CGImageDestinationRef
+png_with_url(CFURLRef url, CFStringRef type, size_t count, CFDictionaryRef options)
+{
+	return CGImageDestinationCreateWithURL(url, no_heic(type), count, options);
+}
+
+static CGImageDestinationRef
+png_with_data(CFMutableDataRef data, CFStringRef type, size_t count, CFDictionaryRef options)
+{
+	return CGImageDestinationCreateWithData(data, no_heic(type), count, options);
+}
+
+static CGImageDestinationRef
+png_with_consumer(CGDataConsumerRef consumer, CFStringRef type, size_t count, CFDictionaryRef options)
+{
+	return CGImageDestinationCreateWithDataConsumer(consumer, no_heic(type), count, options);
+}
+
+__attribute__((used)) static struct {
+	const void *ours, *theirs;
+} interposed[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)png_with_url, (const void *)CGImageDestinationCreateWithURL },
+	{ (const void *)png_with_data, (const void *)CGImageDestinationCreateWithData },
+	{ (const void *)png_with_consumer, (const void *)CGImageDestinationCreateWithDataConsumer },
+};
