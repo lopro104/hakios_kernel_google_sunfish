@@ -2871,6 +2871,76 @@ step_port(uint32_t hold_seconds, bool with_amp, bool with_tone, bool darwin)
 	}
 }
 
+/*
+ * ---- step 11: the headphones' path, a look (docs/PLAN-ios27.md phase 2b). Read only. ----
+ * The 3.5 mm jack is the WCD937x's, fed over the RX SoundWire master (0x62ef0000) by bolero's RX macro
+ * (rx-macro@62ee0000), whose two clocks the DSP gives out (Android's audio-ref-clk nodes rx_core_clk and
+ * rx_npl_clk: AFE clocks 0x30e and 0x30f at 22.5792 MHz). The macro's registers are read only with both clocks
+ * on (an access to a block without its clock may hang the bus); its registers are at 0x62ee0000 + (Android's
+ * register - RX_START_OFFSET 0x1000), bolero-cdc-registers.h. The SoundWire master needs the macro's SWR clock,
+ * which is the next step's: it is not touched here.
+ */
+#define AFE_CLK_RX_CORE         0x30eu
+#define AFE_CLK_RX_NPL          0x30fu
+#define RX_MACRO_PA             0x62ee0000ul
+
+static bool
+rx_clock(uint32_t id, bool enable)
+{
+	uint32_t body[12] = { 32, 0, 0, 0, 0x0001028F, 0x00010290, 20, 1 /* version */, id, 22579200,
+		              1 /* attribute 1 (couple no), root 0 */, enable };
+	char what[64];
+
+	snprintf(what, sizeof(what), "the RX macro's clock %#x, 22.5792 MHz, %s", id, enable ? "on" : "off");
+	return afe_do(what, 0, AFE_SVC_SET_PARAM, body, sizeof(body));
+}
+
+static void
+step_hp_look(void)
+{
+	static const struct { uint32_t offset; const char *name; } regs[] = {
+		{ 0x000, "TOP_CFG0" }, { 0x004, "TOP_CFG1" }, { 0x100, "CLK_RST_CTRL_MCLK_CONTROL" },
+		{ 0x104, "CLK_RST_CTRL_FS_CNT_CONTROL" }, { 0x108, "CLK_RST_CTRL_SWR_CONTROL" },
+	};
+	struct { uint32_t block; char name[8]; } vote = { 3, "hakios" };   /* AFE_LPASS_CORE_HW_MACRO_BLOCK: the codec macros (2 is the AV timer: an SError on the macro) */
+	uint32_t handle = 0;
+	bool voted = false, core, npl;
+
+	say("adsp: step 11: the headphones' path, a look: the RX macro's clocks and registers (read only)\n");
+	if (apr_call(APR_SVC_AFE, 0, AFE_HW_VOTE, &vote, sizeof(vote)) && apr.last_opcode == 0x000100F5u) {
+		voted = true;
+		handle = apr.last_words[0];
+	}
+	say("adsp: AFE: the vote for LPASS's macros (block 3): %s\n", voted ? "a handle" : "none; going on without");
+	core = rx_clock(AFE_CLK_RX_CORE, true);
+	npl = core && rx_clock(AFE_CLK_RX_NPL, true);
+	if (core && npl) {
+		vm_offset_t rx = ml_io_map(RX_MACRO_PA, 0x1000);
+
+		if (rx != 0) {
+			for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+				uint32_t v = *(volatile uint32_t *)(rx + regs[i].offset);
+
+				say("adsp: RX macro %-28s (+%#05x) = %#x\n", regs[i].name, regs[i].offset, v);
+			}
+		}
+	} else {
+		say("adsp: the RX macro's clocks were not both given: its registers are not read\n");
+	}
+	if (npl) {
+		(void)rx_clock(AFE_CLK_RX_NPL, false);
+	}
+	if (core) {
+		(void)rx_clock(AFE_CLK_RX_CORE, false);
+	}
+	if (voted) {
+		uint32_t devote[2] = { 3, handle };
+
+		(void)afe_do("the vote for LPASS's core given back", 0, AFE_HW_DEVOTE, devote, sizeof(devote));
+	}
+	say("adsp: step 11 done\n");
+}
+
 static void
 step_watch(uint32_t seconds, uint32_t steps)
 {
@@ -2919,7 +2989,9 @@ step_watch(uint32_t seconds, uint32_t steps)
 
 				PE_parse_boot_argn("adsp_hold", &hold, sizeof(hold));
 				port_done = true;
-				if (steps == 10) {
+				if (steps == 11) {
+					step_hp_look();
+				} else if (steps == 10) {
 					uint32_t secs = 10;
 
 					PE_parse_boot_argn("mic_secs", &secs, sizeof(secs));
