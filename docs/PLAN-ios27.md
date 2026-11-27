@@ -98,9 +98,22 @@ likely Metal shader compiles: cache compiled pipelines across boots (darwin/tool
 - Auto-join: DONE 2026-11-27 (results had timestamp 0; wifid shim libhakios-scanage).
 - Icons: DONE 2026-11-27 (the loader's identity was random per boot; run26.sh passes identity=).
 
+## Phase 6 — Sensors and auto-rotate (user asked 2026-11-27)
+
+The motion sensors live in the ADSP's sensors PD (SEE), not on an AP bus. Yofuness's iOS 16 port did it
+(research/yofuness-src: phone/wifi/adspboot.c --rpc --sensors, phone/sensors/*, xnu patch 0228 sensor HID;
+docs/features/sensors.md): FastRPC attach to the sensors PD on fastrpcglink-apps-dsp, serve its apps_std file
+calls from the vendor sensor registry (/vendor/etc/sensors), a translating SMMU bank (32-bit FastRPC addresses;
+XNU has no RAM under 4 GB), the SMP2P entry remote_proc_state needs, then QMI/SEE (service 400) clients per
+sensor, and an IOHIDEventService the way AppleSPU's accelerometer reports. Our 2026-11-18 try stopped at "no
+SNS service announced": the PD never started (no FastRPC attach).
+Steps: (1) FastRPC attach in our sm7150_adsp + files served -> SNS service announced; (2) accel samples in the
+log; (3) HID accelerometer -> auto-rotate; (4) gyro, compass, proximity, light. Fallback early: rotation
+injected by a sysctl, to test the iOS side first.
+
 ## Later
 
-Sensors (auto-rotate: 16.5 had them), camera, cellular (modem already boots for Wi-Fi), fingerprint, Files app
+Camera, cellular (modem already boots for Wi-Fi), fingerprint, Files app
 (fileindexerd wants APFS features on the HFS /private/var).
 
 ## Rules that hold throughout
