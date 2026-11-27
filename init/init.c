@@ -1128,6 +1128,45 @@ empty_tree(const char *path, int depth)
 	close(fd);
 }
 
+/* Every directory named NAME below PATH (DEPTH levels at most) emptied and removed; how many */
+static int
+remove_named_dirs(const char *path, const char *name, int depth)
+{
+	char buf[4096], child[1100];
+	off_t position = 0;
+	ssize_t n;
+	struct stat st;
+	int fd, removed = 0;
+
+	if (depth < 0 || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *entry = ((struct dirent *)(buf + at))->d_name;
+			size_t lp = strlen(path), ln = strlen(entry);
+
+			if (strcmp(entry, ".") == 0 || strcmp(entry, "..") == 0 || lp + ln + 2 > sizeof(child)) {
+				continue;
+			}
+			memcpy(child, path, lp);
+			child[lp] = '/';
+			memcpy(child + lp + 1, entry, ln + 1);
+			if (lstat(child, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+				continue;
+			}
+			if (strcmp(entry, name) == 0) {
+				empty_tree(child, 0);
+				removed += rmdir(child) == 0;
+			} else {
+				removed += remove_named_dirs(child, name, depth - 1);
+			}
+		}
+	}
+	close(fd);
+	return removed;
+}
+
 static void
 mount_writable(void)
 {
@@ -1170,6 +1209,19 @@ mount_writable(void)
 			empty_tree("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/"
 			    "com.apple.IconsCache", 0);
 			printf("  the icon cache emptied (icons_reset)\n");
+		}
+		/*
+		 * posters_reset=1: the wallpapers' snapshots (PosterBoard's SnapshotCache.cachedb of every poster) thrown away to
+		 * be drawn again. A snapshot is an ASTC .atx file stamped with the Metal device's texture layout; one written by a
+		 * process without our device carries a zero stamp, which a reader with it refuses ("ASTC watermark ERROR"), and
+		 * Settings > Wallpaper's previews stayed grey.
+		 */
+		const char *posters = boot_arg("posters_reset");
+
+		if (posters != NULL && strcmp(posters, "0") != 0) {
+			printf("  wallpaper snapshots removed (posters_reset): %d caches\n",
+			    remove_named_dirs("/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore",
+			    "SnapshotCache.cachedb", 12));
 		}
 		ok = 1;
 		check(ok, "mount the data volume on /private/var");
