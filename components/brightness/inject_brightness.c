@@ -26,6 +26,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -352,8 +353,17 @@ slider_look(void *context __attribute__((unused)))
 	int automatic = 0, shown = 0;
 	SEL notify = sel_registerName("notifyClientsForProperty:key:origin:");
 
-	if (brightness_internal == nil || !read_value("hw.backlight.auto", &automatic) || !automatic ||
-	    !read_value("hw.backlight.shown", &shown)) {
+	static int looks;
+	bool have_auto = read_value("hw.backlight.auto", &automatic), have_shown = read_value("hw.backlight.shown", &shown);
+
+	if (looks++ % 100 == 0) {
+		char line[200];
+
+		snprintf(line, sizeof(line), "hakios-brightness: slider look %d: internal %p auto %d (%s) shown %d (%s) told %d\n", looks,
+		    (void *)brightness_internal, automatic, have_auto ? "read" : "NOT READ", shown, have_shown ? "read" : "NOT READ", told);
+		say(line);
+	}
+	if (brightness_internal == nil || !have_auto || !automatic || !have_shown) {
 		told = -1;
 		return;
 	}
@@ -366,6 +376,16 @@ slider_look(void *context __attribute__((unused)))
 	}
 	CFNumberRef value = CFNumberCreate(NULL, kCFNumberFloatType, &(float){ (float)shown / 1000.0f });
 	((void (*)(id, SEL, id, id, id))objc_msgSend)(brightness_internal, notify, (id)value, (id)CFSTR("DisplayBrightness"), nil);
+	{
+		static int said;
+
+		if (said++ < 10) {
+			char line[120];
+
+			snprintf(line, sizeof(line), "hakios-brightness: the clients told DisplayBrightness %.3f\n", (double)shown / 1000.0);
+			say(line);
+		}
+	}
 	CFRelease(value);
 }
 
@@ -386,6 +406,61 @@ slider_follow_start(void)
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), SLIDER_LOOK_MS * NSEC_PER_MSEC,
 	    50 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler_f(timer, slider_look);
+	dispatch_resume(timer);
+}
+
+/*
+ * Settings' Auto-Brightness switch (Accessibility > Display & Text Size) is libAccessibility's _AXSAutoBrightnessEnabled,
+ * not CoreBrightness's DisplayBrightnessAuto (which does not follow it; Evsio0n/instantnoodle-xnu, and the 16.5 port's
+ * inject_sb.c): with the switch on, hw.backlight.auto stayed 0 and the panel did not follow the light. SpringBoard (the
+ * user whose preference it is) reads it at start, on its change notification and every 3 s, into hw.backlight.auto.
+ */
+typedef unsigned char (*ax_get_fn)(void);
+static ax_get_fn ax_auto_get;
+
+static void
+ax_auto_push(void *context __attribute__((unused)))
+{
+	static int last = -1;
+	int on = ax_auto_get() != 0;
+
+	if (on != last) {
+		char line[120];
+
+		snprintf(line, sizeof(line), "hakios-brightness: SpringBoard: Settings' Auto-Brightness %s: hw.backlight.auto\n", on ? "on" : "off");
+		say(line);
+		last = on;
+	}
+	write_value("hw.backlight.auto", on);
+}
+
+static void
+ax_auto_changed(CFNotificationCenterRef center __attribute__((unused)), void *observer __attribute__((unused)),
+    CFNotificationName name __attribute__((unused)), const void *object __attribute__((unused)),
+    CFDictionaryRef info __attribute__((unused)))
+{
+	dispatch_async_f(dispatch_get_main_queue(), NULL, ax_auto_push);
+}
+
+static void
+ax_auto_bridge_start(void)
+{
+	void *ax = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
+	CFStringRef *changed = ax != NULL ? (CFStringRef *)dlsym(ax, "kAXSAutoBrightnessChangedNotification") : NULL;
+	dispatch_source_t timer;
+
+	ax_auto_get = ax != NULL ? (ax_get_fn)dlsym(ax, "_AXSAutoBrightnessEnabled") : NULL;
+	if (ax_auto_get == NULL) {
+		say("hakios-brightness: SpringBoard: no _AXSAutoBrightnessEnabled: Settings' switch does not reach the kernel\n");
+		return;
+	}
+	if (changed != NULL && *changed != NULL) {
+		CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, ax_auto_changed, *changed, NULL,
+		    CFNotificationSuspensionBehaviorDeliverImmediately);
+	}
+	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+	dispatch_source_set_event_handler_f(timer, ax_auto_push);
 	dispatch_resume(timer);
 }
 
@@ -424,5 +499,7 @@ brightness_init(void)
 	objc_addLoadImageFunc(image_loaded);
 	if (strcmp(process, "backboardd") == 0) {
 		slider_follow_start();
+	} else if (strcmp(process, "SpringBoard") == 0) {
+		ax_auto_bridge_start();
 	}
 }
