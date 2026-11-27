@@ -54,7 +54,7 @@ Steps (each one a boot over fastboot, log read back, nothing flashed):
 Risks: speaker damage from too much power (guard + start quiet; never bypass); the shared I2C bus with the motor
 (one lock, already in the 16.5 code); the DSP firmware must be the phone's own (already under /fw).
 
-## Phase 2 — Bluetooth audio check
+## Phase 2 — Bluetooth audio check  ✓ DONE 2026-11-27 (user: works)
 
 Goal: music to Bluetooth headphones/speaker. *User: connect a device, play something.* If silent: log
 bluetoothd + audiomxd routing (`exec_env=…` hung the boot once on 2026-11-26 21:19 — use `stacks=` instead or log only
