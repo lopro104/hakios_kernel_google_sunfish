@@ -1,0 +1,154 @@
+/*
+ * hakios-fastrpc: the ADSP's root and sensors processes attached and their file requests served, on HakiOS (the Pixel 4a).
+ * The FastRPC itself is Yofuness/ios-sunfish's phone/wifi/fastrpc.c (MIT, LICENSE.ios-sunfish), run as their
+ * `adspboot --rpc --root --sensors`; this file gives it the kernel's /dev/hakios-fastrpc (boot-arg fastrpc=1): one message
+ * per write and per read, and the DMA buffer through ioctls.
+ *
+ *   hakios-fastrpc [--start-wait S] [--map-wait S] [SECONDS]   serve for SECONDS (default 120; 0: until killed);
+ *       --start-wait: wait before anything, --map-wait: between the buffer's SMMU mapping and the attach (to tell
+ *       which of the two disturbs something, as Wi-Fi on 2026-11-19); each step is said with the time of day
+ *
+ * Files: /var/local/fw/sensors (Android's /vendor/etc/sensors, read-only), /var/local/sensors-persist (the registry the
+ * DSP writes), /var/local/fw/dsp (DSP libraries), /var/local/fw/soc0. None of them is in git.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include "fastrpc.h"
+#include "pmem.h"
+
+struct hakios_fastrpc_info {
+	uint64_t dsp_address;
+	uint32_t size, state;
+};
+struct hakios_fastrpc_copy {
+	uint32_t offset, length;
+	uint64_t address;
+};
+#define HAKIOS_FASTRPC_INFO     _IOR('F', 1, struct hakios_fastrpc_info)
+#define HAKIOS_FASTRPC_WRITE    _IOW('F', 2, struct hakios_fastrpc_copy)
+#define HAKIOS_FASTRPC_READ     _IOW('F', 3, struct hakios_fastrpc_copy)
+
+static int fd = -1;
+static uint32_t buf_size;
+
+static int copy(unsigned long cmd, uint64_t pa, const void *p, size_t len)
+{
+	struct hakios_fastrpc_copy c = { (uint32_t)(pa - HAKIOS_FASTRPC_BASE), (uint32_t)len, (uint64_t)(uintptr_t)p };
+
+	if (pa < HAKIOS_FASTRPC_BASE || pa - HAKIOS_FASTRPC_BASE + len > buf_size)
+		return -1;
+	return ioctl(fd, cmd, &c) ? -1 : 0;
+}
+
+int pm_rd(uint64_t pa, void *p, size_t len) { return copy(HAKIOS_FASTRPC_READ, pa, p, len); }
+int pm_wr(uint64_t pa, const void *p, size_t len) { return copy(HAKIOS_FASTRPC_WRITE, pa, p, len); }
+uint64_t pm_alloc(size_t len, size_t align) { (void)len; (void)align; return 0; }
+
+static void send_msg(const void *pkt, size_t n)
+{
+	for (int tries = 0; tries < 200; tries++) {
+		if (write(fd, pkt, n) == (ssize_t)n)
+			return;
+		if (errno != EAGAIN)
+			break;
+		usleep(1000);
+	}
+	printf("rpc: send of %zu bytes failed: %s\n", n, strerror(errno));
+}
+
+static void stamp(const char *what)
+{
+	time_t t = time(NULL);
+	struct tm tm;
+	char b[16];
+
+	localtime_r(&t, &tm);
+	strftime(b, sizeof(b), "%H:%M:%S", &tm);
+	printf("hakios-fastrpc: %s %s\n", b, what);
+}
+
+int main(int argc, char **argv)
+{
+	int secs = 120, start_wait = 0, map_wait = 0;
+
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--start-wait") && i + 1 < argc)
+			start_wait = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--map-wait") && i + 1 < argc)
+			map_wait = atoi(argv[++i]);
+		else
+			secs = atoi(argv[i]);
+	}
+	struct hakios_fastrpc_info info;
+	time_t start = time(NULL), last = start;
+	uint8_t msg[256];
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (start_wait > 0) {
+		stamp("waiting before anything");
+		sleep((unsigned)start_wait);
+	}
+	for (int i = 0; i < 120; i++) {	/* the device is made once the DSP is up, after a boot job may start */
+		fd = open("/dev/hakios-fastrpc", O_RDWR);
+		if (fd >= 0 || errno != ENOENT)
+			break;
+		sleep(1);
+	}
+	if (fd < 0) {
+		printf("hakios-fastrpc: /dev/hakios-fastrpc: %s (boot-arg fastrpc=1, and the DSP up?)\n", strerror(errno));
+		return errno == ENOENT ? 0 : 1;       /* 0: not on in this boot, and launchd leaves it at that */
+	}
+	for (int i = 0; i < 30; i++) {          /* the DSP opens its channel some seconds after it starts */
+		if (ioctl(fd, HAKIOS_FASTRPC_INFO, &info)) {
+			printf("hakios-fastrpc: no buffer: %s\n", strerror(errno));
+			return 1;
+		}
+		if ((info.state & 3) == 3)
+			break;
+		sleep(1);
+	}
+	printf("hakios-fastrpc: DSP address %llx, %u KiB, channel state %#x (%u intents of the DSP's)\n",
+	       (unsigned long long)info.dsp_address, info.size >> 10, info.state & 0xff, info.state >> 8);
+	if ((info.state & 3) != 3) {
+		printf("hakios-fastrpc: the DSP's FastRPC channel is not open\n");
+		return 1;
+	}
+	stamp("the buffer is mapped for the DSP");
+	if (map_wait > 0) {
+		sleep((unsigned)map_wait);
+		stamp("attaching now");
+	}
+	buf_size = info.size;
+	fastrpc_buffer(HAKIOS_FASTRPC_BASE, info.dsp_address);
+	fastrpc_root(1);
+	fastrpc_sensors(1);
+	if (fastrpc_start(send_msg)) {
+		printf("hakios-fastrpc: the attach could not be sent\n");
+		return 1;
+	}
+	while (secs == 0 || time(NULL) - start < secs) {
+		ssize_t n = read(fd, msg, sizeof(msg));
+
+		if (n > 0)
+			fastrpc_rx(msg, (size_t)n);
+		else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+			printf("hakios-fastrpc: read: %s\n", strerror(errno));
+			break;
+		}
+		if (time(NULL) - last >= (time(NULL) - start < 60 ? 5 : 600)) {
+			char b[256];
+
+			last = time(NULL);
+			fastrpc_status(b, sizeof(b));
+			printf("hakios-fastrpc: %lds: %s\n", (long)(last - start), b);
+		}
+	}
+	fastrpc_summary();
+	return 1;		/* (only with a time limit, or the DSP gone: launchd starts it again) */
+}

@@ -47,7 +47,7 @@
 
 #define ORIENTATION_LOOK_MS     100     /* how often the kernel's orientation is looked at: as often as the kernel reads the chip */
 #define ORIENTATION_AGAIN_MS    10000   /* the orientation said again, unchanged, after this long */
-#define ORIENTATION_WAIT_S      60      /* how long after backboardd's start the kernel may take to say it follows the orientation */
+#define ORIENTATION_WAIT_S      600     /* how long after backboardd's start the kernel may take to say it follows the orientation (the Pixel 4a's come from the DSP through userland, minutes after) */
 #define ORIENTATION_USAGE_BASE  0x64    /* the usage of "not known"; UIDeviceOrientation N is this plus N */
 
 struct orientation_feed {

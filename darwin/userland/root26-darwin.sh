@@ -57,6 +57,15 @@ pac_strip "$OBJ/rwtouch"
 # trail: the kernel's messages saved to the data volume every minute (a trail for freezes)
 $DYN -o "$OBJ/trail" "$US/src/trail.c"
 pac_strip "$OBJ/trail"
+# the Pixel 4a's sensors (boot-args fastrpc=1 sns=2): the DSP's sensors process attached and its files served
+# (src/fastrpc: Yofuness/ios-sunfish's fastrpc.c, MIT), and its samples read and handed to the kernel's hw.sensors
+# (src/sensors: Yofuness/ios-sunfish's phone/sensors, MIT)
+$DYN -o "$OBJ/hakios-fastrpc" "$US/src/fastrpc/main.c" "$US/src/fastrpc/fastrpc.c"
+pac_strip "$OBJ/hakios-fastrpc"
+$DYN -o "$OBJ/hakios-sensors" "$US/src/sensors/main.c" "$US/src/sensors/sns_run.c" "$US/src/sensors/sensor.c" \
+	"$US/src/sensors/sns.c" "$US/src/sensors/pb.c" "$US/src/sensors/sns_link.c" "$US/src/sensors/dm_fusion.c" \
+	"$US/src/sensors/wifi/qmi.c"
+pac_strip "$OBJ/hakios-sensors"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
@@ -101,6 +110,7 @@ for f in ${EXTRA_BIN:-}; do
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/trail" "$T/bin/trail"
+cp "$OBJ/hakios-fastrpc" "$OBJ/hakios-sensors" "$T/bin/"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
@@ -152,6 +162,8 @@ python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for
 # the template of /private/var, which init makes at every boot; the time zone's links point at the data the
 # system ships (the template's go in a circle until the time zone daemon has run), in this machine's zone
 cp "$IOS/var.skel" "$T/etc/var.skel"
+# the sensors' own places (hakios-fastrpc: the DSP's persist files and libraries; hakios-sensors: calibration)
+printf 'd\t755\t0\t0\t/private/var/local\nd\t755\t0\t0\t/private/var/local/sensors-persist\nd\t755\t0\t0\t/private/var/local/fw\nd\t755\t0\t0\t/private/var/local/fw/dsp\n' >> "$T/etc/var.skel"
 zone=$(timedatectl show -p Timezone --value 2> /dev/null || readlink /etc/localtime 2> /dev/null | sed 's#.*/zoneinfo/##' || true)
 zone=${zone:-UTC}
 sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \

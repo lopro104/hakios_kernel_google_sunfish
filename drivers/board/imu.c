@@ -798,6 +798,98 @@ SYSCTL_INT(_hw_sensors, OID_AUTO, motion, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
 SYSCTL_INT(_hw_sensors, OID_AUTO, gyro, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &gyro_for_darwin), 0,
     "1 while hw.sensors.motion is 1 and the samples carry the gyroscope's rates (boot-arg gyro_hid=0: never)");
 
+/*
+ * hw.sensors.feed (root, write only): a board whose motion sensors are not on the application processor's bus -- the
+ * Pixel 4a's sit in the audio DSP's sensors process and are read by userland's hakios-sensors through /dev/hakios-qrtr
+ * -- hands its samples in here, and everything above reads them as it would the chip's: "ORIENTATION X Y Z" (the
+ * UIDeviceOrientation 0-6, milli-g on Darwin's axes) and " GX GY GZ" (milli-rad/s) when it has the gyroscope's rates.
+ * The first one makes hw.sensors.hid and hw.sensors.motion 1 (unless orientation_hid=0 / motion_hid=0). Refused
+ * (EBUSY) while this file's own chip is being read: one source at a time.
+ */
+static bool fed_from_userland;
+
+static bool
+feed_number(const char **at, int32_t *out)
+{
+	const char *p = *at;
+	bool negative = false;
+	int64_t v = 0;
+	int digits = 0;
+
+	while (*p == ' ') {
+		p++;
+	}
+	if (*p == '-') {
+		negative = true;
+		p++;
+	}
+	while (*p >= '0' && *p <= '9' && digits < 10) {
+		v = v * 10 + (*p++ - '0');
+		digits++;
+	}
+	if (digits == 0) {
+		return false;
+	}
+	*out = (int32_t)(negative ? -v : v);
+	*at = p;
+	return true;
+}
+
+static int
+sysctl_feed SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[128] = "";
+	int32_t orientation, mg[3], rate[3];
+	const char *at = text;
+	bool rated;
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, "", 1);
+	}
+	if (req->newlen == 0 || req->newlen >= sizeof(text)) {
+		return EINVAL;
+	}
+	if ((error = SYSCTL_IN(req, text, req->newlen)) != 0) {
+		return error;
+	}
+	if (samples != 0 && !fed_from_userland) {
+		return EBUSY;
+	}
+	if (!feed_number(&at, &orientation) || orientation < 0 || orientation > 6 ||
+	    !feed_number(&at, &mg[0]) || !feed_number(&at, &mg[1]) || !feed_number(&at, &mg[2])) {
+		return EINVAL;
+	}
+	rated = feed_number(&at, &rate[0]) && feed_number(&at, &rate[1]) && feed_number(&at, &rate[2]);
+	fed_from_userland = true;
+	lck_spin_lock(&shown_lock);
+	for (unsigned i = 0; i < 3; i++) {
+		shown_mg[i] = mg[i];
+		shown_rate[i] = rated ? rate[i] : 0;
+	}
+	shown_rate_ok = rated;
+	if (orientation != 0) {
+		shown_orientation = orientation;
+	}
+	shown_time = mach_absolute_time();
+	shown_number = ++samples;
+	lck_spin_unlock(&shown_lock);
+	if (followed_for_darwin == 0 && give_darwin) {
+		motion_for_darwin = give_motion ? 1 : 0;
+		followed_for_darwin = 1;
+		say("imu: samples from userland (hw.sensors.feed): the orientation %s for Darwin%s\n",
+		    "followed", give_motion ? ", the samples for its motion stack" : "");
+	}
+	if (rated && motion_for_darwin && give_gyro) {
+		gyro_for_darwin = 1;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, feed, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0, sysctl_feed, "A",
+    "root: a sample from userland, \"ORIENTATION X Y Z [GX GY GZ]\" (milli-g, milli-rad/s, Darwin's axes)");
+
 /* The bus is the thread's from here until it calls done(); false when the run's end has it already. */
 static bool
 begin(void)
