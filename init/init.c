@@ -1182,8 +1182,26 @@ mount_writable(void)
 	if (var_kept) {
 		static const char *const own[] = { "/private/var/tmp", "/private/var/run", "/private/var/vm" };
 
+		/*
+		 * ... but the window server's compiled Metal stages: backboardd's sandbox keeps them in
+		 * /var/tmp/hakios-metal-cache (not HM_CACHE_DIR), and emptied every boot they cost ~40 s of
+		 * CA::OGL::MetalContext::warmup_shaders before the first frame. Moved aside on the same volume and
+		 * back (owner and mode kept); the stages carry the compiler's build in their key, so a new plug-in
+		 * ignores old ones. metal_cache_reset=1 lets them go with the rest.
+		 */
+		static const char metal_tmp[] = "/private/var/tmp/hakios-metal-cache", metal_aside[] = "/private/var/hakios-metal-cache.kept";
+		const char *metal_reset = boot_arg("metal_cache_reset");
+		int metal_kept = (metal_reset == NULL || strcmp(metal_reset, "0") == 0) && rename(metal_tmp, metal_aside) == 0;
+
 		for (unsigned i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
 			empty_tree(own[i], 0);
+		}
+		if (metal_kept) {
+			if (rename(metal_aside, metal_tmp) == 0) {
+				printf("  the window server's Metal stages kept (/private/var/tmp/hakios-metal-cache)\n");
+			} else {
+				printf("  the window server's Metal stages could not be put back: %s\n", strerror(errno));
+			}
 		}
 		/*
 		 * MobileGestalt's cache is made anew at every boot: what this machine has depends on the boot's arguments
