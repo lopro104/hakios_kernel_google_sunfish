@@ -271,10 +271,14 @@ rm -f "$ENT"
 # sound of a timer depend on it. bluetoothd stays enabled: without it audiomxd asks for com.apple.bluetooth.xpc
 # thousands of times a second.
 # shellcheck disable=SC2086  # (JOBS is a list of labels)
-(cd "$US" && ALLOW="audio bluetooth ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+(cd "$US" && ALLOW="audio bluetooth duetexpertd mobileassetd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done
+# duetexpertd and mobileassetd (the 16.5 list's DENY): Settings > Wallpaper > Add New Wallpaper asks duetexpertd
+# (com.apple.proactive.FaceSuggestions.xpc) for the gallery and spun for ever without it; duetexpertd in turn
+# os_crash()es at start ("Failed to initialize datavault for DuetExpertCenterAsset") unless mobileassetd answers
+# MAEnsureDataVault. Both in: the gallery appears (Pixel 4a, 2026-11-27), no crash of either.
 # No EDR here: backboardd's job names com.apple.libEDR.Notification, whose server (EDRServerStartService)
 # CoreBrightness starts, and CoreBrightness has no display to run here. launchd kept the port and queued
 # every request: CoreAnimation in backboardd asks EDR at each display state change while holding the lock
@@ -304,7 +308,7 @@ PY
 rm -rf "$T/jobs-extra" "$T/jobcache"
 mkdir -p "$T/jobcache"
 cp -p "$IOS/image-tree/System/Library/xpc/"* "$T/jobcache/"
-python3 - "$IOS/image-tree/System/Library/xpc/launchd.plist" "$J" "$T/jobcache/launchd.plist" ${EXTRA_JOBS-com.apple.wifianalyticsd} <<'PY'
+python3 - "$IOS/image-tree/System/Library/xpc/launchd.plist" "$J" "$T/jobcache/launchd.plist" ${EXTRA_JOBS-com.apple.wifianalyticsd com.apple.duetexpertd com.apple.mobileassetd} <<'PY'
 import os, plistlib, sys
 src, jobs, out, labels = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 with open(src, 'rb') as f:
