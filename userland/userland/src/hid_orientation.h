@@ -203,7 +203,11 @@ orientation_look(IOHIDServiceClientRef service, struct orientation_feed *f, uint
 	if (now == 0) {
 		return;
 	}
-	if (!orientation_send(service, now, orientation_feed_stamp(f, mach_absolute_time()))) {
+	if (service == NULL) {
+		if (now != before) {
+			say("hakios: orientation: %s (to BKOrientationManager)\n", names[now]);
+		}
+	} else if (!orientation_send(service, now, orientation_feed_stamp(f, mach_absolute_time()))) {
 		say("hakios: orientation: no event could be made for %s\n", names[now]);
 	} else if (now != before) {
 		say("hakios: orientation: %s (usage %#x)\n", names[now], orientation_usage(now));
@@ -254,7 +258,15 @@ orientation_thread(void *client)
 		}
 		sleep(1);
 	}
-	if ((service = orientation_service_make((IOHIDEventSystemClientRef)client)) == NULL) {
+	/*
+	 * Samples from userland (hw.sensors.fed: the Pixel 4a's DSP): no virtual service. CoreMotion's CLOrientationNotifier
+	 * in backboardd takes one on this page and usage for the AOP's, opens its grandparent's HID driver interface, gets
+	 * none and crashes in sendConfiguration(); BKOrientationManager is told directly (orientation_tell_backboard).
+	 */
+	if (orientation_kernel_number("hw.sensors.fed") == 1) {
+		service = NULL;
+		say("hakios: orientation: samples from userland: no virtual service, BKOrientationManager told directly\n");
+	} else if ((service = orientation_service_make((IOHIDEventSystemClientRef)client)) == NULL) {
 		return NULL;
 	}
 	while (orientation_kernel_number("hw.sensors.hid") == 1) {

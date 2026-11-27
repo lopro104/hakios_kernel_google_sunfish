@@ -806,7 +806,7 @@ SYSCTL_INT(_hw_sensors, OID_AUTO, gyro, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATIL
  * The first one makes hw.sensors.hid and hw.sensors.motion 1 (unless orientation_hid=0 / motion_hid=0). Refused
  * (EBUSY) while this file's own chip is being read: one source at a time.
  */
-static bool fed_from_userland;
+static int32_t fed_from_userland;      /* hw.sensors.fed */
 
 static bool
 feed_number(const char **at, int32_t *out)
@@ -862,7 +862,7 @@ sysctl_feed SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	rated = feed_number(&at, &rate[0]) && feed_number(&at, &rate[1]) && feed_number(&at, &rate[2]);
-	fed_from_userland = true;
+	fed_from_userland = 1;
 	lck_spin_lock(&shown_lock);
 	for (unsigned i = 0; i < 3; i++) {
 		shown_mg[i] = mg[i];
@@ -887,6 +887,13 @@ sysctl_feed SYSCTL_HANDLER_ARGS
 	return 0;
 }
 
+/*
+ * 1 once samples come through hw.sensors.feed: backboardd's library then tells BKOrientationManager directly and makes no
+ * virtual orientation service, which CoreMotion's CLOrientationNotifier takes for the AOP's and crashes on (it opens
+ * the service's grandparent's HID driver interface, gets none, and sendConfiguration() uses the NULL).
+ */
+SYSCTL_INT(_hw_sensors, OID_AUTO, fed, CTLFLAG_RD | CTLFLAG_LOCKED, &fed_from_userland, 0,
+    "1 when the samples come from userland (hw.sensors.feed)");
 SYSCTL_PROC(_hw_sensors, OID_AUTO, feed, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0, sysctl_feed, "A",
     "root: a sample from userland, \"ORIENTATION X Y Z [GX GY GZ]\" (milli-g, milli-rad/s, Darwin's axes)");
 
