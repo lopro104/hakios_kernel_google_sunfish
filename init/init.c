@@ -1167,6 +1167,45 @@ remove_named_dirs(const char *path, const char *name, int depth)
 	return removed;
 }
 
+/* The files of FROM whose names end in SUFFIX renamed into TO (the same volume); how many */
+static int
+move_files_with_suffix(const char *from, const char *to, const char *suffix)
+{
+	char buf[4096], src[1100], dst[1100];
+	off_t position = 0;
+	ssize_t n;
+	int fd = open(from, O_RDONLY | O_DIRECTORY, 0), moved = 0;
+	size_t ls = strlen(suffix);
+
+	if (fd < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+			size_t ln = strlen(name);
+
+			if (ln <= ls || strcmp(name + ln - ls, suffix) != 0) {
+				continue;
+			}
+			size_t lf = strlen(from), lt = strlen(to);
+
+			if (lf + ln + 2 > sizeof(src) || lt + ln + 2 > sizeof(dst)) {
+				continue;
+			}
+			memcpy(src, from, lf);
+			src[lf] = '/';
+			memcpy(src + lf + 1, name, ln + 1);
+			memcpy(dst, to, lt);
+			dst[lt] = '/';
+			memcpy(dst + lt + 1, name, ln + 1);
+			moved += rename(src, dst) == 0;
+		}
+	}
+	close(fd);
+	return moved;
+}
+
 static void
 mount_writable(void)
 {
@@ -1183,25 +1222,28 @@ mount_writable(void)
 		static const char *const own[] = { "/private/var/tmp", "/private/var/run", "/private/var/vm" };
 
 		/*
-		 * ... but the window server's compiled Metal stages: backboardd's sandbox keeps them in
-		 * /var/tmp/hakios-metal-cache (not HM_CACHE_DIR), and emptied every boot they cost ~40 s of
-		 * CA::OGL::MetalContext::warmup_shaders before the first frame. Moved aside on the same volume and
-		 * back (owner and mode kept); the stages carry the compiler's build in their key, so a new plug-in
-		 * ignores old ones. metal_cache_reset=1 lets them go with the rest.
+		 * ... but the window server's compiled Metal stages: backboardd's sandbox writes them to
+		 * /var/tmp/hakios-metal-cache, which is emptied at every boot (here, and again by iOS after init: a marker put
+		 * there was gone), and every boot compiled them all again. The last boot's are moved into
+		 * /private/var/hakios/metal-stages, which system_image_metal_stages() binds over the plug-in's read-only seed
+		 * (/hakios/share/hakios-metal-cache, HM_CACHE_SEED). A stage's name holds the compiler's build: a new plug-in
+		 * takes none of an old one's. metal_cache_reset=1 empties the kept ones.
 		 */
-		static const char metal_tmp[] = "/private/var/tmp/hakios-metal-cache", metal_aside[] = "/private/var/hakios-metal-cache.kept";
-		const char *metal_reset = boot_arg("metal_cache_reset");
-		int metal_kept = (metal_reset == NULL || strcmp(metal_reset, "0") == 0) && rename(metal_tmp, metal_aside) == 0;
+		{
+			const char *metal_reset = boot_arg("metal_cache_reset");
 
+			mkdir("/private/var/hakios", 0755);
+			mkdir("/private/var/hakios/metal-stages", 0755);
+			if (metal_reset != NULL && strcmp(metal_reset, "0") != 0) {
+				empty_tree("/private/var/hakios/metal-stages", 0);
+				printf("  the kept Metal stages emptied (metal_cache_reset)\n");
+			} else {
+				printf("  Metal stages of the last boot kept: %d\n",
+				    move_files_with_suffix("/private/var/tmp/hakios-metal-cache", "/private/var/hakios/metal-stages", ".stage"));
+			}
+		}
 		for (unsigned i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
 			empty_tree(own[i], 0);
-		}
-		if (metal_kept) {
-			if (rename(metal_aside, metal_tmp) == 0) {
-				printf("  the window server's Metal stages kept (/private/var/tmp/hakios-metal-cache)\n");
-			} else {
-				printf("  the window server's Metal stages could not be put back: %s\n", strerror(errno));
-			}
 		}
 		/*
 		 * MobileGestalt's cache is made anew at every boot: what this machine has depends on the boot's arguments
@@ -2391,6 +2433,20 @@ system_image_hal(void)
  * /Applications ("You cannot use -[LSApplicationWorkspace registerApplicationDictionary:] to register applications
  * anymore": uicache no longer works), so an application put there is a system application from the next boot on.
  */
+/* the window server's Metal stages kept by mount_writable() (/private/var/hakios/metal-stages) on the plug-in's seed */
+static void
+system_image_metal_stages(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/share/hakios-metal-cache", &st) != 0 ||
+	    stat("/private/var/hakios/metal-stages", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/private/var/hakios/metal-stages", "/hakios/share/hakios-metal-cache"),
+	    "the kept Metal stages (/private/var/hakios/metal-stages) on the plug-in's seed");
+}
+
 static void
 system_image_applications(void)
 {
@@ -2496,6 +2552,7 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	system_image_hal();
 	system_image_applications();
+	system_image_metal_stages();
 	system_image_jobcache();
 	configure_inject();
 	configure_vnodes();

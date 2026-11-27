@@ -133,6 +133,8 @@ fi
 # plug-in looks in /hakios/share/hakios-metal-cache after its own cache (HakiosMetalCA.m: HM_CACHE_SEED); a stage of
 # another build of the compiler is never taken (its name has the build in it), only room.
 SEED=${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}
+# (always there, empty or not: init binds the data volume's kept stages over it, /private/var/hakios/metal-stages)
+mkdir -p "$T/share/hakios-metal-cache"
 if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	mkdir -p "$T/share/hakios-metal-cache"
 	cp "$SEED"/*.stage "$T/share/hakios-metal-cache/"
