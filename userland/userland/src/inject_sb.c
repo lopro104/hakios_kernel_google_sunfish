@@ -1838,6 +1838,15 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();
 	});
+	/* com.hakios.open.settings (rwtouch notify ...): Settings opened, for job lists that look at an app without a finger */
+	notify_register_dispatch("com.hakios.open.settings", &token, dispatch_get_main_queue(), ^(__unused int t) {
+		Class workspace = objc_getClass("LSApplicationWorkspace");
+		id ws = workspace != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)workspace, sel_registerName("defaultWorkspace")) : nil;
+		bool opened = ws != nil && ((bool (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"),
+		    (id)CFSTR("com.apple.Preferences"));
+
+		say("hakios: open.settings: %s\n", opened ? "Settings opened" : "Settings NOT opened");
+	});
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		layers();
 	});

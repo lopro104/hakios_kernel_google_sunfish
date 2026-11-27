@@ -1160,6 +1160,17 @@ mount_writable(void)
 		    "com.apple.MobileGestalt.plist") == 0) {
 			printf("  MobileGestalt's cache of the last boot removed\n");
 		}
+		/*
+		 * icons_reset=1: the rendered icons thrown away, so that iconservicesagent draws them again -- with a kept identity
+		 * its cache lasts across boots, and what an earlier boot drew wrong (blank, without the GPU) would stay
+		 */
+		const char *icons = boot_arg("icons_reset");
+
+		if (icons != NULL && strcmp(icons, "0") != 0) {
+			empty_tree("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/"
+			    "com.apple.IconsCache", 0);
+			printf("  the icon cache emptied (icons_reset)\n");
+		}
 		ok = 1;
 		check(ok, "mount the data volume on /private/var");
 	} else {
