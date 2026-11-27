@@ -19,7 +19,7 @@ with something the user can see or hear, and a NOTES entry.
 | Boot time | backboardd ~55 s to first frame; makes 4 daemons abort once per boot |
 | Sensors, camera, cellular, fingerprint, Files app | not started / broken |
 
-## Phase 0 — A trail for freezes (do first, small)
+## Phase 0 — A trail for freezes (do first, small)  ✓ DONE 2026-11-27 (userspace: /hakios/bin/trail -> /private/var/hakios/trail, kmsg.prev after a freeze)
 
 The phone froze overnight 2026-11-26/27 with the PC in Windows: USB dead ('device not accepting address'), and
 nothing in logdump (written only when a run returns to the loader). Until a kernel-side save exists, keep
