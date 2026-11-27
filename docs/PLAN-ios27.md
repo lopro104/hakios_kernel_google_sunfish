@@ -79,10 +79,8 @@ likely Metal shader compiles: cache compiled pipelines across boots (darwin/tool
 
 ## Phase 5 — Wi-Fi auto-join, icons
 
-- Auto-join: find which CWFFilteredScanResults criterion drops the results (maxAge / minTimestamp / minRSSI / FILS /
-  BG / incl. list). Info-level logs do not reach us; next try a probe in wifid that logs the filter's inputs.
-- Icons: find what names the icon store's UUID folder (suspect: LaunchServices database recreated each boot).
-  Needs one SSH session.
+- Auto-join: DONE 2026-11-27 (results had timestamp 0; wifid shim libhakios-scanage).
+- Icons: DONE 2026-11-27 (the loader's identity was random per boot; run26.sh passes identity=).
 
 ## Later
 
