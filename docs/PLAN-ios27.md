@@ -60,10 +60,26 @@ Goal: music to Bluetooth headphones/speaker. *User: connect a device, play somet
 bluetoothd + audiomxd routing (`exec_env=…` hung the boot once on 2026-11-26 21:19 — use `stacks=` instead or log only
 one daemon), A2DP over our UART link (3 Mbaud is enough for SBC).
 
-## Phase 2b — 3.5 mm headphone jack (user's ask, after Bluetooth audio)
+## Phase 2b — 3.5 mm headphone jack  ← next
 
-The Pixel 4a's jack: the codec, its detection and the headphone path through the DSP (another AFE port); find them in
-Android's device tree and the 16.5 research (Yofuness/ios-sunfish), then a HAL output device for Darwin.
+Path (Pixel 4a, from its live device tree ~/sunfish-downstream-dump/full/dt and mixer_paths_bolero_snd.xml "headphones"):
+DSP stream -> AFE codec-DMA port RX_CDC_DMA_RX_0 -> bolero RX macro (rx-macro@62ee0000: RX0/RX1 from AIF1_PB,
+INT0/INT1, class-H LOHIFI, digital volume 74, COMP1/2) -> RX SoundWire master (rx_swr_master, pins rx_swr_clk/data in
+lpi_pinctrl@62b40000) -> WCD937x (wcd937x-rx-slave: HPHL/HPHR RDAC + COMP; reset lpi_wcd937x_reset) -> jack.
+Plug detection: the WCD937x's MBHC (interrupts through its own IRQ line).
+
+Sources: ~/android_kernel_google_msm-4.14/techpack/audio (asoc/codecs/wcd937x/wcd937x.c, asoc/codecs/bolero/
+rx-macro.c, 4.0/soc/swr-mstr-ctrl.c, asoc/codecs/wcd-mbhc-v2.c), mainline ~/ACK-sunfish-7.2/sound/soc/codecs/wcd937x.c.
+Model to follow: hakios26 board/mic.c (WCD938x over SoundWire through the TX macro, another phone) -- same machinery,
+playback side, SM7150 numbers.
+
+Steps (each a boot, read back; nothing loud until 5):
+1. look: LPASS votes + RX macro clocks via the DSP (sm7150_adsp.c's APR), RX macro / RX SWR master registers read.
+2. the WCD937x reset released, the RX SWR master started, the codec enumerated (its device ID read over SoundWire).
+3. the codec set up as wcd937x_bind/init_reg do; HPH path powered with digital volume at minimum.
+4. plug detection (MBHC): "headphones in/out" in the log. *User: plug and unplug.*
+5. a quiet tone to the headphones, then Darwin's audio routed when a plug is detected (a HAL output device
+   "Headphones", switching from the speaker). *User: listens.*
 
 ## Phase 3 — Microphone
 
