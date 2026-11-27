@@ -161,6 +161,37 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 	return true;
 }
 
+/*
+ * ... and the orientation told to backboardd's own BKOrientationManager, as CoreMotion's path does
+ * (-_queue_updateDeviceOrientationFromCoreMotion: -> -_queue_updateDeviceOrientation:changeSource: with source 1; the
+ * public -updateDeviceOrientation:changeSource: is that on its own queue). The event above goes to locationd's
+ * orientation notifier, which on the Pixel 4a under iOS 27 passed nothing on: the service said every turn and nothing
+ * rotated (the 16.5 port found the same and did this). Looked up by name: a backboardd without it gets the event alone.
+ */
+static void
+orientation_tell_backboard(int orientation)
+{
+#if defined(__APPLE__)
+	static bool said;
+	Class manager_class = objc_getClass("BKOrientationManager");
+	SEL shared = sel_registerName("sharedInstance"), update = sel_registerName("updateDeviceOrientation:changeSource:");
+	id manager;
+
+	if (manager_class == Nil || !class_respondsToSelector(object_getClass((id)manager_class), shared) ||
+	    !class_respondsToSelector(manager_class, update) ||
+	    (manager = ((id (*)(id, SEL))objc_msgSend)((id)manager_class, shared)) == nil) {
+		if (!said) {
+			said = true;
+			say("hakios: orientation: no -[BKOrientationManager updateDeviceOrientation:changeSource:] here\n");
+		}
+		return;
+	}
+	((void (*)(id, SEL, long long, long long))objc_msgSend)(manager, update, orientation, 1);
+#else
+	(void)orientation;      /* (the workbench's build of this part: no Objective-C) */
+#endif
+}
+
 /* One look at the kernel's orientation at NOW_MS, and what it calls for sent through SERVICE. */
 static void
 orientation_look(IOHIDServiceClientRef service, struct orientation_feed *f, uint64_t now_ms)
@@ -176,6 +207,9 @@ orientation_look(IOHIDServiceClientRef service, struct orientation_feed *f, uint
 		say("hakios: orientation: no event could be made for %s\n", names[now]);
 	} else if (now != before) {
 		say("hakios: orientation: %s (usage %#x)\n", names[now], orientation_usage(now));
+	}
+	if (now != before) {
+		orientation_tell_backboard(now);
 	}
 }
 
