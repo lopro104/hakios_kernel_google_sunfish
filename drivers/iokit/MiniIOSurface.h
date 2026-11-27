@@ -39,7 +39,7 @@ struct minisurf_plane {
 	uint8_t  reserved34[0x20];
 	uint8_t  compression;                   /* 0x54: 1 = compressed, then there is no base address */
 	uint8_t  reserved55[0x1b];
-	uint32_t extendedPixels[4];             /* 0x70 */
+	uint32_t extendedPixels[4];             /* 0x70 right, bottom, left, top (IOSurface.framework's order) */
 };
 
 /* What "create" and the lookups return: this header, then the planes (at least one). */

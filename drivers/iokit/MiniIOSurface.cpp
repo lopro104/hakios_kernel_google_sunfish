@@ -479,6 +479,8 @@ describeComponents(struct minisurf_plane * plane, uint32_t format)
  * Make a surface from the properties a client gave to IOSurfaceCreate().
  * Returned with one holder, and entered in the table.
  */
+static uint32_t surfaceKeysProbe;
+
 static MiniIOSurface *
 surfaceCreate(OSDictionary * props, IOReturn * error)
 {
@@ -606,10 +608,39 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				p->size = (uint32_t) planeBytes;
 			}
 			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) needed));
-			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
-			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
-			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
-			p->extendedPixels[3] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+			/*
+			 * In IOSurface.framework's order: right, bottom, left, top (IOSurfaceClientGetExtendedPixelsOfPlane reads
+			 * +0x00 as right, +0x04 bottom, +0x08 left, +0x0c top). Stored left, right, top, bottom, every reader saw a
+			 * plane's right padding as its bottom and none to the right: the software HEVC decoder (videocodecd) refused
+			 * its 928-wide tiles in 920-wide buffers ("OOB destination ... with 0/8 edge") and the bottom of the
+			 * Clownfish wallpaper stayed black.
+			 */
+			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
+			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
+			p->extendedPixels[3] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
+			/* (hakios: surface_keys=1, a probe for the software HEVC decoder's padding: what an odd-sized plane says) */
+			if (PE_parse_boot_argn("surface_keys", &surfaceKeysProbe, sizeof(surfaceKeysProbe)) && surfaceKeysProbe &&
+			    width % 32 != 0) {
+				OSCollectionIterator * it = OSCollectionIterator::withCollection(pd);
+				char keys[400] = "";
+				size_t used = 0;
+
+				while (it != NULL) {
+					OSSymbol * k = OSDynamicCast(OSSymbol, it->getNextObject());
+					if (k == NULL) {
+						break;
+					}
+					used += snprintf(keys + used, used < sizeof(keys) ? sizeof(keys) - used : 0, "%s ", k->getCStringNoCopy());
+					if (used >= sizeof(keys)) {
+						break;
+					}
+				}
+				OSSafeReleaseNULL(it);
+				IOLog("MiniIOSurface: plane %u of %ux%u '%c%c%c%c': extended right %u bottom %u left %u top %u; keys %s\n", i, width, height,
+				    (char) (format >> 24), (char) (format >> 16), (char) (format >> 8), (char) format,
+				    p->extendedPixels[0], p->extendedPixels[1], p->extendedPixels[2], p->extendedPixels[3], keys);
+			}
 			if ((uint64_t) p->offset + p->size > needed) {
 				needed = (uint64_t) p->offset + p->size;
 			}
