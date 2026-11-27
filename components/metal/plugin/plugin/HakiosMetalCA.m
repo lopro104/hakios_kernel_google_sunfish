@@ -2282,6 +2282,21 @@ hm_shown(const char *name)
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
 	}
+	/* boot-arg metal_off=NAME,NAME: those not shown the device, whatever else says so (to compare a process's drawing
+	 * with and without it) */
+	if ((at = strstr(args, "metal_off=")) != NULL) {
+		size_t length = strcspn(at + 10, " "), n = strlen(name);
+
+		for (const char *word = at + 10, *end = at + 10 + length; word < end;) {
+			const char *comma = memchr(word, ',', (size_t)(end - word));
+			size_t wl = (size_t)((comma != NULL ? comma : end) - word);
+
+			if (wl == n && strncmp(word, name, n) == 0) {
+				return false;
+			}
+			word += wl + 1;
+		}
+	}
 	if (strstr(args, "metal_all=1") != NULL) {
 		return true;
 	}
