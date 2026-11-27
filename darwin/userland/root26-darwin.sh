@@ -54,6 +54,9 @@ pac_strip "$OBJ/net_test"
 # touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does
 $DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
 pac_strip "$OBJ/rwtouch"
+# trail: the kernel's messages saved to the data volume every minute (a trail for freezes)
+$DYN -o "$OBJ/trail" "$US/src/trail.c"
+pac_strip "$OBJ/trail"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
@@ -97,6 +100,7 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+cp "$OBJ/trail" "$T/bin/trail"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
