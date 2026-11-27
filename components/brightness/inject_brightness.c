@@ -410,6 +410,100 @@ slider_follow_start(void)
 }
 
 /*
+ * ... and in the processes with a slider (SpringBoard's Control Center, Settings): Darwin 27's slider is fed by
+ * CoreBrightness's newer CBDisplayBrightnessClient, whose -_updateBrightnessObserverForKey:withValue: turns a
+ * "DisplayBrightness" change into its observers' -brightnessUpdate: (SBScreenBrightnessDisplayClient's). The older
+ * channel above (BrightnessSystemInternal's clients) does not reach it: the slider stood still (user). The clients are
+ * kept (weakly) from their -initWithClientObj:andHandle:, and told every SLIDER_LOOK_MS move of hw.backlight.shown while
+ * hw.backlight.auto is 1.
+ */
+#define CB_CLIENTS      8
+typedef id (*cb_init_fn)(id, SEL, id, id);
+static cb_init_fn original_cb_init;
+static id cb_clients[CB_CLIENTS];       /* weak references (objc_initWeak) */
+static unsigned cb_count;
+extern id objc_initWeak(id *location, id value);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_release(id value);
+
+static id
+cb_client_init(id self, SEL selector, id client, id handle)
+{
+	id made = original_cb_init(self, selector, client, handle);
+
+	if (made != nil) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (cb_count < CB_CLIENTS) {
+				objc_initWeak(&cb_clients[cb_count++], made);
+			}
+		});
+	}
+	return made;
+}
+
+static void
+cb_slider_look(void *context __attribute__((unused)))
+{
+	static int told = -1, said;
+	int automatic = 0, shown = 0;
+	SEL update = sel_registerName("_updateBrightnessObserverForKey:withValue:");
+
+	if (cb_count == 0 || !read_value("hw.backlight.auto", &automatic) || !automatic || !read_value("hw.backlight.shown", &shown)) {
+		told = -1;
+		return;
+	}
+	if (told >= 0 && abs(shown - told) < SLIDER_STEP) {
+		return;
+	}
+	told = shown;
+	CFNumberRef value = CFNumberCreate(NULL, kCFNumberFloatType, &(float){ (float)shown / 1000.0f });
+	unsigned reached = 0;
+
+	for (unsigned i = 0; i < cb_count; i++) {
+		id c = objc_loadWeakRetained(&cb_clients[i]);
+
+		if (c != nil && class_respondsToSelector(object_getClass(c), update)) {
+			((void (*)(id, SEL, id, id))objc_msgSend)(c, update, (id)CFSTR("DisplayBrightness"), (id)value);
+			reached++;
+		}
+		if (c != nil) {
+			objc_release(c);
+		}
+	}
+	CFRelease(value);
+	if (said++ < 5) {
+		char line[160];
+
+		snprintf(line, sizeof(line), "hakios-brightness: %s: the slider told %.3f (%u of %u clients)\n", process,
+		    (double)shown / 1000.0, reached, cb_count);
+		say(line);
+	}
+}
+
+static void
+cb_slider_start(void)
+{
+	Class cls = objc_getClass("CBDisplayBrightnessClient");
+	Method init = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("initWithClientObj:andHandle:")) : NULL;
+	dispatch_source_t timer;
+
+	if (init == NULL) {
+		char line[128];
+
+		snprintf(line, sizeof(line), "hakios-brightness: %s: no CBDisplayBrightnessClient: the slider does not follow\n", process);
+		say(line);
+		return;
+	}
+	original_cb_init = (cb_init_fn)method_getImplementation(init);
+	method_setImplementation(init, (IMP)cb_client_init);
+	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), SLIDER_LOOK_MS * NSEC_PER_MSEC,
+	    50 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler_f(timer, cb_slider_look);
+	dispatch_resume(timer);
+}
+
+/*
  * Settings' Auto-Brightness switch (Accessibility > Display & Text Size) is libAccessibility's _AXSAutoBrightnessEnabled,
  * not CoreBrightness's DisplayBrightnessAuto (which does not follow it; Evsio0n/instantnoodle-xnu, and the 16.5 port's
  * inject_sb.c): with the switch on, hw.backlight.auto stayed 0 and the panel did not follow the light. SpringBoard (the
@@ -499,7 +593,10 @@ brightness_init(void)
 	objc_addLoadImageFunc(image_loaded);
 	if (strcmp(process, "backboardd") == 0) {
 		slider_follow_start();
-	} else if (strcmp(process, "SpringBoard") == 0) {
-		ax_auto_bridge_start();
+	} else {
+		if (strcmp(process, "SpringBoard") == 0) {
+			ax_auto_bridge_start();
+		}
+		cb_slider_start();
 	}
 }
