@@ -98,6 +98,20 @@ efi_main(efi_handle image, efi_system_table *st)
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
+	{
+		/* the phone's own name, for the screen (the banner above is printed before the board is known) */
+		static const struct { const char *board, *device; } names[] = {
+			{ "sunfish", "Google Pixel 4a" }, { "redwood", "POCO X5 Pro" }, { "sweet", "Redmi Note 10 Pro" },
+		};
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			const char *a = PLAT->name, *b = names[i].board;
+
+			while (*a != 0 && *a == *b)
+				a++, b++;
+			if (*a == 0 && *b == 0)
+				print("device %s\n", names[i].device);
+		}
+	}
 
 	install_exception_hook();
 	wdt_arm();
