@@ -179,6 +179,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-nobt.dylib chronod Preferences
 /hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard backboardd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
+/hakios/lib/libhakios-scanage.dylib wifid
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)

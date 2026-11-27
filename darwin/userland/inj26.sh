@@ -92,6 +92,9 @@ $DYN -DHAKIOS_BLUETOOL_LIBRARY -fblocks -dynamiclib -install_name /hakios/lib/li
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
 # the audio and haptics libraries' 24 MHz clock made the real one (components/audio/inject_timebase.c: haptics came ~45 s late)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-timebase.dylib -o "$O/libhakios-timebase.dylib" "$RN/../components/audio/inject_timebase.c"
+# wifid: scan results given the timestamp the ioctl path leaves out (components/wifi/inject_scan_timestamp.m: auto-join
+# dropped every result as too old)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-scanage.dylib -lobjc -o "$O/libhakios-scanage.dylib" "$RN/../components/wifi/inject_scan_timestamp.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
