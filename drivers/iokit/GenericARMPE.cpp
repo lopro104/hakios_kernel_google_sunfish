@@ -15,6 +15,8 @@ extern "C" {
 }
 #include <machine/machine_routines.h>
 #include <IOKit/IOPlatformExpert.h>
+
+extern "C" void HakiosLightSensorPublish(IOService * platform);      /* BoardLightSensor.cpp */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOCPU.h>
@@ -328,6 +330,8 @@ GenericARMPE::start(IOService * provider)
 
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
+	/* the light sensor's service for MobileGestalt, with the DSP's sensors (BoardLightSensor.cpp) */
+	HakiosLightSensorPublish(this);
 	/*
 	 * The clock is this platform expert (getGMTTimeOfDay below). IOKitInitializeTime waits up to 30 s for a
 	 * resource "IORTC", which a real-time clock's driver publishes, before it sets the calendar: without it

@@ -290,8 +290,8 @@ static void out(void *ctx, struct sensor *s, const struct motion_sample *m)
 		float lux = m->v[0] < 0 ? 0 : m->v[0];
 		long now = sensor_now_ms();
 		int mlux = lux * 1000.0f > 2e9f ? 2000000000 : (int)(lux * 1000.0f);
-		/* every reading to the kernel's auto-brightness (it smooths them itself) */
-		(void)sysctlbyname("kern.hakios.auto_lux", NULL, NULL, &mlux, sizeof(mlux));
+		/* every reading to the kernel's automatic brightness (hakios26: hw.backlight.lux, milli-lux; it smooths them) */
+		(void)sysctlbyname("hw.backlight.lux", NULL, NULL, &mlux, sizeof(mlux));
 		if (last_lux < 0 || fabsf(lux - last_lux) > (last_lux * 0.05f > 2 ? last_lux * 0.05f : 2) || now - last_ms >= 5000) {
 			if (token < 0 && notify_register_check("com.hakios.als", &token) != NOTIFY_STATUS_OK)
 				token = -1;
