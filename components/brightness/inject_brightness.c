@@ -30,6 +30,7 @@
 #include <objc/runtime.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -317,6 +318,77 @@ image_loaded(const struct mach_header *header __attribute__((unused)))
 	}
 }
 
+/*
+ * The slider follows automatic brightness (backboardd only). On an iPhone BrightnessSystemInternal, the server half
+ * in backboardd, tells every client (Control Center's slider, Settings') when automatic brightness moves the panel:
+ * -notifyClientsForProperty:key:origin: with "DisplayBrightness". Here the kernel moves the panel (backlight.c follows
+ * hw.backlight.lux), so nobody told them and the slider stood still while the screen changed (user, 2026-11-27).
+ * The instance is kept from its -init; every SLIDER_LOOK_MS, while hw.backlight.auto is 1, a move of hw.backlight.shown
+ * by SLIDER_STEP (of 1000) or more is told to the clients as CoreBrightness would.
+ */
+#define SLIDER_LOOK_MS  300
+#define SLIDER_STEP     5
+
+typedef id (*init_fn)(id, SEL);
+static init_fn original_internal_init;
+static id brightness_internal;          /* (the one BrightnessSystemInternal of backboardd; never released: it lives as long) */
+
+static id
+internal_init(id self, SEL selector)
+{
+	id made = original_internal_init(self, selector);
+
+	if (made != nil && brightness_internal == nil) {
+		brightness_internal = made;
+		say("hakios-brightness: backboardd: BrightnessSystemInternal kept: the slider follows automatic brightness\n");
+	}
+	return made;
+}
+
+static void
+slider_look(void *context __attribute__((unused)))
+{
+	static int told = -1;
+	int automatic = 0, shown = 0;
+	SEL notify = sel_registerName("notifyClientsForProperty:key:origin:");
+
+	if (brightness_internal == nil || !read_value("hw.backlight.auto", &automatic) || !automatic ||
+	    !read_value("hw.backlight.shown", &shown)) {
+		told = -1;
+		return;
+	}
+	if (told >= 0 && abs(shown - told) < SLIDER_STEP) {
+		return;
+	}
+	told = shown;
+	if (!class_respondsToSelector(object_getClass(brightness_internal), notify)) {
+		return;
+	}
+	CFNumberRef value = CFNumberCreate(NULL, kCFNumberFloatType, &(float){ (float)shown / 1000.0f });
+	((void (*)(id, SEL, id, id, id))objc_msgSend)(brightness_internal, notify, (id)value, (id)CFSTR("DisplayBrightness"), nil);
+	CFRelease(value);
+}
+
+static void
+slider_follow_start(void)
+{
+	Class internal = objc_getClass("BrightnessSystemInternal");
+	Method init = internal != Nil ? class_getInstanceMethod(internal, sel_registerName("init")) : NULL;
+	dispatch_source_t timer;
+
+	if (init == NULL) {
+		say("hakios-brightness: backboardd: no -[BrightnessSystemInternal init]: the slider does not follow\n");
+		return;
+	}
+	original_internal_init = (init_fn)method_getImplementation(init);
+	method_setImplementation(init, (IMP)internal_init);
+	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), SLIDER_LOOK_MS * NSEC_PER_MSEC,
+	    50 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler_f(timer, slider_look);
+	dispatch_resume(timer);
+}
+
 __attribute__((constructor)) static void
 brightness_init(void)
 {
@@ -350,4 +422,7 @@ brightness_init(void)
 		hook(which);
 	}
 	objc_addLoadImageFunc(image_loaded);
+	if (strcmp(process, "backboardd") == 0) {
+		slider_follow_start();
+	}
 }
