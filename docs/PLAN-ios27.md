@@ -86,7 +86,7 @@ Steps (each a boot, read back; nothing loud until 5):
 Goal: Voice Memos records, calls could work later. The 16.5 path (RT5514P on I2C 0x57, TERT TDM 0x9021) onto
 hakios26's `rec_sound`. *User: record, play back.*
 
-## Phase 4 — Boot time
+## Phase 4 — Boot time  (2026-11-27: Metal stages kept across boots, first frame ~60 s sooner; the 4 aborts not re-checked)
 
 Goal: lock screen sooner, and the 4 aborts (chronod, callservicesd, contextstored, replicatord: QuartzCore waits 5 s
 for backboardd's render server) gone. Measure where backboardd's 55 s go (`stacks=backboardd stacks_every=5`), most
