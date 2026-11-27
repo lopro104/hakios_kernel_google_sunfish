@@ -2242,7 +2242,13 @@ hm_m2v_missing(const char *class, const char *selector)
  * custom effects call visible functions this plug-in does not link (custom_fn, custom_blend) -- where without one it
  * draws them whole on the processor. metal_procs=iconservicesagent shows it the device again, to work on that.
  */
-#define HM_SHOWN        ""
+/*
+ * 2026-11-27 (Pixel 4a, iOS 27): iconservicesagent, PosterBoard and CollectionsPoster shown it. Without it
+ * iconservicesagent left Settings' app-icon rows blank (and cached them so), and wallpaper snapshots written without the
+ * device carry a zero texture-layout stamp that readers with it refuse; the home screen's icons drew whole with it. Built
+ * in rather than in metal_procs=, which cost 70 of the kernel's 607 characters of boot arguments.
+ */
+#define HM_SHOWN        "iconservicesagent,PosterBoard,CollectionsPoster"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
