@@ -3040,6 +3040,9 @@ hakios_adsp_stop(void)
 void
 hakios_adsp_quiesce(void)
 {
+	extern void hakios_adsp_sm7150_quiesce(void);  /* board/sm7150_adsp.c: the Pixel 4a's DSP and amplifiers, if it ran */
+
+	hakios_adsp_sm7150_quiesce();
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
 	if (!dsp_started) {
 		return;

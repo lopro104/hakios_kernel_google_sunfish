@@ -33,6 +33,7 @@
  * 2026-11-09/10: chip ID 0x03, pulses and Darwin's taps felt), ported to this tree's board data.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -98,6 +99,53 @@ reset_pin(bool high)
 
 static struct i2c_gpio i2c_bus;
 
+/*
+ * The bus is shared with the speaker amplifiers (board/cs35l41.c: two CS35L41 at 0x40 and 0x41 on these same two pins, as
+ * the 16.5 port found them): one transfer at a time, for this driver and for hakios_sunfish_i2c().
+ */
+static LCK_GRP_DECLARE(bus_lock_group, "hakios-sunfish-i2c");
+static LCK_MTX_DECLARE(bus_lock, &bus_lock_group);
+
+static bool bus_take(void);
+
+/* One transfer on the motor's bus for another driver: tx written to address, then (with nr) nr bytes read back after a
+ * repeated start. False when the bus is not at rest or the address does not answer. */
+bool hakios_sunfish_i2c(uint8_t address, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
+bool
+hakios_sunfish_i2c(uint8_t address, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr)
+{
+	bool answered;
+
+	lck_mtx_lock(&bus_lock);
+	if (tlmm == 0) {
+		tlmm = ml_io_map(hakios_board()->pins.tlmm, TLMM_SIZE);    /* (the motor's driver may not have run: haptic=0) */
+	}
+	if (i2c_bus.sda == 0 && i2c_bus.scl == 0) {
+		i2c_bus.sda = PIN_SDA;
+		i2c_bus.scl = PIN_SCL;
+	}
+	if (!bus_take()) {
+		lck_mtx_unlock(&bus_lock);
+		return false;
+	}
+	i2c_gpio_start(&i2c_bus);
+	answered = i2c_gpio_write(&i2c_bus, (uint8_t)(address << 1));
+	for (unsigned i = 0; answered && i < nt; i++) {
+		answered = i2c_gpio_write(&i2c_bus, tx[i]);
+	}
+	if (answered && nr > 0) {
+		i2c_gpio_start(&i2c_bus);
+		answered = i2c_gpio_write(&i2c_bus, (uint8_t)(address << 1 | 1));
+		for (unsigned i = 0; answered && i < nr; i++) {
+			rx[i] = i2c_gpio_read(&i2c_bus, i + 1 < nr);
+		}
+	}
+	i2c_gpio_stop(&i2c_bus);
+	i2c_gpio_give_back(&i2c_bus);
+	lck_mtx_unlock(&bus_lock);
+	return answered;
+}
+
 static bool
 bus_take(void)
 {
@@ -116,7 +164,9 @@ regs_read(uint8_t reg, uint8_t *values, unsigned count)
 {
 	bool answered;
 
+	lck_mtx_lock(&bus_lock);
 	if (!bus_take()) {
+		lck_mtx_unlock(&bus_lock);
 		return false;
 	}
 	i2c_gpio_start(&i2c_bus);
@@ -130,6 +180,7 @@ regs_read(uint8_t reg, uint8_t *values, unsigned count)
 	}
 	i2c_gpio_stop(&i2c_bus);
 	i2c_gpio_give_back(&i2c_bus);
+	lck_mtx_unlock(&bus_lock);
 	return answered;
 }
 
@@ -138,7 +189,9 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
 {
 	bool answered;
 
+	lck_mtx_lock(&bus_lock);
 	if (!bus_take()) {
+		lck_mtx_unlock(&bus_lock);
 		return false;
 	}
 	i2c_gpio_start(&i2c_bus);
@@ -148,6 +201,7 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
 	}
 	i2c_gpio_stop(&i2c_bus);
 	i2c_gpio_give_back(&i2c_bus);
+	lck_mtx_unlock(&bus_lock);
 	return answered;
 }
 
@@ -554,7 +608,9 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	bool configured;
 
-	tlmm = ml_io_map(hakios_board()->pins.tlmm, TLMM_SIZE);
+	if (tlmm == 0) {
+		tlmm = ml_io_map(hakios_board()->pins.tlmm, TLMM_SIZE);
+	}
 	say("haptic: DRV2624, level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the reset released, "
 	    "registers read" : level == 3 ? "the chip configured, nothing played" : level == 4 ? "one pulse played" :
 	    "the motor for Darwin");
