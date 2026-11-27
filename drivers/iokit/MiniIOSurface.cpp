@@ -72,6 +72,7 @@ enum {
 	kSurfaceMethodEventRemoveListener = 41, /* in the listener */
 	kSurfaceMethodDetachModeCode    = 43,
 	kSurfaceMethodSetOwnershipIdentity = 44,
+	kSurfaceMethodSetCoreVideoBridgedKeys = 54,   /* in: the serialized array of CoreVideo keys a process mirrors into values */
 };
 
 /* IOConnectTrap indices */
@@ -2055,6 +2056,24 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		return methodEventAddListener(args);
 	case kSurfaceMethodEventRemoveListener:
 		return methodEventRemoveListener(args);
+
+	/*
+	 * IOSurfaceClientSetCoreVideoBridgedKeys: once per process, the CoreVideo keys (extended pixels, colour attachments,
+	 * ...) it keeps as a surface's values, which travel with the surface through SetValue/CopyValue as any value does.
+	 * Refused, the client printed "kIOSurfaceMethodSetCoreVideoBridgedKeys failed" and a surface handed to videocodecd
+	 * arrived without its extended pixels: the software HEVC decoder's 928-wide tiles found a 920-wide buffer and left
+	 * the bottom of a HEIC wallpaper black. Taken; the list itself needs keeping by nobody here.
+	 */
+	case kSurfaceMethodSetCoreVideoBridgedKeys: {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			IOLog("MiniIOSurface: CoreVideo's bridged keys registered (selector 54, %u bytes)\n",
+			    args->structureInputDescriptor != NULL ? (unsigned) args->structureInputDescriptor->getLength() : args->structureInputSize);
+		}
+		return kIOReturnSuccess;
+	}
 
 	case kSurfaceMethodSetValue:
 	case kSurfaceMethodCopyValue:
