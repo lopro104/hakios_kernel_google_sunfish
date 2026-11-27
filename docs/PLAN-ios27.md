@@ -98,18 +98,17 @@ likely Metal shader compiles: cache compiled pipelines across boots (darwin/tool
 - Auto-join: DONE 2026-11-27 (results had timestamp 0; wifid shim libhakios-scanage).
 - Icons: DONE 2026-11-27 (the loader's identity was random per boot; run26.sh passes identity=).
 
-## Phase 6 — Sensors and auto-rotate (user asked 2026-11-27)
+## Phase 6 — Sensors and auto-rotate: PORT OUR OWN 16.5 WORK (user asked 2026-11-27)
 
-The motion sensors live in the ADSP's sensors PD (SEE), not on an AP bus. Yofuness's iOS 16 port did it
-(research/yofuness-src: phone/wifi/adspboot.c --rpc --sensors, phone/sensors/*, xnu patch 0228 sensor HID;
-docs/features/sensors.md): FastRPC attach to the sensors PD on fastrpcglink-apps-dsp, serve its apps_std file
-calls from the vendor sensor registry (/vendor/etc/sensors), a translating SMMU bank (32-bit FastRPC addresses;
-XNU has no RAM under 4 GB), the SMP2P entry remote_proc_state needs, then QMI/SEE (service 400) clients per
-sensor, and an IOHIDEventService the way AppleSPU's accelerometer reports. Our 2026-11-18 try stopped at "no
-SNS service announced": the PD never started (no FastRPC attach).
-Steps: (1) FastRPC attach in our sm7150_adsp + files served -> SNS service announced; (2) accel samples in the
-log; (3) HID accelerometer -> auto-rotate; (4) gyro, compass, proximity, light. Fallback early: rotation
-injected by a sysctl, to test the iOS side first.
+It all worked on the iOS 16.5 port (NOTES 2026-11-19/20): FastRPC attach + SNS service, LSM6DSR accel/gyro, LIS2MDL
+mag, TCS3701 light/prox; auto-rotation (user: "nice it worked"), auto-brightness, CoreMotion HID services for apps,
+locationd. Kernel side already in hakios26's sm7150_adsp.c (came with the audio port): fastrpc=1 ->
+/dev/hakios-fastrpc, sns=2 -> /dev/hakios-qrtr + /dev/hakios-motion. To port from ~/hakios: userland/src/fastrpc
+(hakios-fastrpc) and userland/src/sensors (hakios-sensors --hakios-orient), libhakios's orientation hook
+(-[BKOrientationManager updateDeviceOrientation:changeSource:] on notify com.hakios.orientation) and motion HID
+services (0xff00/3 accel, /9 gyro, /0xA compass) in backboardd, the light-sensor IOService (0xff00/4) + brightness
+curve, launchd jobs com.hakios.fastrpc / com.hakios.sensors, and the sensor config + soc0 files in the image's
+fw-adsp/. Known open from then: compass needle (needs calibration), Measure (ARKit).
 
 ## Later
 
