@@ -476,8 +476,18 @@ poll_once(void)
 			charge_uah -= 10000LL * dt / 3600000;   /* asleep: 10 mA */
 		} else {
 			charge_uah += (int64_t)ma * 1000 * dt / 3600000;
-			if (ma > -50 && ma < 50) {
-				charge_uah += (ocv_uah - charge_uah) / 64;
+			/*
+			 * Pulled towards what the voltage says (less the cell's resistance) at every reading, not only when the
+			 * current is near 0: the phone never is (650-800 mA all night), so the count went its own way for hours
+			 * and said 20 % at 2.85 V, the battery empty -- the power cut out with no warning, and Android then said
+			 * 13 % (user, 2026-11-29/30). Slowly under load (the resistance is a guess), faster at rest, and hard
+			 * near empty: below 10 % by the voltage the count may not stay far above it, so iOS warns and shuts down
+			 * itself before the power goes.
+			 */
+			if (raw < 10 && charge_uah > ocv_uah) {
+				charge_uah += (ocv_uah - charge_uah) / 4;
+			} else {
+				charge_uah += (ocv_uah - charge_uah) / (ma > -50 && ma < 50 ? 16 : 48);
 			}
 		}
 		if (full) {
