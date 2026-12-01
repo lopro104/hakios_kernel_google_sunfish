@@ -71,6 +71,8 @@ enum {
 	HAKIOS_HAS_GPU_A618        = 1u << 25,  /* an SM7150's Adreno 618, as the Pixel 4a has it (board/adreno_a618.c) */
 	HAKIOS_HAS_TORCH_PM6150L   = 1u << 26,  /* the flash LED module of a PM6150L, as the Pixel 4a has it (board/torch.c) */
 	HAKIOS_HAS_HAPTIC_DRV2624  = 1u << 27,  /* a TI DRV2624 vibration motor driver, as the Pixel 4a has it (board/haptic_drv2624.c) */
+	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 28, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
+	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -116,6 +118,13 @@ struct hakios_board {
 		uint32_t intf;                  /* the interface the panel hangs on (INTF_*): its timing and counters */
 		uint32_t pingpong;              /* PINGPONG_0's registers (PINGPONG_n 0x800 n further): a command-mode
 		                                 * panel's tear check and autorefresh (cmdpanel.c); 0: not known */
+		/* the source pipe the firmware left scanning out its framebuffer (an SSPP: its SRC0_ADDR is where the frame
+		 * is fetched from), the control path whose flush makes a new address take at the next refresh (CTL_FLUSH, the
+		 * pipe's bit), and the length of the firmware's reservation the framebuffer begins (board: screen
+		 * flip-region): room for frames shown by address. 0: not known, frames are written into the one buffer */
+		uint32_t scanout_pipe, ctl0;
+		uint32_t scanout_flush_bit;
+		uint32_t flip_region;
 	} display;
 
 	/* the panel's light (board: backlight { }; soc: display { }) */
@@ -311,6 +320,12 @@ struct hakios_board {
 		 * (NULL: none, the controller runs its ROM) */
 		const char *firmware, *rampatch, *nvm;
 	} bluetooth;
+
+	/* a WCN6750's Bluetooth wired as redwood's (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial
+	 * engine and that engine's QUP wrapper */
+	struct {
+		uint32_t serial_engine, wrapper;
+	} bt_wcn6750;
 
 	/* the speaker's two amplifiers (board: speaker { }): the I2C bus they share and what tells them apart */
 	struct {

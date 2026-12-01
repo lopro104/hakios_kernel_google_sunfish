@@ -39,10 +39,11 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `gpu-a618` | nothing | nothing | `gpu=1 (adreno=N: steps 1..N only)` |
 | `torch-pm6150l` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 | `haptic-drv2624` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset` | `haptic=N` |
+| `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
-features: a board has them by giving the section. `display-scan` is for a command-mode panel only.
+features: a board has them by giving the section. `display-scan` follows a video panel's readout as well.
 `touch-ft5x06` needs `rpmh { }` in the SoC file as well when its `touch-i2c { }` names a regulator
 (`io-supply`, `analog-supply` with `analog-millivolts`): a supply that is always on is not named.
 

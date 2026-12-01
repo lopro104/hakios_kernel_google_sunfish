@@ -91,7 +91,8 @@ SOC_SCHEMA = {
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
                'dispcc_mdss_pclk0_cbcr': (int, False), 'dispcc_mdss_mdp_cbcr': (int, False)},
-    'display': {'dsi0': (int, True), 'intf1': (int, False), 'pingpong': (int, False)},
+    'display': {'dsi0': (int, True), 'intf1': (int, False), 'pingpong': (int, False), 'scanout_pipe': (int, False),
+                'scanout_flush_bit': (int, False), 'ctl0': (int, False)},
     'thermal': {'tsens': ([int], True)},
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
@@ -151,6 +152,7 @@ BOARD_SCHEMA = {
                   'sw_ctrl': (int, False), 'supplies': ([str], False), 'supply_mv': ([int], False), 'rf_clock': (str, False),
                   'power': (str, False), 'tlmm': (int, False), 'nvm_baud_byte': (int, False), 'speed_index': (int, False),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
+    'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
@@ -166,7 +168,7 @@ BOARD_SCHEMA = {
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
-    'screen': {'statusbar_leading_shift': (int, True)},
+    'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
@@ -192,7 +194,8 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-ft5x06': ('pins',), 'touch-ftm5': ('spmi',), 'battery-pm6150': ('spmi',), 'wifi-wcn3990': ('spmi',), 'gpu-a618': (),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-drv2624': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
+                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm6150l', 'camera-sm7325')    # ... these through the arbiter's channels as well
@@ -227,6 +230,7 @@ FEATURE_BOOTARGS = {
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
@@ -234,7 +238,7 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm6150l': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-drv2624': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
-                          'imu-bmi160': 'imu'}
+                          'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
@@ -350,9 +354,6 @@ def feature_needs(feature, board, soc):
     radio = board.get('wifi')
     if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and 'dsp_memory' in radio and 'dsp_memory_size' in radio):
         needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
-    light = board.get('backlight')
-    if feature == 'display-scan' and isinstance(light, dict) and light.get('panel_mode') == 'video':
-        needs.append('a command-mode panel ([backlight] says video)')
     return needs
 
 
@@ -402,7 +403,7 @@ def features_text():
     out += ['',
             'The brightness (`[backlight]`), the thermal floors (`[thermal]`), the PMIC\'s clock (`[rtc]`, which',
             'needs `[spmi]` in the SoC file) and the partition that may be written (`[storage]`) are not',
-            'features: a board has them by giving the section. `display-scan` is for a command-mode panel only.',
+            'features: a board has them by giving the section. `display-scan` follows a video panel\'s readout as well.',
             '`touch-ft5x06` needs `[rpmh]` in the SoC file as well when its `[touch_i2c]` names a regulator',
             '(`io_supply`, `analog_supply` with `analog_millivolts`): a supply that is always on is not named.',
             '',
@@ -1005,9 +1006,12 @@ def table_text(socs, boards):
                 out.append(f'\t\t\t.dispcc_mdss_pclk0_cbcr = {clocks.get("dispcc_mdss_pclk0_cbcr", 0):#x}, '
                            f'.dispcc_mdss_mdp_cbcr = {clocks.get("dispcc_mdss_mdp_cbcr", 0):#x},')
             out.append('\t\t},')
-        shown = soc.get('display', {})
-        if 'intf1' in shown or 'pingpong' in shown:
-            out.append(f'\t\t.display = {{ .intf = {shown.get("intf1", 0):#010x}, .pingpong = {shown.get("pingpong", 0):#010x} }},')
+        if 'intf1' in soc.get('display', {}) or 'pingpong' in soc.get('display', {}):
+            d = soc['display']
+            flip = board.get('screen', {}).get('flip_region', 0) if 'scanout_pipe' in d and 'ctl0' in d else 0
+            out.append(f'\t\t.display = {{ .intf = {d.get("intf1", 0):#010x}, .pingpong = {d.get("pingpong", 0):#010x}, '
+                       f'.scanout_pipe = {d.get("scanout_pipe", 0):#010x}, .ctl0 = {d.get("ctl0", 0):#010x}, '
+                       f'.scanout_flush_bit = {d.get("scanout_flush_bit", 0)}, .flip_region = {flip:#x} }},')
         kind = {'dcs': 'HAKIOS_BACKLIGHT_DCS', 'soft': 'HAKIOS_BACKLIGHT_SOFT'}.get(light.get('type'), 'HAKIOS_BACKLIGHT_NONE')
         if dcs:
             out += [
@@ -1127,6 +1131,9 @@ def table_text(socs, boards):
                 out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
             files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
+        wcn = board.get('bt_wcn6750')
+        if wcn:
+            out.append(f'\t\t.bt_wcn6750 = {{ .serial_engine = {wcn["serial_engine"]:#x}, .wrapper = {wcn["wrapper"]:#x} }},')
         touch = board.get('touch')
         if touch:
             pins, clocks = touch['bus_pins'], touch['clocks']

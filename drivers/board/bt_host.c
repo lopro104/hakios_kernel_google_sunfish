@@ -17,6 +17,11 @@
  * iOS built on it (frxncyyy/ios-denniz, piece 0721), both Apple Public Source License 2.0, as is this file.
  *
  * bt_quirks=BITS: what is answered or changed (board/bt_hci.h, default BT_Q_DEFAULT).
+ *
+ * The thread waits in the controller's receive -- on its UART's interrupt -- for as long as nothing comes from either
+ * side, and is woken (the controller's kick) when bluetoothd writes: no polling while Bluetooth is idle.
+ *
+ * A controller without kick (board/bt_uart.c) is looked at every 5 ms, as before.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -31,6 +36,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/random.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/ttycom.h>
 #include <sys/uio.h>
@@ -45,6 +51,53 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
 static const struct board_bt_controller *controller;
 static uint32_t quirks = BT_Q_DEFAULT;
+static uint32_t trace;          /* bt_trace=N: the first N packets each way said in the log (their heads) */
+static uint32_t said;           /* (how many have been) */
+
+/*
+ * sysctl kern.hakios.bt_trace=N: the next N packets said, from now -- what happens as a device is paired, without a
+ * boot's worth of packets before it. Advertising reports (LE Advertising Report, LE Extended Advertising Report) are
+ * left out of those: in a busy place they are most of what the controller says. Read: how many are still to be said.
+ */
+static uint32_t trace_some;
+
+static int
+trace_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	uint32_t left = trace > said ? trace - said : 0;
+	int error = sysctl_handle_int(oidp, &left, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		trace_some = 1;
+		said = 0;
+		trace = left;
+	}
+	return error;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, trace_sysctl, "I",
+    "Bluetooth: the next N packets between bluetoothd and the controller said in the log (advertising reports left out)");
+
+/* a packet's head in the log, while bt_trace lasts: > to the controller, < from it, = answered here, ~ sent in its place */
+static void
+trace_packet(char way, const uint8_t *p, unsigned n)
+{
+	char line[3 * 24 + 1];
+	unsigned at = 0;
+
+	if (said >= trace) {
+		return;
+	}
+	if (trace_some && n >= 4 && p[0] == BT_H4_EVENT && p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
+		return;
+	}
+	said++;
+	for (unsigned i = 0; i < n && i < 24; i++) {
+		at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", p[i]);
+	}
+	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > 24 ? "..." : "");
+}
 
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
 static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
@@ -65,10 +118,6 @@ static bool pipe_ready;
 static uintptr_t pipe_context;
 static kern_channel_ring_t tx_ring, rx_ring;
 static kern_pbufpool_t tx_pool, rx_pool;
-static int bt_trace;
-static uint32_t acl_in, acl_out;         /* ACL data packets from and to the controller (bt_trace=2 says) */
-static uint32_t vsc_opsub;            /* bt_vsc=: opcode << 8 | sub-command */
-static unsigned vsc_length;
 static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
 static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
 
@@ -206,6 +255,9 @@ pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 		kern_channel_advance_slot(ring, last);
 	}
 	(void)kern_channel_reclaim(ring);
+	if (last != NULL && controller != NULL && controller->kick != NULL) {
+		controller->kick();     /* (the thread, waiting for the controller, takes what came) */
+	}
 	return 0;
 }
 
@@ -455,6 +507,9 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 	}
 	lck_mtx_unlock(&bt_host_lock);
 	mbuf_freem(m);
+	if (error == 0 && controller != NULL && controller->kick != NULL) {
+		controller->kick();
+	}
 	return error;
 }
 
@@ -622,44 +677,37 @@ nodes_make(void)
 
 /* ---- the thread that carries the packets --------------------------------------------------------------------- */
 
-static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300];
+static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300], translated[300];
 
-/*
- * LE scanning, which bluetoothd asks of a Broadcom controller with its vendor command 0xfe29 (sub-command 1 on, 0 off,
- * after 0xfe37's parameters) -- answered in the kernel, so a Qualcomm controller never scanned ("Scanning started
- * successfully", then "0 Advertising Events"; the Pixel 4a, 2026-11-25). The standard commands go to the controller as
- * well: LE Set Extended Scan Parameters (passive, 60 ms interval, 30 ms window) and Enable; their Command Completes
- * are the kernel's, not handed to bluetoothd, and the reports the controller then sends are ordinary HCI LE
- * extended advertising reports.
- */
-static unsigned le_own_completes;       /* Command Completes of LE commands sent here, still to come: not bluetoothd's */
+/* HCI commands sent in place of bluetoothd's vendor ones (bt_translate), whose answers go back under the vendor opcode */
+#define PENDING 4
+static struct { uint16_t sent, asked; } pending[PENDING];
+static uint32_t translations;
 
-static void
-le_scan(bool on)
-{
-	/* (the extended commands: the controller refuses the legacy ones, 0x200b and 0x200c, with Command Disallowed once
-	 * bluetoothd has used an extended-advertising one, as it does at its start) LE Set Extended Scan Parameters: own
-	 * address public, no filter policy, the 1M PHY passive, 60 ms interval, 30 ms window; Enable: no duplicate
-	 * filter, no duration, no period */
-	static const uint8_t parameters[] = { 1, 0x41, 0x20, 8, 0, 0, 1, 0, 0x60, 0, 0x30, 0 };
-	uint8_t enable[] = { 1, 0x42, 0x20, 6, on ? 1 : 0, 0, 0, 0, 0, 0 };
-
-	if (on && controller->send(parameters, sizeof(parameters)) == 0) {
-		le_own_completes++;
-	}
-	if (controller->send(enable, sizeof(enable)) == 0) {
-		le_own_completes++;
-	}
-	if (bt_trace) {
-		say("bt: LE scan %s at the controller (for bluetoothd's 0xfe29)\n", on ? "on" : "off");
-	}
-}
+/* advertising sets' addresses given late (bt_adv_*), and the answer kept back meanwhile */
+static struct bt_adv adv;
+static uint8_t adv_command[16], adv_held[64];
+static unsigned adv_held_length;
 
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
 {
+	uint64_t said_at = 0;
+	uint32_t said_sent = 0, said_received = 0;
+
 	for (;;) {
 		int length;
+		uint64_t now = mach_absolute_time(), ns;
+
+		/* what has gone each way, now and then while it moves (every 10 s at most) */
+		absolutetime_to_nanoseconds(now - said_at, &ns);
+		if (ns >= 10 * NSEC_PER_SEC && (sent != said_sent || received != said_received)) {
+			say("bt: %u packets to the controller, %u from it, %u answered here; dropped %u bytes to it, %u packets from it; "
+			    "channel %s\n", sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? "open" : "closed");
+			said_at = now;
+			said_sent = sent;
+			said_received = received;
+		}
 
 		/* what bluetoothd wrote: whole packets, to the controller or answered here */
 		for (;;) {
@@ -682,33 +730,42 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			if (n <= 0) {
 				break;
 			}
+			trace_packet('>', to_controller, (unsigned)n);
+			{
+				uint16_t asked = 0;
+				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
+
+				if (t > 0) {
+					unsigned slot = 0;
+
+					while (slot < PENDING && pending[slot].sent != 0) {
+						slot++;
+					}
+					if (slot == PENDING) {
+						slot = translations % PENDING;  /* (an answer never came: the oldest given up) */
+					}
+					pending[slot].sent = (uint16_t)(translated[1] | translated[2] << 8);
+					pending[slot].asked = asked;
+					if (translations++ < 4) {
+						say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
+					}
+					trace_packet('~', translated, t);
+					if (controller->send(translated, t) == 0) {
+						sent++;
+					} else {
+						pending[slot].sent = 0;
+					}
+					continue;
+				}
+			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
-				/* bt_vsc=OPCODESUB,LENGTH (hex, e.g. fce22c,1): that vendor command's answer has LENGTH bytes of data,
-				 * the first its sub-command -- to find what bluetoothd's parser of one wants */
-				if (vsc_opsub != 0 && n >= 5 && bt_opcode(to_controller, (unsigned)n) == (vsc_opsub >> 8) &&
-				    to_controller[4] == (vsc_opsub & 0xff)) {
-					length = (int)bt_command_complete(answer, sizeof(answer), (uint16_t)(vsc_opsub >> 8), vsc_length,
-					    vsc_length != 0 ? to_controller[4] : -1);
-				}
-				/* (the opcode and the answer's length only: a command's parameters can hold an address) */
-				if (answered_here - answered_at_connect <= 400) {
-					/* (a vendor command's first byte is its sub-command, no address) */
-					say("bt: %04x sub %#x answered here (%d bytes)\n", bt_opcode(to_controller, (unsigned)n),
-					    n >= 5 ? to_controller[4] : 0, length);
-				}
+				trace_packet('=', answer, (unsigned)length);
 				deliver(answer, (unsigned)length);
-				if (n >= 5 && bt_opcode(to_controller, (unsigned)n) == 0xfe29 && to_controller[4] <= 1 &&
-				    (quirks & BT_Q_LE_SCAN)) {
-					le_scan(to_controller[4] == 1);
-				}
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
-				if (to_controller[0] == 2) {
-					acl_out++;
-				}
-				if (bt_trace && to_controller[0] == 1 && (sent <= 120 || bt_trace >= 2)) {
-					say("bt: %04x to the controller\n", bt_opcode(to_controller, (unsigned)n));
+				if (quirks & BT_Q_ADV_ADDRESS) {
+					bt_adv_sent(&adv, to_controller, (unsigned)n);
 				}
 			} else {
 				lck_mtx_lock(&bt_host_lock);
@@ -716,54 +773,53 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_unlock(&bt_host_lock);
 			}
 		}
-		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
-		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
-		 * command to stop it would wait behind them */
-		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
+		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting: an LE scan
+		 * in a busy place has the controller send reports back to back, and a command to stop it would wait behind them.
+		 * The first is waited for up to a second -- the UART's interrupt, or bluetoothd's write (kick), ends the wait --
+		 * the rest not at all; 5 ms each with a controller that cannot be kicked (its receive is a poll) */
+		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller),
+		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
+		    k++) {
 			received++;
-			if (from_controller[0] == 2) {
-				acl_in++;
-				if (bt_trace >= 2 && (acl_in <= 20 || acl_in % 200 == 0)) {
-					/* (the handle and length only) */
-					say("bt: ACL in #%u handle %#x, %d bytes; %u out so far\n", acl_in,
-					    (from_controller[1] | from_controller[2] << 8) & 0xfff, length, acl_out);
+			trace_packet('<', from_controller, (unsigned)length);
+			for (unsigned slot = 0; slot < PENDING; slot++) {
+				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
+				    pending[slot].asked)) {
+					pending[slot].sent = 0;
+					break;
 				}
 			}
-			/* bt_trace=1: a Command Complete's opcode and status, a Command Status's, an event's code; nothing else of it */
-			if (bt_trace >= 2 && length >= 4 && from_controller[0] == 4 && from_controller[1] == 0x3e &&
-			    (from_controller[3] == 0x02 || from_controller[3] == 0x0d)) {
-				/* an LE advertising report (legacy, extended): counted, said every 10 s; nothing of it */
-				static uint32_t reports, said_at;
-				uint32_t now = (uint32_t)(mach_absolute_time() / 19200000);     /* (seconds: the 19.2 MHz counter) */
+			if (quirks & BT_Q_ADV_ADDRESS) {
+				unsigned c = 0;
+				int what = bt_adv_answer(&adv, from_controller, (unsigned)length, adv_command, sizeof(adv_command), &c);
 
-				reports++;
-				if (now - said_at >= 10) {
-					said_at = now;
-					say("bt: %u LE advertising reports heard so far\n", reports);
+				if (what == BT_ADV_HOLD && (unsigned)length <= sizeof(adv_held)) {
+					memcpy(adv_held, from_controller, (unsigned)length);
+					adv_held_length = (unsigned)length;
+					if (adv.given <= 8) {
+						say("bt: advertising set %u made: given the random address bluetoothd asked for before\n",
+						    adv_command[4]);
+					}
+					trace_packet('~', adv_command, c);
+					if (controller->send(adv_command, c) == 0) {
+						sent++;
+						continue;
+					}
+					adv.giving = false;     /* (not sent: bluetoothd has its answer now) */
+					adv_held_length = 0;
+				} else if (what == BT_ADV_HOLD) {
+					adv.giving = false;
+				} else if (what == BT_ADV_RELEASE) {
+					if (from_controller[6] != 0) {
+						say("bt: advertising set %u refused its address: status %#x\n", adv_command[4],
+						    from_controller[6]);
+					}
+					if (adv_held_length != 0) {
+						deliver(adv_held, adv_held_length);
+						adv_held_length = 0;
+					}
+					continue;
 				}
-			} else if (bt_trace && length >= 3 && from_controller[0] == 4 && (received <= 160 || (bt_trace >= 2 &&
-			    !(from_controller[1] == 0x0e && length >= 7 && from_controller[5] == 0x20 &&
-			    (from_controller[4] == 0x41 || from_controller[4] == 0x42)) && from_controller[1] != 0x13))) {
-				/* (bt_trace=2: every event but the LE reports above, the scan's own completes and Number Of Completed
-				 * Packets) */
-				const uint8_t *e = from_controller;
-
-				if (e[1] == 0x0e && length >= 7) {
-					say("bt: complete %04x status %#x\n", e[4] | e[5] << 8, e[6]);
-				} else if (e[1] == 0x0f && length >= 7) {
-					say("bt: status %04x %#x\n", e[5] | e[6] << 8, e[3]);
-				} else {
-					say("bt: event %#x (%d bytes)\n", e[1], length);
-				}
-			}
-			if (le_own_completes > 0 && length >= 7 && from_controller[0] == 4 && from_controller[1] == 0x0e &&
-			    from_controller[5] == 0x20 && (from_controller[4] == 0x41 || from_controller[4] == 0x42)) {
-				le_own_completes--;
-				if (from_controller[6] != 0) {
-					say("bt: the controller refused LE scan command %02x20: status %#x\n", from_controller[4],
-					    from_controller[6]);
-				}
-				continue;               /* (the kernel's own command: not bluetoothd's) */
 			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
@@ -788,19 +844,7 @@ board_bt_start(const struct board_bt_controller *given)
 		return EBUSY;
 	}
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
-	/* bt_trace=1: the opcodes sent to the controller and what it answers them, said (never a parameter: an address) */
-	PE_parse_boot_argn("bt_trace", &bt_trace, sizeof(bt_trace));
-	{
-		char arg[32] = { 0 };
-
-		if (PE_parse_boot_argn("bt_vsc", arg, sizeof(arg) - 1)) {
-			char *comma = strchr(arg, ',');
-
-			vsc_opsub = (uint32_t)strtoul(arg, NULL, 16);
-			vsc_length = comma != NULL ? (unsigned)strtoul(comma + 1, NULL, 10) : 1;
-			say("bt: %06x answered with %u bytes (bt_vsc)\n", vsc_opsub, vsc_length);
-		}
-	}
+	PE_parse_boot_argn("bt_trace", &trace, sizeof(trace));
 	if ((error = nodes_make()) != 0) {
 		return error;
 	}
