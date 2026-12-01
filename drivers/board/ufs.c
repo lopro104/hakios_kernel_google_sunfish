@@ -1137,6 +1137,16 @@ ufs_worker(__unused void *arg, __unused wait_result_t wr)
 static void
 ufs_strategy(buf_t bp)
 {
+	/*
+	 * The data volume served at once, on the caller's thread, as the port served its HFS Plus volume for weeks: through
+	 * the workers' queue (upstream's way since the merge of 2026-12-01) HFS's journal replay at mount left a page mapped
+	 * by the kernel when it was freed -- pmap_assert_free from ufs_worker -> ufs_serve -> buf_biodone -> cluster_iodone
+	 * -> upl_abort_range, 5 s after the window was given, and none without the HFS volume.
+	 */
+	if (ufs_is_var(buf_device(bp))) {
+		ufs_var_strategy(bp);
+		return;
+	}
 	if ((buf_flags(bp) & B_ASYNC) && ufs_workers_on) {
 		bool queued = false;
 
