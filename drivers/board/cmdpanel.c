@@ -97,19 +97,48 @@ hakios_cmdpanel_init(void)
 }
 
 /*
- * Autorefresh off (the panel about to sleep) or on again (awake), on the pingpongs it was turned on for at boot. The caller
- * has made sure the display block is powered and clocked (backlight.c's dsi_reachable). False when there is nothing of ours.
+ * Autorefresh off (the panel about to sleep) or on again (awake), as each pingpong had it. The caller has made sure the
+ * display block is powered and clocked (backlight.c's dsi_reachable). What boot found is not relied on: at EARLY_BOOT the
+ * Pixel 4a's pingpongs read as if no tear check were on (2 December 2026), and its panel refreshes all the same; so the
+ * first call looks again, now that the clocks are known to run, and says once what it found. False: nothing to stop.
  */
+static uint32_t pp_was[PP_BLOCKS];
+static bool pp_looked;
+
 bool
 hakios_cmdpanel_autorefresh(bool on)
 {
-	if (pp_blocks == 0) {
+	const struct hakios_board *board;
+
+	if (!pp_looked) {
+		pp_looked = true;
+		board = hakios_board();
+		if (pp_blocks == 0 && board != NULL && board->display.pingpong != 0) {
+			pp_blocks = ml_io_map(board->display.pingpong, PP_BLOCKS * PP_STRIDE);
+		}
+		for (unsigned n = 0; pp_blocks != 0 && n < PP_BLOCKS; n++) {
+			uint32_t te = rd(pp_blocks + n * PP_STRIDE + PP_TEAR_CHECK_EN), ar = rd(pp_blocks + n * PP_STRIDE + PP_AUTOREFRESH);
+
+			if (ar & AUTOREFRESH_ENABLE) {
+				pp_mine |= 1u << n;
+			}
+			hakios_say("cmdpanel: at the first panel sleep: pingpong %u tear check %#x, autorefresh %#x\n", n, te, ar);
+		}
+		if (pp_mine == 0) {
+			hakios_say("cmdpanel: no pingpong has autorefresh on: the panel's frames are not ours to stop\n");
+		}
+	}
+	if (pp_blocks == 0 || pp_mine == 0) {
 		return false;
 	}
 	for (unsigned n = 0; n < PP_BLOCKS; n++) {
-		if (pp_mine & (1u << n)) {
-			wr(pp_blocks + n * PP_STRIDE + PP_AUTOREFRESH, on ? AUTOREFRESH_ON : 0);
+		if (!(pp_mine & (1u << n))) {
+			continue;
 		}
+		if (!on) {
+			pp_was[n] = rd(pp_blocks + n * PP_STRIDE + PP_AUTOREFRESH);
+		}
+		wr(pp_blocks + n * PP_STRIDE + PP_AUTOREFRESH, on ? (pp_was[n] & AUTOREFRESH_ENABLE ? pp_was[n] : AUTOREFRESH_ON) : 0);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	return true;
