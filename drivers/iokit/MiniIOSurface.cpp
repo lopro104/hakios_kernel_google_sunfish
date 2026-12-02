@@ -272,8 +272,10 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
-	IOBufferMemoryDescriptor *      memory;
+	IOMemoryDescriptor *            memory;
 	uint64_t                        phys;
+	uint8_t *                       kernel;         /* where the kernel sees it */
+	bool                            low;            /* the loader's memory (hakios_lowdma_take), not the kernel's */
 	bool                            busy;
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
 } gScanoutSlot[SCANOUT_SLOTS];
@@ -420,12 +422,49 @@ MiniIOSurface::free(void)
 		memory->release();
 		memory = NULL;
 	} else if (memory != NULL) {
-		surfaceMemoryBack(memory);
+		surfaceMemoryBack(static_cast<IOBufferMemoryDescriptor *>(memory));
 		memory = NULL;
 	}
 	OSObject::free();
 	OSAddAtomic64((SInt64) (mach_absolute_time() - began), (SInt64 *) &gSurfaceFreeing);
 	OSIncrementAtomic(&gSurfacesFreed);
+}
+
+/*
+ * The loader's memory below 4 GB (boot-args lowdma=ADDRESS lowdma_mb=N, arch/arm64/boot/src/window.c), kept for the kernel
+ * while UEFI lives and outside the kernel's own window -- which is all above 4 GB on the Pixel 4a, where no memory of the
+ * kernel's own reaches the display pipe's 32-bit address. Handed out from its top down, mapped write-combined, never given
+ * back; nothing else in the kernel takes from it. 0 when there is no such memory, or not that much of it left.
+ */
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+
+extern "C" uint64_t
+hakios_lowdma_take(size_t bytes, uint8_t ** virt)
+{
+	static uint64_t base, top;
+	static bool taken;
+
+	if (!taken) {
+		uint64_t at = 0;
+		uint32_t mb = 0;
+
+		taken = true;
+		if (PE_parse_boot_argn("lowdma", &at, sizeof(at)) && PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) && at != 0 &&
+		    mb != 0 && at + ((uint64_t) mb << 20) <= 0x100000000ULL) {
+			base = at;
+			top = at + ((uint64_t) mb << 20);
+		}
+	}
+	if (top == 0 || bytes > top - base || ((top - bytes) & ~(uint64_t) PAGE_MASK) < base) {
+		return 0;
+	}
+	const uint64_t at = (top - bytes) & ~(uint64_t) PAGE_MASK;
+	*virt = (uint8_t *) ml_io_map_wcomb((vm_offset_t) at, (vm_size_t) bytes);
+	if (*virt == NULL) {
+		return 0;
+	}
+	top = at;
+	return at;
 }
 
 unsigned
@@ -440,10 +479,23 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 	}
 	gScanoutLock = IOLockAlloc();
 	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
-		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		IOBufferMemoryDescriptor * buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
-		uint64_t phys = memory != NULL ? memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+		IOMemoryDescriptor * memory = buffer;
+		uint64_t phys = buffer != NULL ? buffer->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+		uint8_t * kernel = buffer != NULL ? (uint8_t *) buffer->getBytesNoCopy() : NULL;
+		bool low = false;
 
+		if (buffer != NULL && (phys == 0 || phys + bytes > 0x100000000ULL)) {
+			OSSafeReleaseNULL(buffer);
+			memory = NULL;
+			phys = 0;
+		}
+		if (memory == NULL && (phys = hakios_lowdma_take(bytes, &kernel)) != 0) {
+			/* (the kernel's memory has no piece below 4 GB -- the Pixel 4a: the loader's then) */
+			memory = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) phys, bytes, kIODirectionInOut);
+			low = memory != NULL;
+		}
 		if (memory == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
 			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
 			    memory == NULL ? "none given" : "given at", (unsigned long long) phys);
@@ -452,6 +504,8 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 		}
 		gScanoutSlot[i].memory = memory;
 		gScanoutSlot[i].phys = phys;
+		gScanoutSlot[i].kernel = kernel;
+		gScanoutSlot[i].low = low;
 		made++;
 	}
 	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
@@ -899,17 +953,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
 				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
+				    gScanoutSlot[i].memory->getLength() >= (IOByteCount) PAGE_SIZE + alloc) {
 					gScanoutSlot[i].busy = true;
 					s->memory = gScanoutSlot[i].memory;
 					s->memory->retain();
 					s->scanoutPhys = gScanoutSlot[i].phys;
+					s->scanoutLow = gScanoutSlot[i].low;
+					s->kbase = gScanoutSlot[i].kernel;
 				}
 			}
 			IOLockUnlock(gScanoutLock);
 			if (s->memory != NULL) {
-				bzero(s->memory->getBytesNoCopy(), (size_t) PAGE_SIZE + alloc);
-				surfaceMemoryWriteBack(s->memory->getBytesNoCopy(), (vm_size_t) PAGE_SIZE + alloc);
+				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
+				surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
 			}
 			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
@@ -930,7 +986,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		*error = kIOReturnNoMemory;
 		return NULL;
 	}
-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+	if (s->scanoutPhys == 0) {
+		s->kbase = (uint8_t *) static_cast<IOBufferMemoryDescriptor *>(s->memory)->getBytesNoCopy();
+	}
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
@@ -1559,7 +1617,8 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	/* (the loader's memory is no page of the kernel's: mapped as the kernel maps it, write-combined) */
+	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | (surface->scanoutLow ? kIOMapWriteCombineCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;

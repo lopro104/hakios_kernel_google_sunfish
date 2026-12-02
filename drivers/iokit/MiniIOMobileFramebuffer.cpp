@@ -1018,6 +1018,8 @@ mapPhysical(uint64_t phys, uint64_t length, IOOptionBits cache)
 	return map != NULL ? (void *) map->getVirtualAddress() : NULL;     /* (the map is kept: never released) */
 }
 
+extern "C" uint64_t hakios_lowdma_take(size_t bytes, uint8_t ** virt);    /* MiniIOSurface.cpp */
+
 /*
  * Flipping's buffers and registers (gFlip), once the panel's geometry is known. Off -- frames written into the one buffer
  * as before -- unless the board names the pipe, the control path and the reservation, and the pipe is seen fetching the
@@ -1094,6 +1096,19 @@ IOMobileFramebuffer::flipStart(void)
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
 		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
 		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		if (fFlipMemory[i] != NULL && (fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL)) {
+			OSSafeReleaseNULL(fFlipMemory[i]);
+			fFlipVirt[i] = NULL;
+			fFlipPhys[i] = 0;
+		}
+		if (fFlipVirt[i] == NULL) {
+			/* (the kernel's memory has no piece below 4 GB -- the Pixel 4a: the loader's then) */
+			fFlipPhys[i] = hakios_lowdma_take(frame, &fFlipVirt[i]);
+			if (fFlipPhys[i] != 0) {
+				IOLog("MiniIOMobileFramebuffer: flipping: buffer %u from the loader's memory below 4 GB at %#llx\n", i,
+				    (unsigned long long) fFlipPhys[i]);
+			}
+		}
 		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
 			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
 			    (unsigned long long) fFlipPhys[i], scanSlots != 0 ? ": the window server's frames shown as they are, and the firmware's "
