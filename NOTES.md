@@ -39,20 +39,29 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
 - ptop's "kernel_task 50-100 %" is idle-thread time, not work.
 - init's "Metal stages kept: 0" counts only /var/tmp; the real cache is /private/var/db/hakios-metal-cache/UID.
 - sapd + its 37 MB Apple assets live in /private/var/hakios (not in any image; Apple's files: never in git).
+- A kernel mapping with write access marks its pages modified at once (arm pmap_enter, kernel_pmap). Never
+  buf_map() a write's pages: use buf_map_range_with_prot(VM_PROT_READ) (f9f5e890: every written page was
+  rewritten at each 1 s commit, 450 MB/min). mincore's MODIFIED (tool mtest) shows such leaks quickly.
 - The system image on the flash predates HakiosImageID: init names it by file stats (hakios26 59c8fd0d) so
   LaunchServices' database is kept; a new system image gets a real ID.
 
 ## Open problems (in order)
 1. App Store WORKS for browsing (f89983b6; user: "a little slow ... but it does work"). Installing store apps:
    impossible (FairPlay per device; Apple ID sign-in also not working). Apps come by sideloading.
-2. Storage: /private/var now create 1.8 ms, fsync 21.5 ms, 64 MB at 25 MB/s (was 116 ms / 604 ms / 3 MB/s):
-   938af035 no push at close; 4817985e loader BLOCK_OP_WRITE_FAST + BLOCK_OP_FLUSH (needs the new
-   boot26.img; ufs_var_fast=0 = old way). Benchmark right after boot is noisy (iOS startup writes ~900 MB in
-   the first minutes: flash wear to look at). Native UFS (ufshc) on sunfish still hangs: later.
-3. Frame rate 30-45 fps; GPU time per frame grows with uptime (8-56 ms after 1.5 h vs 5-7 fresh),
-   backboardd 200 -> 355 MB. Find what accumulates. Metal encoder ~61-77 us/draw.
-4. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
-5. Idle drain; Wi-Fi late at boot; wallpaper "downloads" instant (no MobileAsset fetch); glass clock streaks
+2. Storage: FIXED the big one 2026-12-02 (f9f5e890, user: "much smoother", Calendar icon back): idle writes
+   450 -> 35 MB/min. kern.apfs_rw now lists bytes (commits vs data) and the top writing files. Left: commits'
+   own metadata (~145 KB per 1 s commit) is now the largest share; native UFS (ufshc) still hangs.
+   Earlier: 938af035 no push at close; 4817985e loader BLOCK_OP_WRITE_FAST + BLOCK_OP_FLUSH.
+3. Widget extensions killed by RunningBoard's watchdog (ns 20, code 0x3e9), ~15 a boot (Weather, Stocks,
+   Calendar...): not storage alone. Next to look at.
+4. Frame rate 30-45 fps. Measured 2026-12-02: ~12 ms GPU per frame (565 and 700 MHz the same: memory-bound;
+   CA's main pass stays in sysmem, render.cpp "texture over colour attachment") + ~9 ms CPU copy to the panel.
+   Zero-copy display: pipe found with the loader's `oem peek` (VIG0 0xae05000, CTL_0 0xae02000; board files
+   2e1dd41); flipping needs ~30 MB below 4 GB (kernel RAM is all above): loader must reserve it. Then a
+   GPU/DDR governor (memory is pinned at max by adreno step 19). adreno_speed=6..8 = 610/650/700 MHz.
+   appstored recurses in ams_localiTunesAccount through libhakios-store (2 crashes a boot).
+5. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
+6. Idle drain; Wi-Fi late at boot; wallpaper "downloads" instant (no MobileAsset fetch); glass clock streaks
    in the lock-screen editor.
 
 ## Plan
@@ -63,6 +72,7 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
 - Phase 5 installer/docs, push.
 
 ## Not pushed (2026-12-02)
-hakios26: 3d795cc9 4c9f57c5 735fe446 b20f5b53 0d4f8d19 3e7282b2 9ff34637 59c8fd0d 938af035 f89983b6 4817985e.
+hakios26: 3d795cc9 4c9f57c5 735fe446 b20f5b53 0d4f8d19 3e7282b2 9ff34637 59c8fd0d 938af035 f89983b6 4817985e
+7d349fdc fb87b8c5 b6697245 f9f5e890 (new loader: oem peek; rebuild boot26.img).
 Windows kit in /windows/hakios-sunfish is older than the loader change: run ios27/windows-kit.sh again.
-devices/sunfish: d3f6a1d fb540d2 c20a58c 5b305b7 289d315.
+devices/sunfish: d3f6a1d fb540d2 c20a58c 5b305b7 289d315 2e1dd41.
