@@ -60,7 +60,7 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    every frame scanned out, 11 us in the driver (was 7-12 ms), 0 underruns; picture confirmed right by the user.
    GPU now the limit: metal_fps=draws shows the Liquid Glass mask pass (828x1792, 3 attachments, 16 B/px) in
    56 GMEM tiles, 74 draws each replayed per tile: 14.0 ms of 21.9 a buffer. metal_gmem_binning=1: 8.5 ms,
-   15.7 a buffer (2026-12-02), but binning once dropped an alert from some frames: opt-in until checked. Then a
+   15.7 a buffer (2026-12-02); user checked menus/alerts/CC: fine, so on by default (device 3b80887). Then a
    GPU/DDR governor (memory is pinned at max by adreno step 19). adreno_speed=6..8 = 610/650/700 MHz.
    appstored recurses in ams_localiTunesAccount through libhakios-store (2 crashes a boot).
 5. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
