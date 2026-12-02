@@ -1375,7 +1375,13 @@ mount_writable(void)
 	if (mount_var_apfs()) {
 		ok = 1;
 		check(ok, "mount the data volume (APFS on the flash, read-write) on /private/var");
-	} else if ((var_kept = mount_data_volume())) {
+	}
+	/*
+	 * What follows is every boot's for a data volume that stays, APFS as well as HFS Plus: written for var_hfs= first,
+	 * it ran only there, and on APFS /private/var/tmp, run and vm went from boot to boot and icons_reset,
+	 * posters_reset and the kept Metal stages did nothing (2026-12-02).
+	 */
+	if (var_is_apfs || (var_kept = mount_data_volume())) {
 		static const char *const own[] = { "/private/var/tmp", "/private/var/run", "/private/var/vm" };
 
 		/*
@@ -1441,7 +1447,9 @@ mount_writable(void)
 			    "SnapshotCache.cachedb", 12));
 		}
 		ok = 1;
-		check(ok, "mount the data volume on /private/var");
+		if (!var_is_apfs) {
+			check(ok, "mount the data volume on /private/var");
+		}
 	} else {
 		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
 		if (!ok) {
@@ -1564,8 +1572,8 @@ mount_writable(void)
 		 * application from there, and from /private/var not at all -- everything a package put in
 		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
 		 */
-		/* the prefix is grafted anew at every boot: on the kept volume, last boot's goes first */
-		if (var_kept && lstat(to, &st) == 0) {
+		/* the prefix is grafted anew at every boot: on the kept volume (HFS Plus or APFS), last boot's goes first */
+		if ((var_kept || var_is_apfs) && lstat(to, &st) == 0) {
 			if ((st.st_mode & S_IFMT) == S_IFDIR) {
 				empty_tree(to, 0);
 				rmdir(to);
