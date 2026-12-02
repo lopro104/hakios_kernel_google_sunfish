@@ -23,7 +23,7 @@ On the phone, iOS 27.2 (24B119), December 2026:
 | Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, SSH. Stopping the modem hangs (`mpss_no_shutdown=1`). |
 | Bluetooth | The WCN3990's Bluetooth over the UART (`bt=2`): on and off from Settings and Control Center. Pairing and audio not yet tested. |
 | GPU | The Adreno 618 and the Metal plug-in built for it (`HAKIOS_METAL_CHIP=618`): Liquid Glass, blur, wallpapers (`gpu=1 metal=1`). |
-| Sound | Speaker and microphone through the audio DSP (`adsp=9`). |
+| Sound | The speaker through the audio DSP (`adsp=9`), quieter than Android: without its protection firmware the amplifier is kept at low gain. The microphone records in the kernel but is not connected to iOS yet. |
 | Sensors | Accelerometer, gyroscope, light sensor through the sensors DSP (`fastrpc=1 sns=2`): auto-rotate, auto-brightness. |
 | Storage | `/private/var` on the flash, in `darwin` from 8 GiB on (`var_hfs=` or `var_apfs=1`). |
 | Flashlight, vibration | `torch=3` (Control Center's button), `haptic=5` (the DRV2624 motor). |
