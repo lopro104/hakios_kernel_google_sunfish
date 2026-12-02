@@ -81,6 +81,8 @@ fb_command(char *cmd)
 				}
 				format_into(size, sizeof(size), "0x%x", room < 0xffffffffULL ? room : 0xffffffffULL);
 				fb_reply("OKAY", size);
+			} else if (str_eq(var, "peek")) {
+				fb_reply("OKAY", peeked);
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
@@ -97,6 +99,21 @@ fb_command(char *cmd)
 			} else {
 				fb_reply("OKAY", "");
 			}
+		} else if (starts_with(cmd, "oem peek ") && !busy) {
+			/*
+			 * "oem peek ADDRESS" (hex): one 32-bit register of the display block (0xae00000..0xaefffff), read only, while
+			 * the firmware drives the panel (its clocks on): which source pipe fetches the framebuffer, for a board file's
+			 * display { scanout-pipe ctl0 } (MiniIOMobileFramebuffer's flipping). Nothing outside that block is read.
+			 */
+			const char *c = cmd + 9;
+			uint64_t at;
+			if (!number_given(&c, 16, &at) || *c != 0 || at < 0xae00000 || at > 0xaeffffc || at % 4) {
+				fb_reply("FAIL", "oem peek ADDRESS: hex, 4-aligned, in 0xae00000..0xaeffffc");
+				return;
+			}
+			/* (fastboot shows no text with an OKAY to "oem": the value is "getvar peek"'s) */
+			format_into(peeked, sizeof(peeked), "0x%x", (uint64_t)*(volatile uint32_t *)(uintptr_t)at);
+			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem read ") && !busy) {
 			/*
 			 * "oem read NAME OFFSET LENGTH" (hex; whole blocks, at most 2 MB): that part of a GPT

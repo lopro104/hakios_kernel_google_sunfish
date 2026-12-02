@@ -12,6 +12,7 @@ static uint64_t win_base, win_size; /* XNU's physical memory window, claimed onc
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static uint64_t download_ramdisk_patch; /* "oem ramdisk patch": where the next download goes in it */
 #define RAMDISK_CRC_CHUNK (256ULL << 20)
+static char peeked[32] = "none";       /* the last "oem peek"'s value (getvar peek) */
 static char last_result[64] = "idle";
 
 /* "getvar result": what the last command that runs the kernel came to, WHAT A (decimal) B (hex), at most 63 letters */
