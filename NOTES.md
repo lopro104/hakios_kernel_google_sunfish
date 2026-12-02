@@ -35,7 +35,7 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
 - SSIDs, IPs, serials, MACs, identity= never in tracked files. Never push without the user saying so.
 - `hakios_prof=kernel_task` PANICS (xcall to idle cores). Use another process name.
 - `ufs_native=1` HANGS the kernel on sunfish (upstream's own UFS driver; fine on sweet). Not in use: all
-  storage I/O goes through the loader, one request at a time, writes read back (~4 ms each).
+  storage I/O goes through the loader, one request at a time (data-volume writes: no read back since 4817985e).
 - ptop's "kernel_task 50-100 %" is idle-thread time, not work.
 - init's "Metal stages kept: 0" counts only /var/tmp; the real cache is /private/var/db/hakios-metal-cache/UID.
 - sapd + its 37 MB Apple assets live in /private/var/hakios (not in any image; Apple's files: never in git).
@@ -43,10 +43,12 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
   LaunchServices' database is kept; a new system image gets a real ID.
 
 ## Open problems (in order)
-1. App Store: test hakios26 f89983b6 (sapd retries setup; bare signer no longer crashes). Last crash was
-   AppStore signal 11 in libobjc after "sapd gave nothing".
-2. Storage speed: create 5 ms now (938af035, was 116), but fsync ~270 ms and big writes 2-3 MB/s. Options:
-   loader skips the read-back for the var window; or make ufshc (native UFS) work on sunfish.
+1. App Store WORKS for browsing (f89983b6; user: "a little slow ... but it does work"). Installing store apps:
+   impossible (FairPlay per device; Apple ID sign-in also not working). Apps come by sideloading.
+2. Storage: /private/var now create 1.8 ms, fsync 21.5 ms, 64 MB at 25 MB/s (was 116 ms / 604 ms / 3 MB/s):
+   938af035 no push at close; 4817985e loader BLOCK_OP_WRITE_FAST + BLOCK_OP_FLUSH (needs the new
+   boot26.img; ufs_var_fast=0 = old way). Benchmark right after boot is noisy (iOS startup writes ~900 MB in
+   the first minutes: flash wear to look at). Native UFS (ufshc) on sunfish still hangs: later.
 3. Frame rate 30-45 fps; GPU time per frame grows with uptime (8-56 ms after 1.5 h vs 5-7 fresh),
    backboardd 200 -> 355 MB. Find what accumulates. Metal encoder ~61-77 us/draw.
 4. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
@@ -61,5 +63,6 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
 - Phase 5 installer/docs, push.
 
 ## Not pushed (2026-12-02)
-hakios26: 3d795cc9 4c9f57c5 735fe446 b20f5b53 0d4f8d19 3e7282b2 9ff34637 59c8fd0d 938af035 f89983b6.
+hakios26: 3d795cc9 4c9f57c5 735fe446 b20f5b53 0d4f8d19 3e7282b2 9ff34637 59c8fd0d 938af035 f89983b6 4817985e.
+Windows kit in /windows/hakios-sunfish is older than the loader change: run ios27/windows-kit.sh again.
 devices/sunfish: d3f6a1d fb540d2 c20a58c 5b305b7 289d315.
