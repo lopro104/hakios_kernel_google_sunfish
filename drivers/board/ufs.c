@@ -989,10 +989,18 @@ ufs_var_strategy(buf_t bp)
 		return;
 	}
 	len = MIN(len, size - offset);
-	/* cluster I/O hands over pages with no kernel address yet: buf_map() gives them one */
-	if ((error = buf_map(bp, &mapped)) == 0) {
-		error = ufs_var_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
-		buf_unmap(bp);
+	/*
+	 * Cluster I/O hands over pages with no kernel address yet: they get one here. A write's pages read-only: a kernel
+	 * mapping with write access marks its pages modified at once (arm pmap_enter, kernel_pmap: PP_ATTR_MODIFIED), and
+	 * the pages of a pageout or a push, modified again during their own I/O, came back dirty from it -- every file page
+	 * ever written was written again at every commit's push (7.5 MB/s at idle, 2 December 2026). A read's pages are
+	 * written into, and made clean by the UPL's commit after it.
+	 */
+	const bool writing = !(buf_flags(bp) & B_READ);
+
+	if ((error = buf_map_range_with_prot(bp, &mapped, writing ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE)) == 0) {
+		error = ufs_var_io(writing, offset, (uint8_t *)mapped, len);
+		buf_unmap_range(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
