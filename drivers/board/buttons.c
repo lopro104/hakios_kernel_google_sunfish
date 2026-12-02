@@ -237,6 +237,10 @@ now_text(char *text, size_t size, uint64_t now)
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
 }
 
+/* the power-on block's status as last read, said with a press of its keys: a press nobody made (the user saw the screen
+ * wake by itself, 2 December 2026) shows whether the key's bit alone was set or the read brought something else */
+static uint8_t pon_raw;
+
 static void
 button_look(struct button *b, bool pressed)
 {
@@ -263,7 +267,7 @@ button_look(struct button *b, bool pressed)
 	if (pressed) {
 		b->since = now;
 		b->presses++;
-		printf("buttons: %s PRESSED at %s\n", b->name, when);
+		printf("buttons: %s PRESSED at %s, status %#x\n", b->name, when, b == &volume_up ? 0 : pon_raw);
 	} else {
 		absolutetime_to_nanoseconds(now - b->since, &held);
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
@@ -304,6 +308,7 @@ buttons_poll(void)
 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
 			pon.unread = 0;
+			pon_raw = status;
 			button_look(&power, status & pon_kpdpwr);
 			button_look(&volume_down, status & pon_resin);
 		} else {
