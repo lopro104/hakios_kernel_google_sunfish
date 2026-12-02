@@ -67,7 +67,7 @@
  *   adreno_keep=1      do not switch off again what the steps switched on; after all 21, the GPU
  *                      stays on for the system (the service HakiosGPU: "the GPU kept on" below)
  *   adreno_speed=N     step 16/17: the 3D core's speed, 1 180 MHz, 2 267 MHz, 3 355 MHz, 4 430 MHz,
- *                      5 565 MHz (default)
+ *                      5 565 MHz (default), 6 610, 7 650, 8 700 MHz (only as far as the speed bin allows)
  *   adreno_zap=0       step 19 loads no zap shader (step 12 can be skipped too: adreno_skip=0x1800)
  *
  * Sources (all in the repositories of this port):
@@ -114,6 +114,7 @@ extern kern_return_t thread_terminate(thread_t);
 void a618_adreno_init(void);
 
 static uint32_t last_step, skip_steps, pause_ms = 1500, fine, start_delay_s = 40, keep;
+static uint32_t gpu_top = 5;                    /* the fastest speed this chip's bin allows (step 2; gpu_speeds) */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t step;                   /* the one being performed */
 static uint32_t newest_step;            /* the highest one asked for: the one not yet seen to work */
@@ -434,7 +435,8 @@ step_fuses(void)
 	bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
 	bin = bin >> 5 & 0xff;
 	speed_bin = bin;
-	hakios_say("adreno: %u: speed bin %u\n", step, bin);
+	gpu_top = bin == 128 ? 6u : bin == 146 || bin == 0 || bin == 167 || bin == 172 ? 8u : 5u;     /* see gpu_speeds */
+	hakios_say("adreno: %u: speed bin %u: up to speed %u (adreno_speed)\n", step, bin, gpu_top);
 	return true;
 }
 
@@ -2109,9 +2111,17 @@ static const struct {
 	 * that holds for any chip. At 355 MHz CoreAnimation drew 20-24 frames a second.
 	 */
 	{ 0, 0 }, { 180000, 48 }, { 267000, 64 }, { 355000, 128 }, { 430000, 192 }, { 565000, 256 },
+	/*
+	 * Above 565 only what the chip's speed bin is sold for (sdmmagpie-gpu.dtsi qcom,gpu-pwrlevels-N, by
+	 * qcom,speed-bin): 128 up to 610, 146 up to 700, 0/167/172 up to 800-825 (700 here). 610 and 650 NOM_L1, 700
+	 * TURBO (gpucc-sdmmagpie.c rate_max). Asked for only with adreno_speed=6..8, or by the governor up to gpu_top.
+	 */
+	{ 610000, 320 }, { 650000, 320 }, { 700000, 384 },
 };
 #define GPU_SPEEDS              ((uint32_t)(sizeof(gpu_speeds) / sizeof(gpu_speeds[0])))
-static uint32_t gpu_votes[GPU_SPEEDS], gpu_speed = GPU_SPEEDS - 1;
+#define GPU_SPEED_NOM           5u              /* 565 MHz: every bin has it */
+static uint32_t gpu_votes[GPU_SPEEDS], gpu_speed = GPU_SPEED_NOM;
+static uint32_t gpu_full = GPU_SPEED_NOM;       /* the speed asked for at the start, and again after thermal holds */
 
 static bool
 step_gmu_queues(void)
@@ -2132,7 +2142,7 @@ step_gmu_queues(void)
 		hakios_say("adreno: %u: RPMh's list lacks one of the rails\n", step);
 		return false;
 	}
-	for (uint32_t i = 0; i < GPU_SPEEDS; i++) {
+	for (uint32_t i = 0; i <= gpu_top; i++) {
 		if (!rail_vote(gpu_speeds[i].level, gfx, gfx_levels, mx, mx_levels, &gpu_votes[i])) {
 			hakios_say("adreno: %u: RPMh has no level %u for the 3D core's rail\n", step, gpu_speeds[i].level);
 			return false;
@@ -2140,7 +2150,7 @@ step_gmu_queues(void)
 		perf.gpu[i].vote = gpu_votes[i];
 		perf.gpu[i].khz = gpu_speeds[i].khz;
 	}
-	perf.gpu_levels = GPU_SPEEDS;
+	perf.gpu_levels = gpu_top + 1;
 	perf.gmu_levels = 2;
 	perf.gmu[1].khz = 200000;
 	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
@@ -2168,9 +2178,10 @@ step_gmu_queues(void)
 	if (bw.ddr_address[0] == 0 || bw.ddr_address[1] == 0 || bw.ddr_address[2] == 0 || bw.cnoc_address[0] == 0) {
 		return false;
 	}
-	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < GPU_SPEEDS) {
+	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed <= gpu_top) {
 		gpu_speed = speed;
 	}
+	gpu_full = gpu_speed;
 
 	/* msm-4.14 a6xx_gmu_fw_start after a6xx_gmu_start, for HFI_USE_REG (sdmmagpie-gpu.dtsi has the quirk) */
 	announce("tell the GMU the boot sequence has begun and which level the 3D core's rail starts at (\"boot\")");
@@ -3114,7 +3125,7 @@ gpu_speed_follow(__unused thread_call_param_t p0, __unused thread_call_param_t p
 	if (of != 0 && held >= of) {
 		want = th_gpu_speed;
 	} else if (held <= of / 2) {
-		want = GPU_SPEEDS - 1;
+		want = gpu_full;
 	}
 	__atomic_store_n(&th_gpu_busy, 1, __ATOMIC_SEQ_CST);
 	if (gpu_kept && core_is_on && gmu_talks && want != gpu_speed) {
@@ -3157,7 +3168,7 @@ gpu_keep(void)
 	hakios_say("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 	HakiosGPUStart();
 	if (PE_parse_boot_argn("th_gpu", &th_gpu_speed, sizeof(th_gpu_speed)) && th_gpu_speed >= 1 &&
-	    th_gpu_speed < GPU_SPEEDS - 1 && (th_gpu_call = thread_call_allocate(gpu_speed_follow, NULL)) != NULL) {
+	    th_gpu_speed < gpu_full && (th_gpu_call = thread_call_allocate(gpu_speed_follow, NULL)) != NULL) {
 		hakios_say("adreno: thermal: the 3D core follows the thermal governor: %u MHz while it holds back all the way (th_gpu)\n",
 		    gpu_speeds[th_gpu_speed].khz / 1000);
 		thread_call_enter(th_gpu_call);
