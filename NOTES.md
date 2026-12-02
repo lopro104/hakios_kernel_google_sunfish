@@ -55,9 +55,9 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
 3. Widget extensions killed by RunningBoard's watchdog (ns 20, code 0x3e9), ~15 a boot (Weather, Stocks,
    Calendar...): not storage alone. Next to look at.
 4. Frame rate 30-45 fps. Measured 2026-12-02: ~12 ms GPU per frame (565 and 700 MHz the same: memory-bound;
-   CA's main pass stays in sysmem, render.cpp "texture over colour attachment") + ~9 ms CPU copy to the panel.
-   Zero-copy display: pipe found with the loader's `oem peek` (VIG0 0xae05000, CTL_0 0xae02000; board files
-   2e1dd41); flipping needs ~30 MB below 4 GB (kernel RAM is all above): loader must reserve it. Then a
+   CA's main pass stays in sysmem, render.cpp "texture over colour attachment"). Zero-copy display DONE
+   (hakios26 c892757f): flip buffers + scanout surfaces from the loader's unused lowdma pool (below 4 GB),
+   every frame scanned out, 11 us in the driver (was 7-12 ms), 0 underruns. Picture not yet eyeballed. Then a
    GPU/DDR governor (memory is pinned at max by adreno step 19). adreno_speed=6..8 = 610/650/700 MHz.
    appstored recurses in ams_localiTunesAccount through libhakios-store (2 crashes a boot).
 5. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
