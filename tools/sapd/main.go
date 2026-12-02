@@ -113,11 +113,17 @@ func main() {
 	// while iOS starts -- "unicorn emulation timed out after 1m0s") is tried again every 15 s, so the signer is
 	// ready before the App Store asks; otherwise the first request waited for a whole setup, AMS gave up on
 	// sapd, and its fallback crashed the App Store (2026-12-02).
+	// (15 s at first, then twice as long each time up to 5 min: a phone without a network kept a core some 5 %
+	// busy with setups that could not work, 2026-12-03; a /sign that comes meanwhile builds the signer itself)
 	go func() {
+		wait := 15 * time.Second
 		for try := 1; ; try++ {
 			if _, err := get(); err != nil {
-				log.Printf("warning: signer setup %d failed (again in 15 s): %v", try, err)
-				time.Sleep(15 * time.Second)
+				log.Printf("warning: signer setup %d failed (again in %v): %v", try, wait, err)
+				time.Sleep(wait)
+				if wait < 5*time.Minute {
+					wait *= 2
+				}
 				continue
 			}
 			log.Printf("sapd: signer ready (setup %d)", try)
