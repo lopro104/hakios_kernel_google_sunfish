@@ -6675,12 +6675,24 @@ new_type_with_identifier(id self, SEL cmd, id identifier)
 }
 
 static id (*old_local_itunes_account)(id, SEL);
+/*
+ * Inside AMS's own -ams_localiTunesAccount on this thread. That one asks
+ * _ams_localiTunesAccountForAccountMediaType:updateStorefront:, whose answer here
+ * (new_accountForMediaType) asks -ams_localiTunesAccount again: the two went round until the stack ran out,
+ * appstored dying of it twice a boot (signal 4 at the guard page, 2026-12-02). While this is set that answer
+ * is a finished promise of nothing, which AMS's own lookup takes for "no account", as it would without us.
+ */
+static __thread unsigned in_local_itunes_account;
 
 static id
 new_local_itunes_account(id self, SEL cmd)
 {
-	id account = old_local_itunes_account != NULL ? old_local_itunes_account(self, cmd) : NULL;
+	id account;
 	const char *fake;
+
+	in_local_itunes_account++;
+	account = old_local_itunes_account != NULL ? old_local_itunes_account(self, cmd) : NULL;
+	in_local_itunes_account--;
 
 	if (account != NULL) {
 		return account;
@@ -7868,6 +7880,11 @@ new_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefro
 	id account, promise;
 
 	(void)cmd, (void)media_type, (void)update_storefront;
+	if (in_local_itunes_account != 0) {
+		/* (asked by AMS's -ams_localiTunesAccount under ours: see in_local_itunes_account) */
+		return promise_class != Nil ? ((id (*)(id, SEL, id))objc_msgSend)((id)promise_class,
+		    sel_registerName("promiseWithResult:"), (id)NULL) : NULL;
+	}
 	entered[COUNT_afterUpdating]++;
 	/*
 	 * With FairPlay unblocked the App Store bootstrap now reaches this account for the first time and a
