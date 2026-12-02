@@ -104,6 +104,15 @@ hakios_cmdpanel_init(void)
  */
 static uint32_t pp_was[PP_BLOCKS];
 static bool pp_looked;
+/*
+ * From DPU 5 on (the SM7150's is 5.2) a command-mode panel's tear check and autorefresh are the interface's (Linux's
+ * dpu_hw_intf.c, INTF_TEAR_*), not the pingpong's: INTF_TEAR_AUTOREFRESH_CONFIG +0x2b4 of the interface (display { intf1 }),
+ * which the Pixel 4a's bootloader leaves at 0x80000001 -- the frame at every pulse, while its pingpongs read 0.
+ */
+#define INTF_TEAR_AUTOREFRESH   0x2b4u
+static vm_offset_t intf_page;
+static uint32_t intf_at, intf_was;
+static bool intf_mine;
 
 bool
 hakios_cmdpanel_autorefresh(bool on)
@@ -124,12 +133,29 @@ hakios_cmdpanel_autorefresh(bool on)
 			}
 			hakios_say("cmdpanel: at the first panel sleep: pingpong %u tear check %#x, autorefresh %#x\n", n, te, ar);
 		}
-		if (pp_mine == 0) {
-			hakios_say("cmdpanel: no pingpong has autorefresh on: the panel's frames are not ours to stop\n");
+		if (board != NULL && board->display.intf != 0) {
+			intf_page = ml_io_map(board->display.intf & ~0xfffu, 0x1000);
+			intf_at = (board->display.intf & 0xfffu) + INTF_TEAR_AUTOREFRESH;
+			if (intf_page != 0) {
+				uint32_t ar = rd(intf_page + intf_at);
+
+				intf_mine = (ar & AUTOREFRESH_ENABLE) != 0;
+				hakios_say("cmdpanel: at the first panel sleep: the interface's autorefresh %#x\n", ar);
+			}
+		}
+		if (pp_mine == 0 && !intf_mine) {
+			hakios_say("cmdpanel: no pingpong or interface has autorefresh on: the panel's frames are not ours to stop\n");
 		}
 	}
+	if (intf_mine) {
+		if (!on) {
+			intf_was = rd(intf_page + intf_at);
+		}
+		wr(intf_page + intf_at, on ? (intf_was & AUTOREFRESH_ENABLE ? intf_was : AUTOREFRESH_ON) : 0);
+	}
 	if (pp_blocks == 0 || pp_mine == 0) {
-		return false;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		return intf_mine;
 	}
 	for (unsigned n = 0; n < PP_BLOCKS; n++) {
 		if (!(pp_mine & (1u << n))) {
