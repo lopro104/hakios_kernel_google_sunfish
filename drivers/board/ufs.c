@@ -67,6 +67,8 @@
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on raw UEFI Block I/O */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_WRITE_FAST 2u    /* the loader writes only: no flush, no read back (a loader before: an error) */
+#define BLOCK_OP_FLUSH     3u      /* the device's cache out to the flash */
 
 /*
  * Where a write may go, and nowhere else: darwin, the port's own 20 GiB at the end of logical
@@ -435,10 +437,12 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	} else {
 		/*
 		 * The data into the buffer and out of this core's cache before the request is raised:
-		 * core 0 drops its own lines of the buffer and hands it to UEFI's driver.
+		 * core 0 drops its own lines of the buffer and hands it to UEFI's driver. (A flush has none.)
 		 */
-		memcpy(ufs_buffer, src, (size_t)bytes);
-		FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
+		if (op != BLOCK_OP_FLUSH) {
+			memcpy(ufs_buffer, src, (size_t)bytes);
+			FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
+		}
 		ufs_last_part = ~0u;
 	}
 	ufs_page->ask.part = part;
@@ -502,10 +506,12 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		ufs_errors++;
 		return EIO;
 	}
-	if (op == BLOCK_OP_WRITE) {
-		/* the loader has read the blocks back and found them the same */
-		ufs_writes++;
-		ufs_write_bytes += bytes;
+	if (op != BLOCK_OP_READ) {
+		/* the loader has written the blocks (BLOCK_OP_WRITE: and read them back, the same) or flushed */
+		if (op != BLOCK_OP_FLUSH) {
+			ufs_writes++;
+			ufs_write_bytes += bytes;
+		}
 		return 0;
 	}
 	started = mach_absolute_time();
@@ -715,7 +721,7 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  * is in memory (ramfs) and only its copy for the next boot is written here.
  */
 static int
-ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
+ufs_write_op(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len, uint32_t op)
 {
 	uint64_t nbs, per;
 	int error = 0;
@@ -764,11 +770,13 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 			/* it did not go out after all: UEFI's driver must not be asked to ring */
 			error = EIO;
 		} else {
-			error = ufs_request(BLOCK_OP_WRITE, part, offset / nbs, count, NULL, src);
+			error = ufs_request(op, part, offset / nbs, count, NULL, src);
 		}
 		lck_mtx_unlock(&ufs_lock);
 		offset += count * nbs;
-		src += count * nbs;
+		if (src != NULL) {
+			src += count * nbs;
+		}
 		len -= count * nbs;
 	}
 	lck_mtx_unlock(&ufs_write_mtx);
@@ -786,6 +794,12 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 		}
 	}
 	return error;
+}
+
+static int
+ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	return ufs_write_op(part, offset, src, len, BLOCK_OP_WRITE);
 }
 
 /* The writing over: this kernel's own transfer list back in, and reads through it again. */
@@ -807,6 +821,7 @@ ufs_write_restore(void)
 
 static uint32_t ufs_var_bsize = 4096;            /* what the device is counted in (spec_open sets 512, then back) */
 static bool ufs_var_native;                     /* this kernel's own driver writes the window */
+static bool ufs_var_fast = true;                /* through the loader: written only, flushed apart (ufs_var_fast=0: not) */
 static uint8_t ufs_var_lun;
 static uint64_t ufs_var_lba;                    /* the window's first block on its unit */
 static uint64_t ufs_var_writes, ufs_var_write_bytes, ufs_var_flushes, ufs_var_reads, ufs_var_read_bytes;
@@ -848,7 +863,23 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
 	}
 	if (error == ENXIO) {
-		error = ufs_write((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
+		/*
+		 * Through the loader: written only, and flushed when the file system asks (ufs_var_flush), as a disk is
+		 * driven -- a flush and a read back of every write cost ~4 ms each and made /private/var on APFS slow
+		 * everywhere (2026-12-02). ufs_var_fast=0, or a loader that does not know BLOCK_OP_WRITE_FAST: each
+		 * write flushed and read back, as before.
+		 */
+		if (ufs_var_fast) {
+			error = ufs_write_op((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len, BLOCK_OP_WRITE_FAST);
+			if (error == EIO && !ufs_dead) {
+				ufs_var_fast = false;
+				printf("ufs: the loader does not write without a read back: each write of the data volume is flushed "
+				    "and read back\n");
+			}
+		}
+		if (!ufs_var_fast) {
+			error = ufs_write((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
+		}
 		ufs_write_restore();
 		ufs_var_loader_writes++;
 	}
@@ -866,8 +897,18 @@ ufs_var_flush(void)
 
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_flush(ufs_var_lun);
+	} else if (ufs_var_fast) {
+		/* through the loader: the device's cache out, asked for apart (BLOCK_OP_FLUSH, one block's place given) */
+		error = ufs_write_op((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096, NULL, 4096, BLOCK_OP_FLUSH);
+		ufs_write_restore();
+		if (error == EIO && !ufs_dead) {
+			/* a loader before BLOCK_OP_FLUSH: its writes are each flushed and read back, so there is nothing to flush */
+			ufs_var_fast = false;
+			error = 0;
+			printf("ufs: the loader does not flush apart: each write of the data volume is flushed and read back\n");
+		}
 	}
-	/* (through the loader every write is flushed and read back before it is answered) */
+	/* (without ufs_var_fast every write through the loader is flushed and read back before it is answered) */
 	if (error == 0) {
 		os_atomic_inc(&ufs_var_flushes, relaxed);
 	}
@@ -2203,6 +2244,12 @@ hakios_ufs_init(void)
 		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_data");
 		(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
 		PE_parse_boot_argn("ufs_var_native", &native, sizeof(native));
+		{
+			uint32_t fast = 1;
+
+			PE_parse_boot_argn("ufs_var_fast", &fast, sizeof(fast));
+			ufs_var_fast = fast != 0;
+		}
 		if (native != 0 && ufs_native_on && ufs_lun[ufs_write_part] != 0xff && ufs_lun_offset[ufs_write_part] % 4096 == 0) {
 			uint64_t first = ufs_lun_offset[ufs_write_part] / 4096;
 

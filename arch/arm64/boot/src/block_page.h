@@ -34,6 +34,14 @@
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on a raw UEFI Block I/O handle */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
+/*
+ * darwin's data volume (2026-12-02): written only -- no flush of the device's cache, no read back -- and a flush
+ * asked for apart, where the file system orders its writes (APFS: before and after a checkpoint's superblock), as
+ * a disk is driven. The same places are refused as for BLOCK_OP_WRITE. A loader before these answers them with an
+ * error, and the kernel goes back to BLOCK_OP_WRITE.
+ */
+#define BLOCK_OP_WRITE_FAST 2u
+#define BLOCK_OP_FLUSH     3u
 
 /*
  * The one partition a write may reach, and from which of its blocks. darwin is the port's own

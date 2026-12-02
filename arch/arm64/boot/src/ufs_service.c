@@ -275,7 +275,7 @@ block_start(void)
 	hc_log_skips = 0;
 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
 	 * over from the run before is read as this one's */
-	block_writes = block_writes_refused = block_write_bytes = 0;
+	block_writes = block_writes_refused = block_write_bytes = block_flushes = 0;
 	block_dsud_writes = block_dsud_write_bytes = 0;
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
@@ -444,7 +444,7 @@ block_poll(void)
 				s = dsu_read(bio, lba * 4096, bytes, block_buffer);
 				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 			}
-		} else if (op == BLOCK_OP_WRITE) {
+		} else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST || op == BLOCK_OP_FLUSH) {
 			if ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
 			    part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
 				/* not darwin, or not past what the build writes from the computer: never */
@@ -453,6 +453,22 @@ block_poll(void)
 				}
 				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 				bytes = 0;
+			} else if (op == BLOCK_OP_FLUSH) {
+				/* the device's cache out to the flash: nothing is read or written by this request */
+				s = bio->flush_blocks(bio);
+				bytes = 0;
+				if (!EFI_ERROR(s)) {
+					block_flushes++;
+				}
+			} else if (op == BLOCK_OP_WRITE_FAST) {
+				/* written, and answered: the kernel asks for the flush where it is needed (BLOCK_OP_FLUSH) */
+				flush_dcache((uint64_t)(uintptr_t)block_buffer,
+				    (uint64_t)(uintptr_t)block_buffer + bytes);
+				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				if (!EFI_ERROR(s)) {
+					block_writes++;
+					block_write_bytes += bytes;
+				}
 			} else {
 				/*
 				 * The kernel filled the buffer and cleaned its lines of it; drop whatever this

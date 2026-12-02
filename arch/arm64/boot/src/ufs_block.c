@@ -35,7 +35,7 @@ static int block_write_part = -1;       /* the only partition a write may reach;
 static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
 static int block_dsud_part = -1;        /* the DSU data image's entry ("dsudata", read and written); -1: none */
 static uint64_t block_dsud_writes, block_dsud_write_bytes;
-static uint64_t block_writes, block_writes_refused, block_write_bytes;
+static uint64_t block_writes, block_writes_refused, block_write_bytes, block_flushes;
 
 /* the bytes of a device path before its end node */
 static uint64_t
