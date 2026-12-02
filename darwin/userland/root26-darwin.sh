@@ -90,6 +90,11 @@ pac_strip "$OBJ/record_test"
 $DYN -framework CoreFoundation -framework Security -o "$OBJ/keychain_test" "$RN/../components/tests/keychain_test.c"
 pac_strip "$OBJ/keychain_test"
 "$LDID" -S"$RN/../components/tests/keychain_test.entitlements" "$OBJ/keychain_test"
+# Darwin's unified log on the phone (components/tests/oslog.m: hakios-oslog [-t S] [-p PROCESS] [-g TEXT] [-d]), through
+# LoggingSupport's Objective-C live stream: the C stream of the 16.5 tools changed its structures in iOS 27
+$DYN -framework Foundation -lobjc -o "$OBJ/hakios-oslog" "$RN/../components/tests/oslog.m"
+pac_strip "$OBJ/hakios-oslog"
+"$LDID" -S"$RN/../components/tests/oslog.entitlements" "$OBJ/hakios-oslog"
 # applications in /private/var/jb/Applications registered with LaunchServices (components/files/lsapps.m)
 $DYN -framework Foundation -lobjc -o "$OBJ/hakios-lsapps" "$RN/../components/files/lsapps.m"
 pac_strip "$OBJ/hakios-lsapps"
@@ -145,6 +150,7 @@ cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/hakios-bluetool" "$T/bin/hakios-bluetool"
 cp "$OBJ/hakios-drop" "$T/bin/hakios-drop"
 cp "$OBJ/hakios-lsapps" "$T/bin/hakios-lsapps"
+cp "$OBJ/hakios-oslog" "$T/bin/hakios-oslog"
 cp "$OBJ/keychain_test" "$T/bin/keychain_test"
 # DROP=DIR: that directory's files go to "On My iPhone" (rc.jobs: /hakios/bin/hakios-drop &). Yours, not the repository's.
 if [ -n "${DROP:-}" ] && [ -d "$DROP" ]; then
