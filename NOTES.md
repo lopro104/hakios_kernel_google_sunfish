@@ -62,9 +62,10 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    56 GMEM tiles, 74 draws each replayed per tile: 14.0 ms of 21.9 a buffer. metal_gmem_binning=1: 8.5 ms,
    15.7 a buffer (2026-12-02); user checked menus/alerts/CC: fine, so on by default (device 3b80887). Then a
    GPU/DDR governor (memory is pinned at max by adreno step 19). adreno_speed=6..8 = 610/650/700 MHz.
-   appstored recurses in ams_localiTunesAccount through libhakios-store (2 crashes a boot).
+   appstored recursion fixed (hakios26 apple-id commit, 2026-12-03; rebuild with build.sh userland, not root alone).
 5. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
-6. Idle drain; Wi-Fi late at boot; wallpaper "downloads" instant (no MobileAsset fetch); glass clock streaks
+6. Idle drain; Wi-Fi late at boot (2026-12-03 00:09 on: no join at all in 4 boots, same image as the last
+   good one; Android sees networks; router may have moved 5 GHz to DFS ch 112); wallpaper "downloads" instant (no MobileAsset fetch); glass clock streaks
    in the lock-screen editor.
 
 ## Plan
