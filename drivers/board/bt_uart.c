@@ -1049,6 +1049,13 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
 	/* bt_speed=0: the link stays at 115200 even where the board raises it (speed-index) */
 	PE_parse_boot_argn("bt_speed", &fast, sizeof(fast));
+	/* The service "bluetooth" from the start, as an iPhone's device tree has it from boot: bluetoothd started before
+	 * it leaves ("No bluetooth on this device"), and a client that asked meanwhile -- SpringBoard's BluetoothManager,
+	 * Control Center's Bluetooth button -- keeps "unavailable" for the rest of the boot (Pixel 4a, 2026-12-02: five
+	 * bluetoothd started and gone in the minute before the controller answered). bluetoothd then waits in BlueTool's
+	 * "boot" (components/bluetooth/bluetool.c) for the kernel control board_bt_start makes; taken away again if the
+	 * controller is not handed over. */
+	bool published = mode == 2 && board_bt_publish() == 0, handed = false;
 	/* bt_delay=SECONDS: wait that long first (a WCN3990 answers only once the modem runs: the 16.5 port started at
 	 * 30 s) */
 	{
@@ -1149,12 +1156,16 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			goto failed;
 		}
 		hakios_say("bt-uart: the controller is Darwin's from here on\n");
+		handed = true;
 	}
 	goto done;
  failed:
 	hakios_say("bt-uart: bring-up stopped; powering down\n");
 	bt_cleanup();
  done:
+	if (published && !handed) {
+		board_bt_unpublish();
+	}
 	hakios_say("bt-uart: done\n");
 	thread_terminate(current_thread());
 }

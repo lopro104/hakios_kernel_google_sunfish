@@ -88,9 +88,16 @@ request(xpc_connection_t peer, xpc_object_t message)
 	}
 	if (command != NULL && script != NULL && strcmp(command, "RunBuiltinScript") == 0 &&
 	    (strcmp(script, "boot") == 0 || strcmp(script, "init") == 0)) {
-		/* up to 25 s (bluetoothd gives BlueTool 30 and asks again): "not ready" makes it give up */
+		/* up to 25 s (bluetoothd gives BlueTool 30 and asks again): "not ready" makes it give up, so no answer at all
+		 * then -- the service "bluetooth" is there from boot (board/bt_uart.c) and the controller a minute later */
 		for (int tries = 0; tries < 100 && (result = controller_ready()) != 0; tries++) {
 			usleep(250000);
+		}
+		if (result != 0) {
+			fprintf(stderr, "hakios-bluetool: %.48s: the controller is not there yet (%s): bluetoothd asks again\n",
+			    script, strerror(result));
+			xpc_release(reply);
+			return;
 		}
 	}
 	fprintf(stderr, "hakios-bluetool: %.48s %.48s: %s\n", command ? command : "(no command)", script ? script : "",
