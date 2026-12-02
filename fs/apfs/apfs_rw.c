@@ -119,6 +119,7 @@ struct apfs_rwmount {
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
 	/* where the time goes (microseconds, counts): kern.apfs_rw */
 	uint64_t             rm_t_dread, rm_n_dread, rm_t_dwrite, rm_n_dwrite, rm_t_flush, rm_n_flush;
+	uint64_t             rm_b_dwrite, rm_b_data;    /* bytes: the volume's own blocks (commits), files' data */
 	uint64_t             rm_t_make, rm_n_make, rm_t_vcreate, rm_n_vcreate, rm_t_remove, rm_n_remove;
 	uint64_t             rm_t_map, rm_n_map, rm_t_wmeta, rm_n_wmeta, rm_t_cwrite, rm_t_push, rm_n_push, rm_t_purge;
 	uint64_t             rm_t_lock, rm_n_lock, rm_t_strategy, rm_n_strategy, rm_t_slock, rm_n_slock;
@@ -143,6 +144,7 @@ struct apfs_rwnode {
 	uint32_t             n_state;
 	bool                 n_orphan;          /* its last name gone while it had this vnode: purged when that goes */
 	bool                 n_gone;            /* no inode any more */
+	uint64_t             n_wbytes;          /* file data written to the device through it (kern.apfs_rw's list) */
 	/*
 	 * Where its blocks are, the last few runs VNOP_BLOCKMAP found (pblk 0: a hole), under rm_map_spin: the page
 	 * cache's I/O finds them without the mount's lock. Dropped whenever the extents change other than by a
@@ -244,6 +246,7 @@ rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 
 	rm->rm_t_dwrite += rw_us(t0);
 	rm->rm_n_dwrite++;
+	rm->rm_b_dwrite += len;
 	return error;
 }
 
@@ -1715,6 +1718,10 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 {
 	struct apfs_rwnode *node = NODE(buf_vnode(ap->a_bp));
 
+	if (!(buf_flags(ap->a_bp) & B_READ)) {
+		node->n_wbytes += buf_count(ap->a_bp);
+		node->n_mount->rm_b_data += buf_count(ap->a_bp);
+	}
 	/* (buf_strategy takes the arguments, not the buffer: it maps the logical block with VNOP_BLOCKMAP if need be) */
 	uint64_t t0 = mach_absolute_time();
 	int error = buf_strategy(node->n_mount->rm_devvp, ap);
@@ -2683,6 +2690,47 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 
 /* ---- what it has done: sysctl kern.apfs_rw ---- */
 
+/* kern.apfs_rw: the open files that wrote the most data (n_wbytes), ten */
+#define RW_TOP 10
+struct rw_top {
+	int n;
+	uint64_t bytes[RW_TOP];
+	char name[RW_TOP][40];
+};
+
+static int
+rw_top_cb(vnode_t vp, void *arg)
+{
+	struct rw_top *top = arg;
+	struct apfs_rwnode *node = vnode_fsnode(vp);
+	uint64_t b = node != NULL ? node->n_wbytes : 0;
+	int at;
+	const char *name;
+
+	if (b < (1u << 20)) {
+		return VNODE_RETURNED;
+	}
+	for (at = top->n; at > 0 && top->bytes[at - 1] < b; at--) {
+	}
+	if (at >= RW_TOP) {
+		return VNODE_RETURNED;
+	}
+	for (int i = (top->n < RW_TOP ? top->n : RW_TOP - 1); i > at; i--) {
+		top->bytes[i] = top->bytes[i - 1];
+		memcpy(top->name[i], top->name[i - 1], sizeof(top->name[i]));
+	}
+	top->bytes[at] = b;
+	name = vnode_getname(vp);
+	strlcpy(top->name[at], name != NULL ? name : "?", sizeof(top->name[at]));
+	if (name != NULL) {
+		vnode_putname(name);
+	}
+	if (top->n < RW_TOP) {
+		top->n++;
+	}
+	return VNODE_RETURNED;
+}
+
 static int
 apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -2709,6 +2757,17 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    rm->rm_n_make, rm->rm_t_vcreate, rm->rm_n_vcreate, rm->rm_t_remove, rm->rm_n_remove, rm->rm_t_purge, rm->rm_t_map,
 		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push, rm->rm_t_lock,
 		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy);
+		used += (size_t)snprintf(buf + used, 8192 - used, "  written: %llu MB of the volume's own blocks (commits), %llu MB of "
+		    "files' data; most by file (open ones):", rm->rm_b_dwrite >> 20, rm->rm_b_data >> 20);
+		{
+			struct rw_top top = { .n = 0 };
+
+			(void)vnode_iterate(rm->rm_mp, 0, rw_top_cb, &top);
+			for (int i = 0; i < top.n && used < 7000; i++) {
+				used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu MB;", top.name[i], top.bytes[i] >> 20);
+			}
+		}
+		used += (size_t)snprintf(buf + used, 8192 - used, "\n");
 		used += (size_t)snprintf(buf + used, 8192 - used, "  the lock held (us: count, all, longest):");
 		for (int i = 0; i < HOLD_SITES && rm->rm_hold[i].name != NULL && used < 7800; i++) {
 			used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,
