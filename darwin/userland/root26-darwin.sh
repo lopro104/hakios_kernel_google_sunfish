@@ -216,10 +216,14 @@ cp "$IOS/var.skel" "$T/etc/var.skel"
 # the sensors' own places (hakios-fastrpc: the DSP's persist files and libraries; hakios-sensors: calibration)
 printf 'd\t755\t0\t0\t/private/var/local\nd\t755\t0\t0\t/private/var/local/sensors-persist\nd\t755\t0\t0\t/private/var/local/fw\nd\t755\t0\t0\t/private/var/local/fw/dsp\n' >> "$T/etc/var.skel"
 # the empty data volume on the flash (var_apfs=1): what init writes into /dev/rufs_darwin_var the first time
-# (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes of 8 GiB; MKAPFS=, or the one on the PATH)
-MKAPFS=${MKAPFS:-$(command -v mkapfs || echo mkapfs)}
+# (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes; MKAPFS=, the one on the PATH or ~/hakios/apfsprogs').
+# Its size is the board's window: darwin from block 3145728 to its end, 8 GiB; the Pixel 4a's from 2097152
+# (ufs_var_first, where its HFS Plus volume began), 12 GiB: VAR_APFS_BLOCKS=3145723 from its ios27/build.sh. Five blocks
+# short of the window, as mkvarapfs has always made it.
+MKAPFS=${MKAPFS:-$(command -v mkapfs || echo "$HOME/hakios/apfsprogs/mkapfs/mkapfs")}
+VAR_APFS_BLOCKS=${VAR_APFS_BLOCKS:-2097147}
 if [ -x "$MKAPFS" ]; then
-	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" 2097147 "$MKAPFS"
+	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" $VAR_APFS_BLOCKS "$MKAPFS"
 else
 	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
 fi
