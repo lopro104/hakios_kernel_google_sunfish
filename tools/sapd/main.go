@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/majd/ipatool/v2/internal/sap"
 )
@@ -108,11 +109,19 @@ func main() {
 			os.Setenv("HOME", home)
 		}
 	}
+	// Until it works: a setup that failed at boot (the network not up yet, or the x86 emulation starved of CPU
+	// while iOS starts -- "unicorn emulation timed out after 1m0s") is tried again every 15 s, so the signer is
+	// ready before the App Store asks; otherwise the first request waited for a whole setup, AMS gave up on
+	// sapd, and its fallback crashed the App Store (2026-12-02).
 	go func() {
-		if _, err := get(); err != nil {
-			log.Printf("warning: initial signer setup failed (will retry on first request): %v", err)
-		} else {
-			log.Printf("sapd: signer ready")
+		for try := 1; ; try++ {
+			if _, err := get(); err != nil {
+				log.Printf("warning: signer setup %d failed (again in 15 s): %v", try, err)
+				time.Sleep(15 * time.Second)
+				continue
+			}
+			log.Printf("sapd: signer ready (setup %d)", try)
+			return
 		}
 	}()
 	http.HandleFunc("/sign", handleSign)
