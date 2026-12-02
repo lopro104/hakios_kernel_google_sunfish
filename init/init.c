@@ -1731,8 +1731,35 @@ launchservices_for_this_image(void)
 	off_t position = 0;
 	ssize_t n;
 	int fd;
-	const int have_now = first_line(IMAGE_ID, now, sizeof(now));
+	int have_now = first_line(IMAGE_ID, now, sizeof(now));
 
+	/*
+	 * An image made before mkimage26 wrote HakiosImageID: named by what it is instead -- SystemVersion.plist's and
+	 * /Applications' inode, size and time, which another image of the flash does not share (and every image since has
+	 * an identity, which never looks like this). Without it the database was thrown away at every boot, and SpringBoard
+	 * showed blank icons until lsd had registered every application again (2026-12-02).
+	 */
+	if (!have_now) {
+		struct stat version, apps;
+
+		if (stat("/System/Library/CoreServices/SystemVersion.plist", &version) == 0 && stat("/Applications", &apps) == 0) {
+			const unsigned long long parts[6] = { (unsigned long long)version.st_ino, (unsigned long long)version.st_size,
+				(unsigned long long)version.st_mtimespec.tv_sec, (unsigned long long)apps.st_ino, (unsigned long long)apps.st_size,
+				(unsigned long long)apps.st_mtimespec.tv_sec };
+			size_t at = 0;
+
+			strcpy(now, "unnamed");
+			at = strlen(now);
+			for (unsigned i = 0; i < 6; i++) {
+				now[at++] = ' ';
+				for (int shift = 60; shift >= 0; shift -= 4) {
+					now[at++] = "0123456789abcdef"[(parts[i] >> shift) & 0xf];
+				}
+			}
+			now[at] = 0;    /* (7 + 6 * 17 = 109 characters, in now[128]) */
+			have_now = 1;
+		}
+	}
 	if (have_now && first_line(IMAGE_ID_KEPT, kept, sizeof(kept)) && strcmp(now, kept) == 0) {
 		printf("  LaunchServices' database kept: made under this system image\n");
 		return;
