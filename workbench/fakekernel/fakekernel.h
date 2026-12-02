@@ -160,6 +160,8 @@ kern_return_t thread_terminate(thread_t thread);        /* (the calling thread's
 bool ml_get_interrupts_enabled(void);
 bool PE_parse_boot_argn(const char *name, void *value, int size);
 bool PE_parse_boot_arg_str(const char *name, char *value, int size);
+/* xnu's boot-arg variable (kern/startup.h): here a plain variable at its default, which a scenario may set itself */
+#define TUNABLE(type_t, var, key, default_value) type_t var = (default_value)
 
 /* sysctl */
 struct sysctl_oid;

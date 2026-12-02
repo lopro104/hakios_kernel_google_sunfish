@@ -16,6 +16,10 @@
  * leaves it so on a phone that shows its own text. No check here can tell in advance; hence the boot argument.
  * Nothing is undone on the way back: the loader draws on the same panel afterwards and needs the frames too.
  *
+ * hakios_cmdpanel_autorefresh() stops and restarts what was turned on here, for the backlight driver's panel sleep
+ * (board/backlight.c, panel_sleep=1): with the panel asleep the engine would still read the framebuffer from memory at
+ * every pulse, some 600 MB a second, for a panel that shows nothing.
+ *
  * From the Pixel 4a's Darwin 16.5 port (devices/sunfish/drivers/gpu/hakios.cmdpanel.c), where it ran on the phone.
  */
 #include <kern/startup.h>
@@ -38,6 +42,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define AUTOREFRESH_ON          (AUTOREFRESH_ENABLE | 1u)       /* every pulse */
 
 void hakios_cmdpanel_init(void);
+bool hakios_cmdpanel_autorefresh(bool on);
+
+static vm_offset_t pp_blocks;           /* mapped once autorefresh was turned on here */
+static uint32_t pp_mine;                /* the pingpongs whose autorefresh this turned on (or found on) */
 
 void
 hakios_cmdpanel_init(void)
@@ -74,12 +82,37 @@ hakios_cmdpanel_init(void)
 			__asm__ volatile ("dsb sy" ::: "memory");
 		}
 		now = rd(block + PP_AUTOREFRESH);
+		if (level > 0 && (now & AUTOREFRESH_ENABLE)) {
+			pp_mine |= 1u << n;
+		}
 		hakios_say("cmdpanel: pingpong %u: autorefresh %#x -> %#x%s\n", n, was, now,
 		    level < 0 ? " (a look)" : (now & AUTOREFRESH_ENABLE) ? "" : " (DID NOT TAKE: the screen will not follow)");
+	}
+	if (pp_mine != 0) {
+		pp_blocks = pp;
 	}
 	if (found == 0) {
 		hakios_say("cmdpanel: no pingpong does tear checks: the panel was not left in command mode, nothing done\n");
 	}
+}
+
+/*
+ * Autorefresh off (the panel about to sleep) or on again (awake), on the pingpongs it was turned on for at boot. The caller
+ * has made sure the display block is powered and clocked (backlight.c's dsi_reachable). False when there is nothing of ours.
+ */
+bool
+hakios_cmdpanel_autorefresh(bool on)
+{
+	if (pp_blocks == 0) {
+		return false;
+	}
+	for (unsigned n = 0; n < PP_BLOCKS; n++) {
+		if (pp_mine & (1u << n)) {
+			wr(pp_blocks + n * PP_STRIDE + PP_AUTOREFRESH, on ? AUTOREFRESH_ON : 0);
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return true;
 }
 
 /* As early as the device tree is there: the console's first lines are on the screen only once this has run. */

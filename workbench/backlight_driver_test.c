@@ -32,6 +32,8 @@ struct dsi_model {
 	unsigned busy_reads;            /* (command mode: so many reads of STATUS busy after a command) */
 	/* what the panel was sent */
 	uint32_t sent[4096];
+	char commands[64];              /* the commands without parameters (panel_sleep=1), as letters: 28 o, 10 s, 11 w, 29 d */
+	unsigned commands_n;
 	unsigned sent_n;
 	unsigned errors;                /* something done out of the protocol */
 	char error[160];
@@ -101,10 +103,16 @@ model_trigger(void)
 	if (type == 0x39) {
 		unsigned wc = b[0] | b[1] << 8;
 
-		if (wc != 3 || (b[3] & 0x40) == 0 || b[4] != 0x51) {
+		if (wc == 1 && (b[3] & 0x40) != 0 && (b[4] == 0x28 || b[4] == 0x10 || b[4] == 0x11 || b[4] == 0x29)) {
+			if (m.commands_n < sizeof(m.commands) - 1) {
+				m.commands[m.commands_n++] = b[4] == 0x28 ? 'o' : b[4] == 0x10 ? 's' : b[4] == 0x11 ? 'w' : 'd';
+			}
+		} else if (wc != 3 || (b[3] & 0x40) == 0 || b[4] != 0x51) {
 			model_error("long write that is not 0x51 with two bytes");
 		}
-		m.sent[m.sent_n++ % 4096] = (uint32_t)b[5] << 8 | b[6];     /* the panels here: MSB first (0: dark) */
+		else {
+			m.sent[m.sent_n++ % 4096] = (uint32_t)b[5] << 8 | b[6];     /* the panels here: MSB first (0: dark) */
+		}
 	} else if (type == 0x15) {
 		if (b[0] != 0x51) {
 			model_error("short write that is not 0x51");
@@ -236,6 +244,22 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
+/* (board/cmdpanel.c's, for panel_sleep=1: what a scenario says, and each call's wish as a letter, 0 off, 1 on) */
+static bool autorefresh_ours;
+static char autorefresh_calls[64];
+static unsigned autorefresh_n;
+bool hakios_cmdpanel_autorefresh(bool on);
+bool
+hakios_cmdpanel_autorefresh(bool on)
+{
+	if (!autorefresh_ours) {
+		return false;
+	}
+	if (autorefresh_n < sizeof(autorefresh_calls) - 1) {
+		autorefresh_calls[autorefresh_n++] = on ? '1' : '0';
+	}
+	return true;
+}
 #include "board/backlight.c"
 
 /* ---- the scenarios ------------------------------------------------------------------------------ */
@@ -844,6 +868,54 @@ display_power(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* panel_sleep=1: off is autorefresh stopped, display off and enter sleep (no brightness 0); on is exit sleep, display on,
+ * autorefresh, then the brightness; the run's end wakes a sleeping panel for the loader */
+static void
+panel_sleep_power(void)
+{
+	uint32_t lit;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=600";
+	panel_sleep = 1;
+	autorefresh_ours = true;
+	hakios_backlight_init();
+	lit = bl_level_to_raw(600, 1, 2047);
+	WAIT_FOR(last_sent() == lit, 1000);
+	set("power", 0);
+	WAIT_FOR(m.commands_n == 2, 1000);
+	CHECK(strcmp(m.commands, "os") == 0 && strcmp(autorefresh_calls, "0") == 0 && last_sent() == lit,
+	    "asleep: commands %s, autorefresh %s, last brightness %u", m.commands, autorefresh_calls, last_sent());
+	set("level", 900);
+	usleep(200000);
+	CHECK(m.commands_n == 2 && last_sent() == lit, "nothing sent while asleep: %s %u", m.commands, last_sent());
+	set("power", 1);
+	WAIT_FOR(last_sent() == bl_level_to_raw(900, 1, 2047), 2000);
+	CHECK(strcmp(m.commands, "oswd") == 0 && strcmp(autorefresh_calls, "01") == 0, "awake: %s, %s", m.commands, autorefresh_calls);
+	CHECK(last_sent() == bl_level_to_raw(900, 1, 2047), "lit again at the new level: %u", last_sent());
+	set("power", 0);
+	WAIT_FOR(m.commands_n == 6, 1000);
+	hakios_backlight_quiesce();
+	CHECK(strcmp(m.commands, "oswdoswd") == 0 && last_sent() == 0x133, "the loader gets it awake and lit: %s %u", m.commands,
+	    last_sent());
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* panel_sleep=1 without an autorefresh of ours (a video panel, panel_autorefresh=0): only dark, as before */
+static void
+panel_sleep_not_ours(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=600";
+	panel_sleep = 1;
+	hakios_backlight_init();
+	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0, 1000);
+	CHECK(last_sent() == 0 && m.commands_n == 0, "dark by brightness: %u, commands %s", last_sent(), m.commands);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 static void
 soft_power(void)
 {
@@ -914,7 +986,8 @@ main(int argc, char **argv)
 		{ "lit_again_after_a_failed_send", lit_again_after_a_failed_send }, { "dark_once_told", dark_once_told },
 		{ "quiesce_after_broken", quiesce_after_broken }, { "controller_error", controller_error },
 		{ "soft_unknown_board", soft_unknown_board }, { "asked_just_before_it_sleeps", asked_just_before_it_sleeps }, { "automatic", automatic_brightness },
-		{ "display_power", display_power }, { "soft_power", soft_power },
+		{ "display_power", display_power }, { "panel_sleep_power", panel_sleep_power },
+		{ "panel_sleep_not_ours", panel_sleep_not_ours }, { "soft_power", soft_power },
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },

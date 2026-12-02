@@ -368,11 +368,11 @@ static TUNABLE(uint32_t, bl_log, "bl_log", 0);
 static uint32_t bl_logged;
 static uint32_t found_dma_control;
 
+/* one command (`what` and `value` for the log) through the FIFO: false when it was not sent */
 static bool
-dcs_send(uint32_t raw)
+dcs_words(const uint32_t *words, unsigned n, uint32_t length, const char *what, uint32_t value)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 	uint64_t began = now_us();
 
@@ -439,24 +439,49 @@ dcs_send(uint32_t raw)
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
+		say("backlight: dcs: %s %#x NOT SENT in 20 ms (int %#x, status %#x)%s\n", what, value, rd(dsi + DSI_INT_CTRL),
 		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
 		return false;
 	}
 	unsent = 0;
 	if (bl_log && bl_logged < 40) {
 		bl_logged++;
-		say("backlight: dcs: brightness %u sent (%llu us, words %#x %#x, status was %#x)\n", raw,
+		say("backlight: dcs: %s %#x sent (%llu us, words %#x %#x, status was %#x)\n", what, value,
 		    (unsigned long long)(now_us() - began), words[0], words[1], rd(dsi + DSI_STATUS));
 	}
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
+		say("backlight: dcs: the controller reports an error after %s %#x (int %#x)\n", what, value, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
 	(void)began;
 	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+
+	return dcs_words(words, n, length, "brightness", raw);
+}
+
+/*
+ * A DCS command without parameters (display off 0x28, enter sleep 0x10, exit sleep 0x11, display on 0x29) as a long write
+ * of one byte: the Pixel 4a's panel acknowledged the short form of these and did not act on it (the 16.5 port's
+ * measurements, 2026-11-19).
+ */
+static bool
+dcs_command(uint8_t command)
+{
+	uint32_t words[2] = {
+		1u | (uint32_t)DSI_DT_DCS_LONG_WRITE << 16 | (uint32_t)(DSI_CMD_LAST | DSI_CMD_LONG) << 24,
+		0xffffff00u | command,
+	};
+
+	return dcs_words(words, 2, 8, "command", command);
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -497,8 +522,61 @@ apply(uint32_t level)
 }
 
 /*
+ * The panel asleep while the display is off (boot-arg panel_sleep=1; a command-mode panel whose frames board/cmdpanel.c
+ * keeps coming): the display engine's autorefresh stopped, then display off and enter sleep; awake again with exit sleep,
+ * the panel's 120 ms, display on and the autorefresh. Dark at brightness 0 alone, the panel stays powered and the engine
+ * reads the whole framebuffer from memory at every refresh (DDR was the SoC's hottest sensor, 59 C, on a locked phone
+ * drawing 600 mA, 2 December 2026); the 16.5 port measured 100-150 mA less with the panel asleep.
+ */
+static TUNABLE(uint32_t, panel_sleep, "panel_sleep", 0);
+static bool panel_asleep;
+extern bool hakios_cmdpanel_autorefresh(bool on);
+
+static bool
+panel_to_sleep(void)
+{
+	bool off;
+
+	/* (the display block's registers are behind the same clocks as the controller's) */
+	if (!dsi_reachable(true) || !hakios_cmdpanel_autorefresh(false)) {
+		return false;                   /* not a panel whose frames are ours to stop */
+	}
+	delay(20000);                           /* a frame on its way finishes */
+	off = dcs_command(0x28);
+	if (off) {
+		delay(20000);
+		(void)dcs_command(0x10);
+	}
+	if (!off) {
+		(void)hakios_cmdpanel_autorefresh(true);
+		say("backlight: the panel did not take display off: only dark\n");
+		return false;
+	}
+	panel_asleep = true;
+	shown_raw = 0;                          /* the brightness sent again once it is awake */
+	return true;
+}
+
+static void
+panel_wake(void)
+{
+	bool out, on;
+
+	out = dcs_command(0x11);
+	delay(120000);                          /* the panel's own time to wake */
+	on = dcs_command(0x29);
+	if (dsi_reachable(true)) {
+		(void)hakios_cmdpanel_autorefresh(true);
+	}
+	panel_asleep = false;
+	if (!out || !on) {
+		say("backlight: the panel woke with exit sleep %s, display on %s\n", out ? "sent" : "NOT sent", on ? "sent" : "NOT sent");
+	}
+}
+
+/*
  * The display off: the panel dark (a DSI panel at brightness 0: black, and back at once; the software light:
- * every pixel black). Not the panel's display-off command, which would need its power-on sequence again.
+ * every pixel black), or with panel_sleep=1 a command-mode panel asleep (panel_to_sleep()).
  * False, as apply()'s, when the panel could not be told.
  */
 static bool
@@ -507,6 +585,12 @@ apply_dark(void)
 	shown_level = 0;
 	switch (profile.backend) {
 	case BL_DCS:
+		if (panel_asleep) {
+			break;
+		}
+		if (panel_sleep && !profile.video_mode && !broken && panel_to_sleep()) {
+			break;
+		}
 		if (shown_raw == 0) {
 			break;
 		}
@@ -571,6 +655,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			continue;
 		}
 		dark = false;
+		if (panel_asleep) {
+			panel_wake();                   /* (then lit by `behind', set while it was off) */
+		}
 
 		if (by_hand) {
 			target = want;
@@ -771,6 +858,9 @@ hakios_backlight_quiesce(void)
 {
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
+	}
+	if (panel_asleep) {
+		panel_wake();                   /* the loader draws on it next */
 	}
 	if (dcs_send(profile.raw_restore)) {
 		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
