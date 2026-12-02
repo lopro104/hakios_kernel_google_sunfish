@@ -20,7 +20,7 @@ On the phone, iOS 27.2 (24B119), December 2026:
 | CPU | All 8 cores, OSM frequency scaling (`cpufreq=1`), temperature limit (`thermal=2`). |
 | Display | The command-mode panel through `panel_autorefresh=1`; brightness slider and auto-brightness (`backlight=2`). |
 | Touch, buttons, battery | FTM5 touch screen, power and volume keys, battery level and charging from the PM6150. |
-| Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, App Store. Stopping the modem hangs (`mpss_no_shutdown=1`). |
+| Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, SSH. Stopping the modem hangs (`mpss_no_shutdown=1`). |
 | Bluetooth | The WCN3990's Bluetooth over the UART (`bt=2`): on and off from Settings and Control Center. Pairing and audio not yet tested. |
 | GPU | The Adreno 618 and the Metal plug-in built for it (`HAKIOS_METAL_CHIP=618`): Liquid Glass, blur, wallpapers (`gpu=1 metal=1`). |
 | Sound | Speaker and microphone through the audio DSP (`adsp=9`). |
