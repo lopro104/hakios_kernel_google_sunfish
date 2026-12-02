@@ -1350,17 +1350,14 @@ apfs_rw_open(__unused struct vnop_open_args *ap)
 }
 
 static int
-apfs_rw_close(struct vnop_close_args *ap)
+apfs_rw_close(__unused struct vnop_close_args *ap)
 {
-	/* (a writer closing: its pages on their way, as other file systems start them at close) */
-	if (vnode_isreg(ap->a_vp) && (ap->a_fflag & FWRITE)) {
-		struct apfs_rwmount *rm = NODE(ap->a_vp)->n_mount;
-		uint64_t t0 = mach_absolute_time();
-
-		(void)cluster_push(ap->a_vp, 0);
-		rm->rm_t_push += rw_us(t0);
-		rm->rm_n_push++;
-	}
+	/*
+	 * (nothing at close: a writer's pages go out with the next commit, which pushes every file's dirty pages within
+	 * APFS_RW_COMMIT_AGE_MS, as apfs.kext's flusher does; fsync(2) still waits for them. Pushed here, on the closing
+	 * thread, through the storage's one-at-a-time path, every close of a written file cost ~87 ms -- 352 s of
+	 * 4052 closes in one run of iOS, and a 4 KB file 116 ms to make: the phone slow everywhere (2026-12-02).)
+	 */
 	return 0;
 }
 
