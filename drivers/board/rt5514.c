@@ -541,7 +541,7 @@ look(void)
 		(void)codec_read(0x18002ff4, &id2);
 	}
 	if (codec_read(0x18002ff4, &id2) && codec_read(0x18002ff0, &id1)) {
-		say("mic: the codec at 0x%02x answers: ID %#010x%s, version register %#x%s\n", CODEC_ADDRESS, id2,
+		say("mic: the codec at 0x%02x answers: ID 0x%08x%s, version register %#x%s\n", CODEC_ADDRESS, id2,
 		    id2 == 0x10ec5514 ? " (an RT5514)" : " (NOT an RT5514)", id1, id1 == 0x80 ? " (the RT5514P)" : "");
 	} else {
 		say("mic: no answer from 0x%02x on gpio%u/%u\n", CODEC_ADDRESS, PIN_SDA, PIN_SCL);

@@ -2921,7 +2921,7 @@ step_hp_look(void)
 			for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
 				uint32_t v = *(volatile uint32_t *)(rx + regs[i].offset);
 
-				say("adsp: RX macro %-28s (+%#05x) = %#x\n", regs[i].name, regs[i].offset, v);
+				say("adsp: RX macro %-28s (+0x%03x) = %#x\n", regs[i].name, regs[i].offset, v);
 			}
 		}
 	} else {

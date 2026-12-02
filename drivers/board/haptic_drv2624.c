@@ -248,7 +248,7 @@ static bool
 get(uint8_t reg, uint8_t *value)
 {
 	if (!regs_read(reg, value, 1)) {
-		say("haptic: %#04x NOT READ\n", reg);
+		say("haptic: 0x%02x NOT READ\n", reg);
 		return false;
 	}
 	return true;
@@ -263,7 +263,7 @@ put_masked(uint8_t reg, uint8_t value, uint8_t mask)
 		return false;
 	}
 	if (!regs_write(reg, &value, 1)) {
-		say("haptic: %#04x <- %#04x NOT ACKNOWLEDGED\n", reg, value);
+		say("haptic: 0x%02x <- 0x%02x NOT ACKNOWLEDGED\n", reg, value);
 		give_up("a write was not acknowledged");
 		return false;
 	}
@@ -271,7 +271,7 @@ put_masked(uint8_t reg, uint8_t value, uint8_t mask)
 		give_up("a register could not be read back");
 		return false;
 	}
-	say("haptic: %#04x <- %#04x, reads %#04x%s\n", reg, value, after, (after & mask) == (value & mask) ? "" : ": NOT AS WRITTEN");
+	say("haptic: 0x%02x <- 0x%02x, reads 0x%02x%s\n", reg, value, after, (after & mask) == (value & mask) ? "" : ": NOT AS WRITTEN");
 	if ((after & mask) != (value & mask)) {
 		give_up("a register did not read back as written");
 		return false;
@@ -308,7 +308,7 @@ healthy(const char *when)
 		return false;
 	}
 	if (flags & STATUS_FAULTS) {
-		say("haptic: %s: the chip reports %#04x:%s%s%s\n", when, flags, flags & 0x01 ? " OVER-CURRENT" : "",
+		say("haptic: %s: the chip reports 0x%02x:%s%s%s\n", when, flags, flags & 0x01 ? " OVER-CURRENT" : "",
 		    flags & 0x02 ? " OVER-TEMPERATURE" : "", flags & 0x04 ? " UNDER-VOLTAGE" : "");
 		give_up("a fault");
 		return false;
@@ -323,10 +323,10 @@ show_registers(void)
 		uint8_t value = 0;
 
 		if (!regs_read((uint8_t)reg, &value, 1)) {
-			say("haptic: %#04x NOT READ\n", reg);
+			say("haptic: 0x%02x NOT READ\n", reg);
 			return;
 		}
-		say("haptic: %#04x = %#04x\n", reg, value);
+		say("haptic: 0x%02x = 0x%02x\n", reg, value);
 	}
 }
 
@@ -338,7 +338,7 @@ chip_answers(void)
 	if (!regs_read(R_ID, &id, 1)) {
 		return false;
 	}
-	say("haptic: the DRV2624 answers at %#04x: ID register %#04x\n", DRV_ADDRESS, id);
+	say("haptic: the DRV2624 answers at 0x%02x: ID register 0x%02x\n", DRV_ADDRESS, id);
 	return true;
 }
 
@@ -406,7 +406,7 @@ play_pulse(unsigned ms)
 	if (ms < 5 || ms > HAPTIC_MAX_MS) {
 		ms = 40;
 	}
-	say("haptic: a pulse of %u ms at amplitude %#04x\n", ms, amp);
+	say("haptic: a pulse of %u ms at amplitude 0x%02x\n", ms, amp);
 	if (!motor_on(amp)) {
 		return false;
 	}
@@ -535,7 +535,7 @@ serve(void)
 				playing = amp;
 				taps++;
 				if (taps + loops <= TOLD_EVENTS) {
-					say("haptic: tap %u at %llu us (Darwin's waveform began at %llu): peaks at %u of 32768: amplitude %#04x\n",
+					say("haptic: tap %u at %llu us (Darwin's waveform began at %llu): peaks at %u of 32768: amplitude 0x%02x\n",
 					    taps, now, onset_us, peak, amp);
 				}
 			}

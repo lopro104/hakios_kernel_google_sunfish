@@ -13,7 +13,7 @@
  * its clocks to the 3D core writing a word into our memory on command. Nothing here is touched
  * unless boot-arg adreno=N asks for it.
  *
- * Ported from HackiOS (OOSEX GANG, https://github.com/oosexgang/hackios-xnu-kernel,
+ * Ported from HakiOS (OOSEX GANG, https://github.com/oosexgang/hakios-xnu-kernel,
  * xnu/files/bsd/dev/redwood_adreno.c, APSL 2.0), which brings an Adreno 642L on the SM7325 up
  * to drawing frames this way. The step structure, the logging discipline and the measuring of
  * clocks are theirs; every address and selector below was re-derived for SM7150 (see "Sources").
@@ -82,7 +82,7 @@
  *               adreno_a6xx_gmu.c, kgsl_gmu.c, kgsl_hfi.c; sdmmagpie-gpu.dtsi has
  *               qcom,gpu-quirk-hfi-use-reg), checked against linux's "legacy" GMU path
  *               (a6xx_gmu.c, a6xx_hfi.c, a6xx_gpu.c hw_init); the structure, the SMMU and
- *               TrustZone code and the ring are HackiOS's (redwood_adreno.c steps 11-21)
+ *               TrustZone code and the ring are HakiOS's (redwood_adreno.c steps 11-21)
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -864,7 +864,7 @@ cx_ready(void)
 /*
  * dt: gmu@506a000, 0x31000 long. The GMU's register offsets in a6xx_gmu.xml are words from the
  * GPU's base (0x5000000); the GMU's own window starts at word 0x1a800 (0x506a000), as on every
- * A6xx, so these are the same numbers HackiOS uses for its A642L.
+ * A6xx, so these are the same numbers HakiOS uses for its A642L.
  */
 static struct block gmu = { "gmu", 0x0506a000, 0x31000 };
 #define GMU_WORD(n)             (4u * (n))
@@ -1142,7 +1142,7 @@ fw_file(const char *name, uint64_t *size)
  * address. A context of the SMMU is one such translation, and its table of streams says which
  * requests go through which: stream 0 is the 3D core, 5 the GMU (sdmmagpie-gpu.dtsi: iommus,
  * gmu_kernel). Formats and the order of programming: linux io-pgtable-arm.c and arm-smmu.c; this
- * part is HackiOS's redwood_adreno.c, as it is.
+ * part is HakiOS's redwood_adreno.c, as it is.
  */
 #define PTE_TABLE               3ull
 #define PTE_PAGE                3ull
@@ -1430,7 +1430,7 @@ space_off(struct gpu_space *space, uint32_t match)
  * handed the vendor's signed zap shader to authenticate (image 13; qcom_scm.c qcom_scm_pas_*,
  * a6xx_gpu.c a6xx_zap_shader_init). Questions that pass no memory show whether TrustZone listens
  * to this kernel at all. A call is an SMC, which the hypervisor passes on (qcom_scm-smc.c).
- * HackiOS's step 11, with three images this SoC starts that way for comparison (sdmmagpie.dtsi
+ * HakiOS's step 11, with three images this SoC starts that way for comparison (sdmmagpie.dtsi
  * qcom,pas-id: audio 1, modem 4, video 9).
  */
 #define SCM_FAST                (1ull << 31)
@@ -2766,7 +2766,7 @@ step_core_commands(void)
  * Nothing of the GPU block may outlive the run: the memory its SMMU contexts point into goes
  * back to the kernel. In the order of the vendor's a6xx_gmu_notify_slumber / a6xx_gmu_stop for
  * HFI_USE_REG: the 3D core given back, the GMU told to slumber and stopped, its RPMh channel put
- * to sleep, the zap shader given up; then the streams sent nowhere. (HackiOS's way back, with
+ * to sleep, the zap shader given up; then the streams sent nowhere. (HakiOS's way back, with
  * the legacy GMU's requests.)
  */
 static void
@@ -2849,7 +2849,7 @@ gpu_core_stop(void)
  * programs through the interface of Linux's msm driver, which Mesa's freedreno speaks. That file
  * keeps the buffers and the clients; what is the GPU's is here: addresses in the 3D core's SMMU
  * context, the ring, and the word in which the core writes the number of each submission it is
- * through with (a "fence"). The caller holds one lock around all of these. Ported from HackiOS
+ * through with (a "fence"). The caller holds one lock around all of these. Ported from HakiOS
  * (redwood_adreno.c, "the GPU kept on"), less its timing and recovery.
  *
  * One address space for everything the core reads and writes: below GPU_ADDRESSES_START the

@@ -322,7 +322,7 @@ pmic_dump(void)
 			if ((enable & 0x80) || (status & 0x80)) {
 				on++;
 			}
-			hakios_say("pmic_dump: sid %u periph %#04x type %#04x/%#04x status %#04x enable %#04x %u mV%s\n", slaves[s], periph,
+			hakios_say("pmic_dump: sid %u periph 0x%02x type 0x%02x/0x%02x status 0x%02x enable 0x%02x %u mV%s\n", slaves[s], periph,
 			    type, subtype, status, enable, (unsigned)(lo | hi << 8), (enable & 0x80) || (status & 0x80) ? "  ON" : "");
 		}
 	}
@@ -370,7 +370,7 @@ gdsc_dump(void)
 		}
 		uint32_t v = phys_read32(domains[i].pa);
 
-		hakios_say("gdsc_dump: %-20s %#010x %s\n", domains[i].name, v, (v & 0x80000000u) ? "POWERED" : "off");
+		hakios_say("gdsc_dump: %-20s 0x%08x %s\n", domains[i].name, v, (v & 0x80000000u) ? "POWERED" : "off");
 	}
 }
 

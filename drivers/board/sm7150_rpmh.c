@@ -3,7 +3,7 @@
  * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
  * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
  *
- * Also the memory's bandwidth vote (hakios_rpmh_ddr_vote, sunfish, boot-arg ddr): as HackiOS
+ * Also the memory's bandwidth vote (hakios_rpmh_ddr_vote, sunfish, boot-arg ddr): as HakiOS
  * (OOSEX GANG, hk_cpufreq.c ddr_raise(), "metal" branch, APSL 2.0), the most bandwidth there is on
  * the bus clock managers of the memory controller (MC0) and of the shared hub in front of it (SH0),
  * and the memory kept on for the application processor (ACV bit 3), as Linux's interconnect driver
