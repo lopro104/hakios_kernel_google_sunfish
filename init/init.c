@@ -1249,7 +1249,8 @@ fnv64(const unsigned char *p, size_t n, uint64_t h)
 
 /*
  * The template's runs into the device, once: 1 when a container is there (now or already), 0 when none could be.
- * FORCE (var_apfs=format): written over whatever container is there -- a new, empty data volume.
+ * FORCE (var_apfs=format): written over whatever container is there -- a new, empty data volume. FORCE 2
+ * (var_apfs=over_hfs): over an HFS Plus volume as well, for a phone whose owner gives up what that one holds.
  */
 static int
 var_apfs_format(int force)
@@ -1280,9 +1281,13 @@ var_apfs_format(int force)
 	}
 	/* an HFS Plus volume there (the Pixel 4a's var_hfs=, its window moved by ufs_var_first): never written over, not
 	 * even with var_apfs=format -- it holds the phone's data (the merge of 2026-12-01) */
-	if (memcmp(buf + 1024, "H+", 2) == 0 || memcmp(buf + 1024, "HX", 2) == 0) {
-		printf("  %s holds an HFS Plus volume (var_hfs): no APFS volume made over it\n", VAR_APFS_RAW);
-		goto out;
+	if ((memcmp(buf + 1024, "H+", 2) == 0 || memcmp(buf + 1024, "HX", 2) == 0)) {
+		if (force < 2) {
+			printf("  %s holds an HFS Plus volume (var_hfs): no APFS volume made over it (var_apfs=over_hfs: made, "
+			    "and what it holds is gone)\n", VAR_APFS_RAW);
+			goto out;
+		}
+		printf("  %s holds an HFS Plus volume: an APFS volume made over it (var_apfs=over_hfs)\n", VAR_APFS_RAW);
 	}
 	tfd = open(in_image("/etc/var-apfs.tmpl"), O_RDONLY, 0);
 	if (tfd < 0 || read(tfd, &head, sizeof(head)) != (ssize_t)sizeof(head) || memcmp(head.magic, "HKVAPFS1", 8) != 0 ||
@@ -1342,10 +1347,10 @@ mount_var_apfs(void)
 {
 	const char *wanted = boot_arg("var_apfs");
 
-	if (wanted == NULL || (strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0)) {
+	if (wanted == NULL || (strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0 && strcmp(wanted, "over_hfs") != 0)) {
 		return 0;
 	}
-	if (!var_apfs_format(strcmp(wanted, "format") == 0)) {
+	if (!var_apfs_format(strcmp(wanted, "over_hfs") == 0 ? 2 : strcmp(wanted, "format") == 0)) {
 		return 0;
 	}
 	if (mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0) {

@@ -1184,8 +1184,15 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	sp->f_bused = am->am_vol.alloc_count;
 	sp->f_files = am->am_vol.num_files + am->am_vol.num_dirs;
 	sp->f_ffree = 0;
-	/* (several volumes of one device are told apart by which container and volume) */
-	sp->f_fsid.val[0] = (int32_t)vnode_specrdev(devvp);
+	/*
+	 * Several volumes of one device are told apart by which container and volume -- in val[1], and in val[0], which
+	 * is every file's st_dev: on an iPhone each APFS volume is a device of its own (disk0s1s1, disk0s1s2, ...).
+	 * The first volume of the first container keeps the device's number; another one's gets the container and
+	 * volume in the minor's top byte. With one number for / and /hakios/fw (/dev/ufs_darwin and ,c=1),
+	 * coreservicesd's FileIDTree aborted ("volume for device id 0x200000f already exists") as soon as the data
+	 * volume was APFS, and LaunchServices went with it (no wallpaper, the lock screen's clock in a fallback font).
+	 */
+	sp->f_fsid.val[0] = (int32_t)(vnode_specrdev(devvp) + (((uint32_t)container * 16 + am->am_vol.index) << 16));
 	sp->f_fsid.val[1] = (int32_t)((vfs_typenum(mp) & 0xff) | (container << 8) | (am->am_vol.index << 20));
 	strlcpy(sp->f_fstypename, "apfs", sizeof(sp->f_fstypename));
 
