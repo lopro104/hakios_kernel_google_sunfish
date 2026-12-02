@@ -609,6 +609,8 @@ if [ -n "${STOREFRONT:-}" ]; then
 	# files are present). sapd does the small SAP setup handshake with Apple (fpinit/mzstatic) over the phone's
 	# own Wi-Fi. No host. (If the system image was built without SAPD_DIR, the start line below just finds no
 	# binary and the store falls back to signing on the device, as before.)
+	# (Or, with the data volume kept in the flash (var_apfs=1), copied once to /private/var/hakios/sapd and its cache to
+	# /private/var/hakios/sapd-home/Library/Caches/ipatool/sap: no new system image. Whichever is absent fails to start.)
 	SAPD_RC=1
 	# fairplayd.H2 declines to serve FairPlay here and exits at once, so an AMS thread blocks for ever on a
 	# FairPlay MIG RPC and the whole App Store bootstrap stalls behind it. Inside fairplayd.H2 this takes the
@@ -711,7 +713,7 @@ cat > $T/etc/rc.jobs <<'EOF'
 EOF
 fi
 # (first: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
-{ echo "/hakios/bin/var_store watch &"; [ -z "$VAR_STORE_GUARD" ] || echo "/hakios/bin/var_store_guard &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; [ -z "$VAR_STORE_GUARD" ] || echo "/hakios/bin/var_store_guard &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &" && echo "/private/var/hakios/sapd >> /var/sapd.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
