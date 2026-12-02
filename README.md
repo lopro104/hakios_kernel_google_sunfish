@@ -9,20 +9,25 @@ on your machine from files you have.
 ## This branch: the Google Pixel 4a (sunfish, SM7150), iOS 27.2
 
 Branch `sunfish-27` of lopro104/hakios_kernel_google_sunfish is upstream's `common` with the Pixel 4a's drivers.
-The board package is in lopro104/hakios_device_google_sunfish (branch `sunfish-27`, directory `darwin26/`), with
-how to boot it. On the phone, iOS 27.2 (24B119), November 2026:
+The board package, the build and boot scripts and the step-by-step guide are in lopro104/hakios_device_google_sunfish
+(branch `sunfish-27`): **[ios27/BUILDING.md](https://github.com/lopro104/hakios_device_google_sunfish/blob/sunfish-27/ios27/BUILDING.md)**,
+and the boot arguments in plain words in [ios27/BOOT-ARGS.md](https://github.com/lopro104/hakios_device_google_sunfish/blob/sunfish-27/ios27/BOOT-ARGS.md).
+On the phone, iOS 27.2 (24B119), December 2026:
 
 | What | State |
 | --- | --- |
-| Boot | From RAM (`fastboot boot`, nothing flashed); the system volume is an Android DSU image (`ufs=2`, `init/stage0dsu.c`). Lock screen about 80 s after the kernel starts. |
-| CPU | All 8 cores, OSM frequency scaling (`cpufreq=1`). |
-| Display | The command-mode panel through `panel_autorefresh=1`; brightness from Control Center and Settings (`backlight=2`). |
-| Touch, buttons, battery | FTM5 touch screen, power and volume keys, battery level from the PM6150. |
-| Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, SSH. Stopping the modem hangs (`mpss_no_shutdown=1`). |
-| GPU | The Adreno 618 and the Metal plug-in built `CHIP=618`: backboardd draws with Metal, Liquid Glass included (`gpu=1 metal=1 metal_procs=backboardd`). SpringBoard and apps still draw in software. |
-| Storage | `/private/var` kept between boots in the DSU's own data image (`ufs_write=2 var_store=1 var_store_dev=dsudata`): saved every 5 minutes, unpacked at boot. |
-| Flashlight | The PM6150L's flash LED through `torch=3`: Control Center's button and AVFlashlight reach it through cameracaptured. |
-| Not yet | Sound, camera, cellular, Bluetooth, the system on the phone's own partition. |
+| Boot | From RAM (`fastboot boot` of U-Boot and the loader, nothing flashed); the system image in the phone's own `darwin` partition (`root_darwin=1`). Lock screen about 90 s after the kernel starts. |
+| CPU | All 8 cores, OSM frequency scaling (`cpufreq=1`), temperature limit (`thermal=2`). |
+| Display | The command-mode panel through `panel_autorefresh=1`; brightness slider and auto-brightness (`backlight=2`). |
+| Touch, buttons, battery | FTM5 touch screen, power and volume keys, battery level and charging from the PM6150. |
+| Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, App Store. Stopping the modem hangs (`mpss_no_shutdown=1`). |
+| Bluetooth | The WCN3990's Bluetooth over the UART (`bt=2`): on and off from Settings and Control Center. Pairing and audio not yet tested. |
+| GPU | The Adreno 618 and the Metal plug-in built for it (`HAKIOS_METAL_CHIP=618`): Liquid Glass, blur, wallpapers (`gpu=1 metal=1`). |
+| Sound | Speaker and microphone through the audio DSP (`adsp=9`). |
+| Sensors | Accelerometer, gyroscope, light sensor through the sensors DSP (`fastrpc=1 sns=2`): auto-rotate, auto-brightness. |
+| Storage | `/private/var` on the flash, in `darwin` from 8 GiB on (`var_hfs=` or `var_apfs=1`). |
+| Flashlight, vibration | `torch=3` (Control Center's button), `haptic=5` (the DRV2624 motor). |
+| Not yet | Cellular, camera, the 3.5 mm jack, booting without the PC. |
 
 The drivers are listed in [Documentation/drivers.md](Documentation/drivers.md#the-google-pixel-4as-own-sunfish-sm7150).
 
