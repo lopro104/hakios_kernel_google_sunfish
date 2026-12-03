@@ -57,7 +57,9 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    killed ones use little CPU (hang/wait, not spin; phone at ~25% of 8 cores). Killed in batches (4-5 at one
    moment), so likely chronod's own task watchdog (ChronoCore "Watchdog expired with running tasks",
    taskServiceWatchdogTimeoutInSeconds), not one per process; MTLCompilerService ~18% CPU then (guess: renders
-   wait on shader compiles). Next: chronod + RunningBoard log over SSH.
+   wait on shader compiles). Each extension lives ~25-50 s before the kill (kernel log timing). The watchdog
+   is WidgetKit's in chronod ("WidgetExtensionSessionWatchdog", "Session operation ... watchdog fired"); next:
+   `log show` for those lines over SSH to name the operation that stalls.
    Idle lock screen: backboardd draws ~10 frames/s with nothing moving; sapd ~5% CPU constantly.
 4. Frame rate 30-45 fps. Measured 2026-12-02: ~12 ms GPU per frame (565 and 700 MHz the same: memory-bound;
    CA's main pass stays in sysmem, render.cpp "texture over colour attachment"). Zero-copy display DONE
