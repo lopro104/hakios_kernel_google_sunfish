@@ -84,7 +84,9 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
 7. Crashes found 2026-12-03 (`hakios: crash` lines in the kernel log; symbolise with `ipsw dyld a2s`, address - slide):
    Home-screen search: Spotlight SIGABRT in -[L3ModelManager loadModel] (+[NSURL fileURLWithPath:] nil) when results
    are ranked; log: "SpotlightResources could not find file paths parameter QueryUnderstanding/Geo". The models ARE in
-   SpotlightResources.framework/RequiredAssets_*.bundle on the phone: the path lookup fails (MobileAsset/DDS?).
+   Cause: select-system.py drops every .mlmodelc (bundles there, models not). hakios26 4bb0d615 keeps them;
+   system image rebuilt (SYSTEM=1: the 11-23 image also lacked Music/Maps/Books/... from 308ad996) and written
+   2026-12-03 08:15 (darwin-write, sha256 matched; /private/var kept).
    Files: SIGSEGV far 0x10 in TNode::GetNodeFromPath <- +[FILocalStorageNode sharedNodeWithDomain:] (On My iPhone).
 
 ## Plan
