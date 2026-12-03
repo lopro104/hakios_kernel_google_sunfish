@@ -77,7 +77,10 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    GPU/DDR governor (memory is pinned at max by adreno step 19). adreno_speed=6..8 = 610/650/700 MHz.
    appstored recursion fixed (hakios26 apple-id commit, 2026-12-03; rebuild with build.sh userland, not root alone).
 5. Phantom wakes ("power PRESSED" nobody made): hakios26 4c9f57c5 logs the PON status byte; read it next time.
-6. Idle drain (lock screen redrawn 10/s with nothing moving: not the sensors, sns=0 A/B; trigger unknown); Wi-Fi late at boot. No join since 2026-12-03 00:09: radio fine (mpss_log=1: kernel scans see
+6. Screen never sleeps: CommCenter is DENY (crash-loops, mkjobs.py), so SpringBoard's SBTelephonyManager reconnects to
+   com.apple.commcenter.xpc ~1/s and each failure calls updateIdleTimerForReason:"TelephonyManager:UpdateSB" (29 in 30 s,
+   2026-12-03; OneiOS daemons.toml found the same). Fix the contract: something must answer commcenter.xpc.
+   Idle drain (lock screen redrawn 10/s with nothing moving: not the sensors, sns=0 A/B; trigger unknown); Wi-Fi late at boot. No join since 2026-12-03 00:09: radio fine (mpss_log=1: kernel scans see
    ~30 BSS incl. the home 2.4 GHz and DFS ch 112), but wifid sends no SCAN_REQ (type 10) and no ASSOCIATE at all.
    Guess: Wi-Fi turned off in Control Center (= no auto-join until next morning); check CC/Settings; wallpaper "downloads" instant (no MobileAsset fetch); glass clock streaks
    in the lock-screen editor.
