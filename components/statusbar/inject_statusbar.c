@@ -7,7 +7,7 @@
  * The layout moves, not the drawing: moving the clock's view or its region (a transform, the region's offset)
  * leaves it outside what the status bar laid out, and the status bar hides it. FixedSplit places the trailing
  * region from the leading one (trailingCenteringEdgeInset = leadingCenteringEdgeInset + trailingCenteringOffset), so
- * the shift is taken back out there -- the battery stays -- and the drop goes into the leading side's edge insets
+ * the leading metric is left unshifted inside that call -- the battery stays -- and the drop goes into the leading side's edge insets
  * only (_edgeInsetsFromCenteringEdgeInset:trailing: with NO). Keep native layout and apply each once across
  * superclass calls.
  */
@@ -103,7 +103,7 @@ statusbar26_init(void)
 		method_setImplementation(method, imp_implementationWithBlock((id)(void *)shifted));
 		hooked++;
 	}
-	/* the trailing side, which FixedSplit measures from the leading one: the shift taken back out */
+	/* the trailing side, which FixedSplit measures from the leading one: its own call of the leading metric left unshifted */
 	SEL trailing = sel_registerName("trailingCenteringEdgeInset");
 	SEL insets = sel_registerName("_edgeInsetsFromCenteringEdgeInset:trailing:");
 	unsigned kept_trailing = 0, dropped = 0;
@@ -122,7 +122,7 @@ statusbar26_init(void)
 			depth++;
 			double inset = original(self, trailing);
 			depth--;
-			return depth == 0 ? inset - shift : inset;
+			return inset;   /* (inside it the leading metric is not shifted: depth > 0) */
 		};
 		method_setImplementation(method, imp_implementationWithBlock((id)(void *)back));
 		kept_trailing++;
