@@ -7,6 +7,8 @@
 # The server stays after this list is done (the job abandons its process group), and so does "net_test announce": the
 # phone's address to everybody every 5 s, for a router that does not pass a computer's ARP request on to the phone (a
 # 2.4 GHz client asking for a 5 GHz one's address); the computer takes the answer from the announcement instead.
+# oslog --boot does nothing unless boot-arg oslog=NAME[,NAME] asks for those processes from the start (/private/var/tmp/oslog-boot.txt).
+/hakios/bin/oslog --boot &
 /hakios/bin/trail 60 &
 /hakios/bin/hakios-fastrpc 0 &
 /hakios/bin/hakios-sensors --hakios-orient --sns-delay 20 &
