@@ -123,8 +123,9 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    dlopens /System/Library/VideoDecoders/ExampleIPB.videodecoder and calls ExampleIPBDecoderRegister
    (absent from the image): the plug-in slot. Firmware venus.mdt/.b00-.b04 from the phone's vendor
    (extract-firmware.sh). Steps: 1 probe OK, 2 power OK (PLL0 L 0x14, HW 0x5011020a), 3 PAS 9 start +
-   memory protection + shutdown OK (3f1a1fba, 2cfa0c18). Next: 4 HFI queues + SYS_INIT, needs an SMMU bank
-   of Venus's own (SIDs 0x1080 mask 0x60; the camera's bank is 16 MiB and shared); 5 session; 6 decode
+   memory protection + shutdown OK (3f1a1fba, 2cfa0c18), 4 HFI queues + SYS_INIT OK, firmware
+   VIDEO.IR.1.2-00053 (queues in lowdma at IOVA 0x40000000 via hakios_sm7150_smmu_space, a bank of its
+   own for SIDs 0x1080/0x60). Next: 5 session; 6 decode
    one H.264 frame; 7 VT plug-in (reach the driver from the sandboxed decoder: check the profile first).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
 
