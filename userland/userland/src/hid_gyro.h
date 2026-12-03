@@ -135,7 +135,12 @@ gyro_thread(void *client)
 		    "service\n");
 		return NULL;
 	}
-	for (waited = 0; orientation_kernel_number("hw.sensors.gyro") != 1; sleep(1)) {
+	/*
+	 * (a board fed from userland streams its gyroscope only once a client asks for it -- through this very service,
+	 * hid_motion.h's motion_want_tell() -- so its rates are not waited for: the service is made now)
+	 */
+	for (waited = 0; orientation_kernel_number("hw.sensors.fed") != 1 && orientation_kernel_number("hw.sensors.gyro") != 1;
+	    sleep(1)) {
 		if (++waited > ORIENTATION_WAIT_S || !motion_for_darwin()) {
 			say("hakios: gyro: the kernel gives no gyroscope's rates (hw.sensors.gyro; gyro_hid=0, or a gyroscope that does "
 			    "not answer): no gyroscope service\n");
@@ -154,10 +159,12 @@ gyro_thread(void *client)
 	if (service == NULL) {
 		return NULL;
 	}
-	while (gyro_for_darwin()) {
+	motion_want_tell(MOTION_WANT_GYRO, kept->report_interval);
+	while (gyro_for_darwin() || (motion_for_darwin() && orientation_kernel_number("hw.sensors.fed") == 1)) {
 		long long asked = kept->report_interval;
 
 		if (asked != said) {
+			motion_want_tell(MOTION_WANT_GYRO, asked);
 			say("hakios: gyro: asked for rates every %lld us (%s)\n", asked, motion_interval(asked) == 0 ? "none" :
 			    motion_interval(asked) < 0 ? "not configured: every sample read" :
 			    motion_interval(asked) <= MOTION_KERNEL_MS * 1000 ? "every sample read: the kernel reads no more often" :

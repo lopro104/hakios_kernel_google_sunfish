@@ -16,7 +16,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include "sns_run.h"
 #include "sns_link.h"
 
@@ -63,17 +65,12 @@ static int q_pump(void)
 
 static const struct sns_link_ops ops = { q_send, q_pump };
 
-int main(int argc, char **argv)
+/* One run of the client: 0 when this boot has no sensors (no /dev/hakios-qrtr: sns=2 not given), 1 when it ended. */
+static int run(void)
 {
 	struct hakios_qrtr_lookup l = { 400, 0, 0, 0 };
 	time_t start;
 
-	setvbuf(stdout, NULL, _IOLBF, 0);
-	for (int i = 1; i < argc; i++)
-		if (sns_opt(argc, argv, &i) != 1) {
-			fprintf(stderr, "hakios-sensors: unknown option %s\n", argv[i]);
-			return 2;
-		}
 	for (int i = 0; i < 120; i++) {	/* the device is made once the DSP is up, after a boot job may start */
 		fd = open("/dev/hakios-qrtr", O_RDWR | O_NONBLOCK);
 		if (fd >= 0 || errno != ENOENT)
@@ -84,12 +81,11 @@ int main(int argc, char **argv)
 		printf("hakios-sensors: /dev/hakios-qrtr: %s (boot-arg sns=2?)\n", strerror(errno));
 		return errno == ENOENT ? 0 : 1;       /* 0: not on in this boot */
 	}
+	/* the sensors' DSP process comes up when hakios-fastrpc has attached it: minutes into a boot, never a reason to stop */
 	for (int i = 0; ioctl(fd, HAKIOS_QRTR_LOOKUP, &l); i++) {
-		if (i == 60) {
-			printf("hakios-sensors: the DSP never announced service 400\n");
-			return 1;
-		}
-		sleep(1);
+		if (i == 60)
+			printf("hakios-sensors: the DSP has not announced service 400 in 60 s: still waiting\n");
+		sleep(i < 60 ? 1 : 5);
 	}
 	printf("hakios-sensors: service 400 at %u:%u\n", l.node, l.port);
 	sns_service(l.node, l.port);
@@ -102,5 +98,50 @@ int main(int argc, char **argv)
 			break;
 	}
 	sns_summary();
-	return 1;		/* given up or the run over: launchd starts it again */
+	return 1;		/* given up or the run over: started again (main) */
+}
+
+/*
+ * The motion mode (--hakios-orient) is what iOS's orientation and CoreMotion stand on for the whole boot, and nothing
+ * else starts it again: rc.jobs runs it once, in the background. So this process stays as the run's parent, starts
+ * the run again whenever it ends, and says once each time how it ended (the run itself stops after an hour, and a
+ * signal leaves no line of its own). The kernel keeps hw.sensors.hid at 1 across the gap, so backboardd's services stay.
+ * The other modes (--sns-list, --sns-stream) are one run.
+ */
+int main(int argc, char **argv)
+{
+	int motion = 0;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--hakios-orient"))
+			motion = 1;
+		if (sns_opt(argc, argv, &i) != 1) {
+			fprintf(stderr, "hakios-sensors: unknown option %s\n", argv[i]);
+			return 2;
+		}
+	}
+	if (!motion)
+		return run();
+	for (unsigned runs = 1;; runs++) {
+		int status = 0;
+		pid_t pid = fork();
+
+		if (pid == 0)
+			_exit(run());
+		if (pid < 0) {
+			printf("hakios-sensors: fork: %s\n", strerror(errno));
+			sleep(10);
+			continue;
+		}
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+		}
+		if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+			return 0;               /* no sensors in this boot */
+		if (WIFSIGNALED(status))
+			printf("hakios-sensors: run %u killed by signal %d: started again in 5 s\n", runs, WTERMSIG(status));
+		else
+			printf("hakios-sensors: run %u ended (%d): started again in 5 s\n", runs, WEXITSTATUS(status));
+		sleep(5);
+	}
 }

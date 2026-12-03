@@ -48,6 +48,8 @@
 #ifndef HAKIOS_HID_MOTION_H
 #define HAKIOS_HID_MOTION_H
 
+#include <sys/ioctl.h>
+
 /* ---- what is sent when ------------------------------------------------------------------------------ */
 
 #define MOTION_KERNEL_MS        100     /* how often the kernel reads the chip (drivers/board/imu.c, POLL_MS) */
@@ -93,6 +95,55 @@ motion_feed_take(struct motion_feed *f, uint32_t number, uint64_t time_us, long 
 	f->sent = true;
 	f->sent_us = time_us;
 	return true;
+}
+
+/* ---- what the clients ask, back to a source in userland ------------------------------------------ */
+
+/*
+ * A board whose samples come from userland (hw.sensors.fed 1: the Pixel 4a's, read from its audio DSP by hakios-sensors)
+ * streams a sensor only while somebody asks for it, as an iPhone's motion processor does: the services here say which of
+ * them exist and the "ReportInterval" each was last set to through the kernel's /dev/hakios-motion (MOTION_SET_WANT,
+ * drivers/board/sm7150_adsp.c), and hakios-sensors starts, paces and stops the DSP's sensors by it (sensors/sns_run.c,
+ * MOTION_GET_WANT). Nothing asks the gyroscope otherwise, so it would never run. An interval shorter than this file
+ * looks at the kernel's samples is said as that (nothing faster comes out of here); -1 (nobody has said) as not set,
+ * which leaves the accelerometer to the orientation alone. A board without the device (a chip on the AP's own bus)
+ * skips all of it.
+ */
+struct motion_want {
+	uint32_t version, present, clients[8], interval_us[8], interval_set[8];
+};
+#define MOTION_WANT_DEVICE      "/dev/hakios-motion"
+#define MOTION_SET_WANT         _IOW('m', 2, struct motion_want)
+#define MOTION_WANT_ACCEL       0       /* the indices of sensors/motion.h */
+#define MOTION_WANT_GYRO        1
+
+static struct motion_want motion_wanted = { .version = 1 };
+static int motion_want_fd = -2;         /* -2: not opened yet, -1: no such device */
+static pthread_mutex_t motion_want_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+motion_want_tell(int index, long long asked)
+{
+	long long interval = motion_interval(asked);
+
+	pthread_mutex_lock(&motion_want_lock);
+	if (motion_want_fd == -2) {
+		motion_want_fd = open(MOTION_WANT_DEVICE, O_RDWR | O_NONBLOCK);
+		if (motion_want_fd < 0) {
+			motion_want_fd = -1;
+		}
+	}
+	if (motion_want_fd >= 0) {
+		motion_wanted.present |= 1u << index;
+		motion_wanted.interval_set[index] = interval >= 0;
+		motion_wanted.interval_us[index] = interval <= 0 ? 0 :
+		    interval < MOTION_LOOK_MS * 1000 ? MOTION_LOOK_MS * 1000 : (uint32_t)(interval > 10000000 ? 10000000 : interval);
+		motion_wanted.clients[index] = interval > 0;
+		if (ioctl(motion_want_fd, MOTION_SET_WANT, &motion_wanted) != 0) {
+			say("hakios: motion: %s: %s: the source is not told what is asked\n", MOTION_WANT_DEVICE, strerror(errno));
+		}
+	}
+	pthread_mutex_unlock(&motion_want_lock);
 }
 
 /* ---- the service ------------------------------------------------------------------------------------ */
@@ -200,10 +251,12 @@ motion_thread(void *client)
 	if (service == NULL) {
 		return NULL;
 	}
+	motion_want_tell(MOTION_WANT_ACCEL, kept->report_interval);
 	while (motion_for_darwin()) {
 		long long asked = kept->report_interval;
 
 		if (asked != said) {
+			motion_want_tell(MOTION_WANT_ACCEL, asked);
 			say("hakios: motion: asked for a sample every %lld us (%s)\n", asked, motion_interval(asked) == 0 ? "none" :
 			    motion_interval(asked) < 0 ? "not configured: every one read" :
 			    motion_interval(asked) <= MOTION_KERNEL_MS * 1000 ? "every one read: the kernel reads no more often" :
