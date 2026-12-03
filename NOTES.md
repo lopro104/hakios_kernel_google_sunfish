@@ -90,7 +90,11 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    Cause: select-system.py drops every .mlmodelc (bundles there, models not). hakios26 4bb0d615 keeps them;
    system image rebuilt (SYSTEM=1: the 11-23 image also lacked Music/Maps/Books/... from 308ad996) and written
    2026-12-03 08:15 (darwin-write, sha256 matched; /private/var kept).
-   Files: SIGSEGV far 0x10 in TNode::GetNodeFromPath <- +[FILocalStorageNode sharedNodeWithDomain:] (On My iPhone).
+   Files: SIGSEGV far 0x10 in TNode::GetNodeFromPath <- +[FILocalStorageNode sharedNodeWithDomain:] (On My iPhone):
+   TNodeFromFINode() of a path component's node is NULL at +692 (ldp [x23,#0x10]); every launch, not our copied files.
+   Guess: a getattrlist/statfs answer of our file systems that DesktopServices needs. Wallet: placeholder icon, no log.
+   iconservicesagent: 121 "Metal Compiling Shader" in 40 s idle via MTLCompilerService ("unable to find ... slice in
+   binary archive"): Apple's compiler path, not our plug-in's cache.
 
 ## Plan
 - Phase 1 daily use: items above.
