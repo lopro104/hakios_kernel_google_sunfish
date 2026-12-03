@@ -27,7 +27,7 @@ handoffs) is in `docs/notes-history.md`, unchanged. Keep this file short: state,
 
 ## Works (2026-12-02)
 Metal on the Adreno 618 (Liquid Glass, live wallpapers, icons), touch, buttons, brightness + auto, rotation
-and sensors, vibration, torch, Wi-Fi (join, auto-join), Bluetooth (classic, LE, audio), speaker, mic, both
+and sensors, vibration, torch, Wi-Fi (join, auto-join), Bluetooth (classic, LE, audio), speaker (Cirrus protection firmware, stock gain, 12-03), mic, both
 cameras (photos), location, battery readout, thermal, cpufreq, panel sleep, Restart into Android, sideload
 (/var/jb/Applications), App Store gets past signing (sapd).
 Storage: system image + firmware container on `darwin` (sda17, LUN 0); /private/var is APFS read-write on
