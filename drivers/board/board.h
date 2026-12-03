@@ -136,6 +136,7 @@ struct hakios_board {
 		uint32_t dsi;                   /* the DSI controller's registers */
 		uint32_t raw_min, raw_max;      /* the panel's numbers for the lowest and highest brightness */
 		uint32_t raw_restore;           /* what the panel is left at for the loader */
+		uint32_t als_gain;              /* percent the light sensor's lux is taken at (behind dark glass: more); 0: 100 */
 	} backlight;
 
 	/* the Adreno's blocks (soc: adreno { }); what differs from one phone to the next is gpu { } below */

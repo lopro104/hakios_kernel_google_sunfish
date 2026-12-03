@@ -93,6 +93,7 @@ struct bl_profile {
 	uint32_t dsi;                   /* the DSI controller's registers (dt: mdss_dsi0 "dsi_ctrl") */
 	uint32_t raw_min, raw_max;      /* the panel's numbers: qcom,mdss-dsi-bl-min-level, -max-level (without HBM) */
 	uint32_t raw_restore;           /* what the panel is left at for the loader (qcom,mdss-brightness-init-level) */
+	uint32_t als_gain;              /* percent a light sensor's lux is taken at (board: backlight { als-gain }); 0: 100 */
 	uint8_t bytes;                  /* 0x51 takes 1 or 2 bytes */
 	bool little_endian;             /* (2 bytes) least significant first: no qcom,mdss-dsi-bl-inverted-dbv */
 	bool video_mode;                /* a video-mode panel: commands go between frames */
@@ -133,6 +134,7 @@ bl_choose(void)
 		profile.raw_min = board->backlight.raw_min;
 		profile.raw_max = board->backlight.raw_max;
 		profile.raw_restore = board->backlight.raw_restore;
+		profile.als_gain = board->backlight.als_gain;
 		profile.bytes = board->backlight.bytes;
 		profile.little_endian = board->backlight.lsb_first != 0;
 		profile.video_mode = board->backlight.video_mode != 0;
@@ -730,11 +732,27 @@ hakios_backlight_set_cap(uint32_t level)
 	}
 }
 
+/*
+ * A light sensor's reading as the curve takes it: times the board's gain. A sensor that sees the room through the
+ * screen's glass and the camera's hole (the Pixel 4a's TCS3701) reads less light than the eye gets, and the curve
+ * (backlight_core.h, shared by the boards) is for the light around the phone.
+ */
+static uint32_t
+als_taken(uint32_t millilux)
+{
+	uint64_t v = millilux;
+
+	if (profile.als_gain != 0) {
+		v = v * profile.als_gain / 100;
+	}
+	return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
 /* a light sensor's reading */
 void
 hakios_als_report(uint32_t millilux, const char *source)
 {
-	ambient_mlx = millilux;
+	ambient_mlx = als_taken(millilux);
 	ambient_source = source;
 	if (automatic) {
 		bl_poke();
@@ -772,7 +790,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &power) {
 		power = value > 2 ? 1 : value;
 	} else if (arg1 == &ambient_mlx) {
-		ambient_mlx = value;
+		ambient_mlx = als_taken(value);
 		ambient_source = "virtual";
 	}
 	bl_poke();
