@@ -125,8 +125,8 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    (extract-firmware.sh). Steps: 1 probe OK, 2 power OK (PLL0 L 0x14, HW 0x5011020a), 3 PAS 9 start +
    memory protection + shutdown OK (3f1a1fba, 2cfa0c18), 4 HFI queues + SYS_INIT OK, firmware
    VIDEO.IR.1.2-00053 (queues in lowdma at IOVA 0x40000000 via hakios_sm7150_smmu_space, a bank of its
-   own for SIDs 0x1080/0x60). Next: 5 session; 6 decode
-   one H.264 frame; 7 VT plug-in (reach the driver from the sandboxed decoder: check the profile first).
+   own for SIDs 0x1080/0x60), 5 session OK, 6 H.264 decode BIT-EXACT (10/10 frames' luma CRC = ffmpeg;
+   test clip venus-test.h264 in firmware/image, git-ignored). Next: 7 VT plug-in (reach the driver from the sandboxed decoder: check the profile first).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
 
 ## Plan
