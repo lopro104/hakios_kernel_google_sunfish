@@ -2773,6 +2773,22 @@ system_image_hal(void)
 }
 
 /*
+ * VideoToolbox's decoders when the root is a system image of ours: Apple's are in the shared cache and the directory
+ * has two metallibs; root26-darwin.sh puts those and ours (ExampleIPB.videodecoder, a name on VideoToolbox's list that
+ * no iOS build ships: components/video/video_decoder.c) in this image's /videodecoders, bound over the system's here.
+ */
+static void
+system_image_video(void)
+{
+	struct stat st;
+
+	if (stat("/sbin/launchd.darwin", &st) != 0 || stat("/hakios/videodecoders/ExampleIPB.videodecoder", &st) != 0) {
+		return;
+	}
+	check(bind_dir("/hakios/videodecoders", "/System/Library/VideoDecoders"), "our video decoder on VideoDecoders");
+}
+
+/*
  * Applications added to a system image of ours without writing it: /private/var/jb/Applications (the data volume,
  * written over SSH) over the system's /Applications as a union mount, through which the system's own are found
  * below. iOS 27's LaunchServices registers an application only from an installer's record or from the system's
@@ -2897,6 +2913,7 @@ main(int argc, char **argv, char **envp)
 	/* daemons that do not run as root get the console as their standard error too */
 	chmod("/dev/console", 0666);
 	system_image_hal();
+	system_image_video();
 	system_image_applications();
 	system_image_metal_stages();
 	system_image_jobcache();

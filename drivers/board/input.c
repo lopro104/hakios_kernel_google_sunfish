@@ -89,7 +89,9 @@ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 /*
  * The way out when nothing else is at hand: five fingers held on the screen for a second and a
  * half end the run -- control goes back to the loader, as when loader_return_after expires.
- * Only a driver's fingers count, not samples a program writes to the device.
+ * Only a driver's fingers count, not samples a program writes to the device. Off unless boot-arg
+ * touch_exit=1: on the Pixel 4a it ended an unattended run 57 s after the kernel started (2026-12-03,
+ * no one touching the phone), and the loader's fastboot (reboot) is the way back from the computer.
  */
 #define EXIT_FINGERS    5
 #define EXIT_HOLD_MS    1500
@@ -319,5 +321,11 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
-	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	{
+		int exit_on = 0;
+
+		if (PE_parse_boot_argn("touch_exit", &exit_on, sizeof(exit_on)) && exit_on != 0) {
+			exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+		}
+	}
 }

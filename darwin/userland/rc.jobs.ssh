@@ -13,6 +13,7 @@
 /hakios/bin/hakios-fastrpc 0 &
 /hakios/bin/hakios-sensors --hakios-orient --sns-delay 0 &
 /hakios/bin/hakios-drop &
+/hakios/bin/hakios-vttest --boot &
 /hakios/bin/net_test wifi
 /hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &
 /hakios/bin/net_test announce en0 5 &

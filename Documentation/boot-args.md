@@ -139,6 +139,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
+| `touch_exit` | touch_exit=1: five fingers held on the screen for 1.5 s end the run and go back to the loader (drivers/board/input.c). Off by default: a phantom touch ended an unattended Pixel 4a run. |
 
 ### `bsd/dev/board/ssc.c`
 

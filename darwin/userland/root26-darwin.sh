@@ -102,6 +102,10 @@ pac_strip "$OBJ/hakios-lsapps"
 # files from the computer into the Files app's "On My iPhone" at boot (components/files/drop.c; DROP=DIR below)
 $DYN -o "$OBJ/hakios-drop" "$RN/../components/files/drop.c"
 pac_strip "$OBJ/hakios-drop"
+# an H.264 clip decoded through VideoToolbox: which decoder, every frame's CRC (components/video/vttest.c; boot-arg vttest=1)
+$DYN -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o "$OBJ/hakios-vttest" \
+	"$RN/../components/video/vttest.c"
+pac_strip "$OBJ/hakios-vttest"
 # BlueTool's boot contract answered for the controller the kernel has started (components/bluetooth/bluetool.c, bt=2)
 $DYN -fblocks -framework CoreFoundation -framework IOKit -o "$OBJ/hakios-bluetool" "$RN/../components/bluetooth/bluetool.c"
 pac_strip "$OBJ/hakios-bluetool"
@@ -149,6 +153,7 @@ cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/hakios-bluetool" "$T/bin/hakios-bluetool"
 cp "$OBJ/hakios-drop" "$T/bin/hakios-drop"
+cp "$OBJ/hakios-vttest" "$T/bin/hakios-vttest"
 cp "$OBJ/hakios-lsapps" "$T/bin/hakios-lsapps"
 cp "$OBJ/hakios-oslog" "$T/bin/hakios-oslog"
 cp "$OBJ/keychain_test" "$T/bin/keychain_test"
@@ -302,6 +307,16 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# VideoToolbox's decoders once the system image is the root (init binds this over /System/Library/VideoDecoders, whose
+# own decoders are all in the shared cache): ours in the one place of its list no iOS build fills, and the two metallibs
+# the directory has
+if [ -f "$OBJ/HakiosVideo" ]; then
+	mkdir -p "$T/videodecoders"
+	cp "$OBJ/HakiosVideo" "$T/videodecoders/ExampleIPB.videodecoder"
+	for f in "$IOS"/rootfs/System/Library/VideoDecoders/*.metallib; do
+		[ -f "$f" ] && cp "$f" "$T/videodecoders/"
+	done
+fi
 # The audio server's plug-ins once the system image is the root (init binds this over its HAL directory): ours, as the
 # image links it, and Apple's Bluetooth one (BTAudioHALPlugin), which the image's pruning left out -- without it audio
 # cannot go to Bluetooth headphones or speakers (bt=2)
