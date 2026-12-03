@@ -110,6 +110,12 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    CLSensorFusionServiceSPU, which opens the {0xff0c, 5} service through IOHIDServiceClientFastPath* (a
    kernel user client; virtual services likely can't answer). Next: find why SPU and not the AP fusion
    (CLSensorFusionService6AxisAP); AP fusion will want ~100 Hz (our services clamp to 50 ms).
+10. Sensors late (12-03, hakios26 58b94eb4): light, motion come 99-140 s after boot, so auto-brightness
+   sits at the 300 lux default until then. The fixed waits are gone (DSP starts on the modem's start;
+   no --sns-delay), but the sensors PD itself is slow: of its first 55 s, 41 s is waiting on the DSP
+   (few calls in the first 25 s: likely it times out on something we don't provide). Also the amp
+   firmware load (~10 s, same thread) stops GLINK polling. Fixed same day: als-gain 300 (sensor behind
+   the glass); sensor registry regenerated after the soc0 g_platform_* files were added.
 
 ## Plan
 - Phase 1 daily use: items above.
