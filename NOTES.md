@@ -15,8 +15,9 @@ handoffs) is in `docs/notes-history.md`, unchanged. Keep this file short: state,
   Userland libs: `cd ~/hakios26 && . darwin/userland/env.sh && bash darwin/userland/inj26.sh`.
 - Boot (nothing flashed): phone in bootloader fastboot -> `ios27/boot.sh "extra boot-args"`.
   Reset: `timeout 15 fastboot -s xnuloader reboot` (bootloader in ~4 s). Kernel log any time:
-  `fastboot -s xnuloader oem log; fastboot -s xnuloader get_staged FILE`. Screenshot: `oem screenshot`,
-  get_staged gives 1080x2340 BGRA.
+  `fastboot -s xnuloader oem log; fastboot -s xnuloader get_staged FILE` (keeps the first ~3200 lines
+  and the latest part: a missing middle line proves nothing; "mpss: alive N s" jumps at the gap).
+  Screenshot: `oem screenshot`, get_staged gives 828x1792 BGRA, stride 3328 (the scanout surface).
 - Windows: `ios27/windows-kit.sh` makes a kit (boot.cmd); regenerate after a new RAM disk.
 - Phone shell: `ssh root@<phone>` (no ls/grep/rm/mv/ps: copy small tools with `scp -O -p` to /tmp).
   Handy tools in the session scratch were: ptop (CPU per process), pth (threads), sc/sq (sysctls),
