@@ -275,6 +275,7 @@
 	// front camera is a hole at the top left, where the status bar's clock would be drawn.
 	// screen {
 		// statusbar-leading-shift = <24>; // points (not pixels) the status bar's leading items move right
+		// statusbar-leading-drop = <3>;   // optional: points (not pixels) the clock moves down
 		// flip-region = <0x2300000>;     // bytes of the firmware's framebuffer reservation (Android's cont_splash_region):
 		                                // room for frames shown by address, not copied (MiniIOMobileFramebuffer.cpp); 0: none
 	// };

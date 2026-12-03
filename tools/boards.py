@@ -168,7 +168,7 @@ BOARD_SCHEMA = {
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
-    'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
+    'screen': {'statusbar_leading_shift': (int, True), 'statusbar_leading_drop': (int, False), 'flip_region': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
@@ -1323,12 +1323,13 @@ def user_boards_text(socs, boards):
            'struct hakios_user_board {',
            '\tconst char *name;',
            '\tint statusbar_leading_shift;    /* points the status bar\'s leading items move right, past a camera there */',
+           '\tint statusbar_leading_drop;     /* and down, to sit level with the camera */',
            '};',
            '',
            'static const struct hakios_user_board hakios_user_boards[] = {']
     for name in sorted(boards):
         screen = boards[name].get('screen', {})
-        out.append(f'\t{{ {c_string(name)}, {screen.get("statusbar_leading_shift", 0)} }},')
+        out.append(f'\t{{ {c_string(name)}, {screen.get("statusbar_leading_shift", 0)}, {screen.get("statusbar_leading_drop", 0)} }},')
     out += ['};',
             '',
             '#endif /* _HAKIOS_BOARDS_H */',

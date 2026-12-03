@@ -339,7 +339,8 @@ int sensor_lookup(struct sensor_env *e, struct sensor *s)
 		return -1;
 	}
 	if (s->have_suid < 0) {
-		printf("sensd: %s: the DSP has no \"%s\" sensor\n", s->k->alias, s->k->data_type);
+		if (!e->quiet_missing)
+			printf("sensd: %s: the DSP has no \"%s\" sensor\n", s->k->alias, s->k->data_type);
 		return -1;
 	}
 	return 0;

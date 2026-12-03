@@ -529,6 +529,40 @@ static int start(void)
 	return nss ? 0 : -1;
 }
 
+/*
+ * HakiOS: the DSP registers its sensors one by one after service 400 appears -- the I2C ones on the Pixel 4a (the light
+ * sensor TCS3701, the compass LIS2MDL) seconds after the IMU -- and the first look takes whatever is listed then. So
+ * the motion mode looks again for each kind it has not found, every MISSING_LOOK_MS for MISSING_FOR_MS after it
+ * started, and adds what has appeared since; follow() then runs it like the others.
+ */
+#define MISSING_LOOK_MS 10000
+#define MISSING_FOR_MS  300000
+static void add_missing(long now)
+{
+	static long last;
+	if (mode != M_MOTION || now - t0 > MISSING_FOR_MS || now - last < MISSING_LOOK_MS)
+		return;
+	last = now;
+	for (int i = 0; i < sensor_nkinds && nss < (int)(sizeof(ss) / sizeof(ss[0])); i++) {
+		const struct sensor_kind *k = &sensor_kinds[i];
+		int have = 0;
+		if (k->motion_index < 0)
+			continue;
+		for (int j = 0; j < nss; j++)
+			have |= ss[j].k == k;
+		if (have)
+			continue;
+		env.quiet_missing = 1;
+		int missing = setup(&ss[nss], k, nss);
+		env.quiet_missing = 0;
+		if (missing)
+			continue;
+		printf("sns: %s: appeared %ld s after the start\n", k->alias, (now - t0) / 1000);
+		nss++;
+		last_want = 0;	/* follow now */
+	}
+}
+
 static void stop_all(void)
 {
 	for (int i = 0; i < nss; i++)
@@ -702,6 +736,7 @@ void sns_tick(const struct sns_link_ops *ops)
 			return;
 		t0 = last_print = sensor_now_ms();
 	}
+	add_missing(now);
 	for (int i = 0; i < nss; i++)
 		if (ss[i].active)
 			sensor_poll(&env, &ss[i], 0);

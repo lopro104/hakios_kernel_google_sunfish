@@ -50,6 +50,7 @@ struct sensor_env {
 	sensor_out_fn out;
 	void *out_ctx;
 	int verbose;		/* --dump: every QMI message in hex */
+	int quiet_missing;	/* a lookup that finds no such sensor says nothing (sns_run.c: looking again for late ones) */
 	int timeout_ms;		/* per request (default 3000) */
 	int orient;		/* derive type-10 orientation samples from accel */
 	/* orientation filter state */
