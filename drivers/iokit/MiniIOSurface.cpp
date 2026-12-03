@@ -2023,7 +2023,8 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	{
 		static unsigned found;
 
-		if (found++ < 48) {
+		/* a lookup comes with every decoded or drawn frame: only when boot-arg surftrace_of asks for traces */
+		if (gSurfaceTraceOf[0] != 0 && found++ < 48) {
 			char procname[32] = "?";
 
 			proc_selfname(procname, sizeof(procname));
