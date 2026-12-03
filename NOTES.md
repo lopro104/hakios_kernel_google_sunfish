@@ -81,6 +81,11 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    ~30 BSS incl. the home 2.4 GHz and DFS ch 112), but wifid sends no SCAN_REQ (type 10) and no ASSOCIATE at all.
    Guess: Wi-Fi turned off in Control Center (= no auto-join until next morning); check CC/Settings; wallpaper "downloads" instant (no MobileAsset fetch); glass clock streaks
    in the lock-screen editor.
+7. Crashes found 2026-12-03 (`hakios: crash` lines in the kernel log; symbolise with `ipsw dyld a2s`, address - slide):
+   Home-screen search: Spotlight SIGABRT in -[L3ModelManager loadModel] (+[NSURL fileURLWithPath:] nil) when results
+   are ranked; log: "SpotlightResources could not find file paths parameter QueryUnderstanding/Geo". The models ARE in
+   SpotlightResources.framework/RequiredAssets_*.bundle on the phone: the path lookup fails (MobileAsset/DDS?).
+   Files: SIGSEGV far 0x10 in TNode::GetNodeFromPath <- +[FILocalStorageNode sharedNodeWithDomain:] (On My iPhone).
 
 ## Plan
 - Phase 1 daily use: items above.
