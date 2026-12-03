@@ -117,6 +117,17 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    firmware load (~10 s, same thread) stops GLINK polling. Fixed same day: als-gain 300 (sensor behind
    the glass); sensor registry regenerated after the soc0 g_platform_* files were added.
 
+11. Venus, hardware video decode (12-03, hakios26 sm7150_venus.c, boot-arg venus=N, off by default).
+   Baseline: Safari decodes in software in com.apple.WebKit.GPU (~90 % of a core); videocodecd and
+   mediaplaybackd also run (iOS 27 moved decoding out of mediaserverd: both sandboxed). iOS 27 still
+   dlopens /System/Library/VideoDecoders/ExampleIPB.videodecoder and calls ExampleIPBDecoderRegister
+   (absent from the image): the plug-in slot. Firmware venus.mdt/.b00-.b04 from the phone's vendor
+   (extract-firmware.sh). Steps: 1 probe OK, 2 power OK (PLL0 L 0x14, HW 0x5011020a), 3 PAS 9 start +
+   memory protection + shutdown OK (3f1a1fba, 2cfa0c18). Next: 4 HFI queues + SYS_INIT, needs an SMMU bank
+   of Venus's own (SIDs 0x1080 mask 0x60; the camera's bank is 16 MiB and shared); 5 session; 6 decode
+   one H.264 frame; 7 VT plug-in (reach the driver from the sandboxed decoder: check the profile first).
+   Reference: Yofuness/ios-sunfish venus_core.c (MIT).
+
 ## Plan
 - Phase 1 daily use: items above. Then faster sensors (item 10: what the sensors PD waits for in its
   first 25 s; GLINK served during the amp firmware load).
