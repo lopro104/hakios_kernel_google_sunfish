@@ -97,6 +97,12 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    iconservicesagent: 121 "Metal Compiling Shader" in 40 s idle via MTLCompilerService ("unable to find ... slice in
    binary archive"): Apple's compiler path, not our plug-in's cache.
 
+8. Wi-Fi auto-join (12-03): some boots wifid starts with the known network gone (09:12 and 09:27 boots, network
+   saved 3-7 min before a loader reset; kept at 09:50 after 13 min). Also wifid's first power_on auto-join races
+   its known-network load (EmptyKnownNetworks), recovered by "most recently joined". Boot with boot.sh
+   "oslog=wifid,securityd" (rc.jobs.ssh oslog --boot -> /private/var/tmp/oslog-boot.txt) until it repeats.
+   Suspect: the keychain item of the password not on flash before the reset.
+
 ## Plan
 - Phase 1 daily use: items above.
 - Phase 2 boot without a computer: loader + kernel + RAM disk on the phone, flash boot_a once at the end.
