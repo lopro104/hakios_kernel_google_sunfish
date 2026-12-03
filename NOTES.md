@@ -61,7 +61,11 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    taskServiceWatchdogTimeoutInSeconds), not one per process; MTLCompilerService ~18% CPU then (guess: renders
    wait on shader compiles). Confirmed over SSH 2026-12-03: chronod's session watchdog fires on the extension's
    `getTimelines(1)` (CHSErrorDomain 1001 "Watchdog provision violated"), then asks RunningBoard to kill it
-   (explanation ChronodWidgetExtensionWatchdog). Next: what the extension waits on inside getTimelines.
+   (explanation ChronodWidgetExtensionWatchdog). The limit is 30 s from request. Boot traced (Stocks): try 1 spends
+   the 30 s just starting (3.5 s to launch, 8 s to its XPC listener: every step slow while the boot is busy) and is
+   killed; try 2 finishes in 14 s, 7 of them stalled after a TCC request (tccd slow?). So: boot congestion, not a
+   hang. Separately Stocks gets no data: AMSErrorDomain 12 "Mescal Failed Failed to fetch hardware info" (our
+   libhakios-mescal).
    Idle lock screen: backboardd draws ~10 frames/s with nothing moving; sapd ~5% CPU constantly.
 4. Frame rate 30-45 fps. Measured 2026-12-02: ~12 ms GPU per frame (565 and 700 MHz the same: memory-bound;
    CA's main pass stays in sysmem, render.cpp "texture over colour attachment"). Zero-copy display DONE
