@@ -103,6 +103,14 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    "oslog=wifid,securityd" (rc.jobs.ssh oslog --boot -> /private/var/tmp/oslog-boot.txt) until it repeats.
    Suspect: the keychain item of the password not on flash before the reset.
 
+9. Motion (12-03, hakios26 854e8208): CMMotionManager accel and gyro work (52/47 updates in 5 s). Fixed:
+   hakios-sensors now restarts its run (rc.jobs ran it once; run 1 ends early each boot, cause open: DSP
+   reports "motion: 0 sensors" first) and backboardd tells /dev/hakios-motion what clients ask (else the DSP
+   never streams the gyro). Device motion still 0, so the iOS 27 wallpaper does not tilt: CoreMotion picks
+   CLSensorFusionServiceSPU, which opens the {0xff0c, 5} service through IOHIDServiceClientFastPath* (a
+   kernel user client; virtual services likely can't answer). Next: find why SPU and not the AP fusion
+   (CLSensorFusionService6AxisAP); AP fusion will want ~100 Hz (our services clamp to 50 ms).
+
 ## Plan
 - Phase 1 daily use: items above.
 - Phase 2 boot without a computer: loader + kernel + RAM disk on the phone, flash boot_a once at the end.
