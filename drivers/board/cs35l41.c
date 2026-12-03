@@ -824,7 +824,8 @@ static void cs_power_down(struct cs_amp *a)
  * Status: RUNS ON THE PHONE 2026-11-17 (logs/144442-run.log, amp_fw=1): loaded, the core started only by Google's CCM reset
  * after GLOBAL_EN (HALO_STATE 2, heartbeat counting, a temperature), resume and pause acknowledged, gain 17 while it runs.
  */
-#define FW_DIRECTORY            "/redwood/fw-adsp/"
+/* iOS 27: the small image's fw/ (ios27/extract-firmware.sh puts the files there); 16.5: the old tree's directory */
+static const char *const fw_directories[] = { "/hakios/fw/", "/redwood/fw-adsp/" };
 #define HALO_XM_PACKED          0x02000000u     /* file type 0x11: three bytes a word */
 #define HALO_XM_UNPACKED        0x02800000u     /* type 5: a word a register */
 #define HALO_YM_PACKED          0x02c00000u     /* 0x12 */
@@ -860,7 +861,7 @@ static struct amp_slot *cur = &slots[1];
 #define amp_started_once        (cur->started_once)
 
 static int
-fw_file(const char *name, uint8_t **data, uint32_t *size)
+fw_file_read(const char *name, uint8_t **data, uint32_t *size)
 {
 	vfs_context_t context = vfs_context_kernel();
 	char path[96];
@@ -869,8 +870,11 @@ fw_file(const char *name, uint8_t **data, uint32_t *size)
 	vm_offset_t memory = 0;
 	int resid = 0, error;
 
-	snprintf(path, sizeof(path), FW_DIRECTORY "%s", name);
-	error = vnode_open(path, FREAD, 0, 0, &vnode, context);
+	error = ENOENT;
+	for (unsigned i = 0; i < sizeof(fw_directories) / sizeof(fw_directories[0]) && error != 0; i++) {
+		snprintf(path, sizeof(path), "%s%s", fw_directories[i], name);
+		error = vnode_open(path, FREAD, 0, 0, &vnode, context);
+	}
 	if (error != 0) {
 		return error;
 	}
@@ -897,6 +901,25 @@ fw_file(const char *name, uint8_t **data, uint32_t *size)
 		*size = (uint32_t)attributes.va_data_size;
 	}
 	return error;
+}
+
+/*
+ * The boot's RAM disk has the files in its fw/, under the firmware container mounted on /hakios/fw: read from the
+ * image itself, as the audio DSP's firmware is (sm7150_adsp.c fw_read, board/image.c).  Then a path (16.5).
+ */
+static int
+fw_file(const char *name, uint8_t **data, uint32_t *size)
+{
+	extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+	uint64_t whole = 0;
+	const uint8_t *in_image = hakios_image_file("fw", name, &whole, NULL);
+
+	if (in_image != NULL && whole >= 40 && whole <= 256 * 1024) {
+		*data = (uint8_t *)(uintptr_t)in_image;
+		*size = (uint32_t)whole;
+		return 0;
+	}
+	return fw_file_read(name, data, size);
 }
 
 static uint32_t
@@ -1128,7 +1151,7 @@ halo_bring_up(struct cs_amp *a)
 		err = fw_file(a->addr == 0x41 ? "R-cs35l41-dsp1-spk-prot.bin" : "cs35l41-dsp1-spk-prot.bin", &tuning, &tuning_size);
 	}
 	if (err != 0) {
-		cs_say("cs35l41 %#x: no protection firmware in " FW_DIRECTORY " (error %d): the unprotected, quiet path\n", a->addr, err);
+		cs_say("cs35l41 %#x: no protection firmware in /hakios/fw/ (error %d): the unprotected, quiet path\n", a->addr, err);
 		return -1;
 	}
 	err = upd(a, HALO_CORE_CONTROL, 1, 0);          /* the core held while its memory is written */
