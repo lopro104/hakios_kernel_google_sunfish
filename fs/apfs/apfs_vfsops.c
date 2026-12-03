@@ -1466,6 +1466,26 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_INT_EXTENDED_ATTR;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
+	/*
+	 * Which attributes getattrlist(2) has for this volume's objects.  Left to the VFS default,
+	 * the creation and access times are missing (apfs_vnop_getattr gives both).
+	 * CoreServicesInternal trims what it asks every volume for to what the root volume says it
+	 * has, and then takes no answer as complete (it wants the access time): no file's type is
+	 * ever known, every NSURL resource flag reads 0, DesktopServices finds no boot volume and
+	 * Files crashes.  getvolattrlist() adds the VFS defaults to the rest.
+	 */
+	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
+		vol_attributes_attr_t *attr = &fsap->f_attributes;
+
+		bzero(attr, sizeof(*attr));
+		attr->validattr.commonattr = ATTR_CMN_CRTIME | ATTR_CMN_ACCTIME;
+		attr->validattr.dirattr = ATTR_DIR_ENTRYCOUNT;
+		attr->validattr.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |
+		    ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID |
+		    ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS;
+		attr->nativeattr = attr->validattr;
+		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
+	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
 		strlcpy(fsap->f_vol_name, am->am_vol.name, MAXPATHLEN);
 		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);
