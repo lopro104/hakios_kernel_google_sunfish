@@ -82,6 +82,8 @@ int main(int argc, char **argv)
 			start_wait = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--map-wait") && i + 1 < argc)
 			map_wait = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--verbose"))
+			fastrpc_verbose = 1;
 		else
 			secs = atoi(argv[i]);
 	}

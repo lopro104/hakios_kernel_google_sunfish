@@ -3006,6 +3006,9 @@ step_watch(uint32_t seconds, uint32_t steps)
 	    up ? "up" : "NOT up", linked ? "linked" : "NOT linked", channels, apr.received);
 }
 
+extern volatile bool hakios_mpss_started;       /* sm7150_mpss.c */
+#define MODEM_SETTLE_S  5
+
 static void
 adsp_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3017,7 +3020,31 @@ adsp_thread(__unused void *parameter, __unused wait_result_t result)
 	PE_parse_boot_argn("adsp_keep", &keep, sizeof(keep));
 	PE_parse_boot_argn("sns", &sns_level, sizeof(sns_level));
 	PE_parse_boot_argn("fastrpc", &rpc_level, sizeof(rpc_level));
-	sleep_ms(delay * 1000);
+	/*
+	 * Not before the modem: it shares the rails and the always-on processor's mailboxes, and the DSP was only ever
+	 * started after it. So: once TrustZone has started the modem (hakios_mpss_started) and MODEM_SETTLE_S more, or at
+	 * once on a boot without it (mpss=0), and never later than adsp_delay. (The firmware's file is waited for by
+	 * step_look itself.)
+	 */
+	{
+		uint32_t mpss = 0, waited_ms = 0;
+		bool with_modem = PE_parse_boot_argn("mpss", &mpss, sizeof(mpss)) && mpss != 0;
+		uint64_t now, ns;
+
+		while (with_modem && !hakios_mpss_started && waited_ms < delay * 1000) {
+			sleep_ms(500);
+			waited_ms += 500;
+		}
+		if (with_modem && hakios_mpss_started) {
+			sleep_ms(MODEM_SETTLE_S * 1000);
+		} else if (with_modem) {
+			say("adsp: the modem was not started in %u s (adsp_delay): the DSP starts anyway\n", delay);
+		}
+		now = mach_absolute_time();
+		absolutetime_to_nanoseconds(now, &ns);
+		say("adsp: starting %llu s after the kernel (%s)\n", ns / NSEC_PER_SEC,
+		    !with_modem ? "no modem on this boot" : hakios_mpss_started ? "the modem started" : "the wait's end");
+	}
 	say("adsp: the audio DSP of the SM7150, steps 1 to %u\n", steps);
 	if (step_look() && steps >= 2 && step_ours() && steps >= 3 && step_start() && steps >= 4) {
 		step_watch(watch, steps);

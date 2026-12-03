@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <sys/time.h>
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <sys/sysctl.h>
@@ -91,7 +93,8 @@ static int mdump_rotated;	/* dm12: once per start: the old dump -> .prev (SNS_MD
 static int see_cal;
 
 #define ORIENT_HZ 15.0f		/* sensd: accel rate when it runs for orientation only */
-#define MAX_TRIES 5		/* lookups that found nothing: again every 10 s (the sensors PD may still load) */
+#define MAX_TRIES 30		/* lookups that found nothing: again every TRY_MS (the sensors PD may still load); then the run ends and is started again */
+#define TRY_MS 2000
 
 static void mdump_close(const char *why)
 {
@@ -452,6 +455,18 @@ static int setup_cb(void *ctx, struct sensor *s, const struct sensor_kind *k, in
 	return setup(s, k, index);
 }
 
+/* seconds since the boot (kern.boottime), for the one-time lines that say when the sensors came */
+static long since_boot(void)
+{
+	struct timeval boot;
+	size_t size = sizeof(boot);
+	int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+
+	if (sysctl(mib, 2, &boot, &size, NULL, 0) != 0)
+		return -1;
+	return (long)(time(NULL) - boot.tv_sec);
+}
+
 /* One try of the mode's setup; 0 = running/done, -1 = nothing found. */
 static int start(void)
 {
@@ -492,7 +507,7 @@ static int start(void)
 	e = getenv("SNS_SEE_CAL");
 	see_cal = dm_env && !(e && !strcmp(e, "0"));
 	nss = sensor_setup_motion(ss, (int)(sizeof(ss) / sizeof(ss[0])), see_cal, setup_cb, NULL);	/* dm5b */
-	printf("sns: motion: %d sensors\n", nss);
+	printf("sns: motion: %d sensors, %ld s after the boot\n", nss, since_boot());
 	env.orient = 1;
 	last_want = 0;
 	dm_init(&dm, 0.04f);
@@ -535,7 +550,7 @@ static int start(void)
  * the motion mode looks again for each kind it has not found, every MISSING_LOOK_MS for MISSING_FOR_MS after it
  * started, and adds what has appeared since; follow() then runs it like the others.
  */
-#define MISSING_LOOK_MS 10000
+#define MISSING_LOOK_MS 3000
 #define MISSING_FOR_MS  300000
 static void add_missing(long now)
 {
@@ -557,7 +572,7 @@ static void add_missing(long now)
 		env.quiet_missing = 0;
 		if (missing)
 			continue;
-		printf("sns: %s: appeared %ld s after the start\n", k->alias, (now - t0) / 1000);
+		printf("sns: %s: appeared %ld s after the start, %ld s after the boot\n", k->alias, (now - t0) / 1000, since_boot());
 		nss++;
 		last_want = 0;	/* follow now */
 	}
@@ -727,8 +742,9 @@ void sns_tick(const struct sns_link_ops *ops)
 				printf("sns: nothing found after %d tries: giving up\n", tries);
 				done = 1;
 			} else {
-				printf("sns: nothing found (try %d): again in 10 s\n", tries);
-				next_try = sensor_now_ms() + 10000;
+				if (tries == 1 || tries % 10 == 0)
+					printf("sns: nothing found (try %d): again every %d s\n", tries, TRY_MS / 1000);
+				next_try = sensor_now_ms() + TRY_MS;
 			}
 			return;
 		}

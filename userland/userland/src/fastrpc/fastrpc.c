@@ -8,6 +8,7 @@
  * -> /var/local/sensors-persist (the only writable place: write, mkdir, remove, rename). Everything else is refused.
  */
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -102,6 +103,15 @@ static struct sess s_root = { .name = "root PD", .pd = 0, .ctxbase = 0, .prev_re
 /* summary */
 static unsigned n_std[40], n_ctl, n_other, n_err, n_files;
 static char files[32][96], missing[32][96];
+int fastrpc_verbose;	/* --verbose: a line per request and reply (off: they are the hot path) */
+/* where a call's time goes: from our request to the DSP's reply, and from its reply to our next request */
+static uint64_t last_tx_ms, last_rx_ms, dsp_ms, ours_ms, now_ms;
+
+static uint64_t clock_ms(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
+}
+
 static unsigned n_missing, quiet_missing;
 
 static const char *std_name[] = { "fopen", "freopen", "fflush", "fclose", "fread", "fwrite", "fgetpos", "fsetpos",
@@ -171,8 +181,13 @@ static int invoke(struct sess *s, uint32_t handle, uint32_t sc, struct rarg *a)
 	/* guess: downstream sends pid 0 for kernel-originated invokes (the attach); we use the client for user ones */
 	struct smq_msg m = { s->state == 1 ? 0 : s->client, s->client, s->cur_ctx, handle, sc, s->dsp,
 			     align(off, 4096) };
-	printf("rpc: %s -> h %u m %u in %u out %u (sc %08x) ctx %llx, %u bytes\n", s->name, handle, SC_METHOD(sc), SC_IN(sc),
-	       SC_OUT(sc), sc, (unsigned long long)m.ctx, off);
+	if (fastrpc_verbose)
+		printf("rpc: %s -> h %u m %u in %u out %u (sc %08x) ctx %llx, %u bytes\n", s->name, handle, SC_METHOD(sc),
+		       SC_IN(sc), SC_OUT(sc), sc, (unsigned long long)m.ctx, off);
+	now_ms = clock_ms();
+	if (last_rx_ms)
+		ours_ms += now_ms - last_rx_ms;
+	last_tx_ms = now_ms;
 	tx(&m, sizeof(m));
 	return 0;
 }
@@ -696,11 +711,11 @@ static int apps_std(uint32_t sc, struct rarg *a)
 		r = AEE_EUNSUPPORTED;
 		snprintf(what, sizeof(what), "unsupported (in %u out %u)", nin, nout);
 	}
-	/* step 6: the first 60 of each method, then the summary's counts only */
-	if (mid >= 40 || n_std[mid] <= 60)
+	/* with --verbose, the first 60 of each method; else errors and unknown methods only (the summary has the counts) */
+	if (mid >= 40 || (r != 0 && mid != 0 && mid != 4 && mid != 5) || (fastrpc_verbose && n_std[mid] <= 60))
 		printf("rpc: apps_std %s %s -> %d\n", mid < sizeof(std_name) / sizeof(std_name[0]) ? std_name[mid] : "?",
 		       what, r);
-	else if (n_std[mid] == 61)
+	else if (fastrpc_verbose && n_std[mid] == 61)
 		printf("rpc: apps_std %s: more calls, not logged\n",
 		       mid < sizeof(std_name) / sizeof(std_name[0]) ? std_name[mid] : "?");
 	return r;
@@ -934,7 +949,11 @@ void fastrpc_rx(const void *p, size_t n)
 		       (unsigned long long)s_root.cur_ctx, (unsigned long long)s_sns.cur_ctx);
 		return;
 	}
-	if (s->state != 5 || s->calls < 200)	/* cap the per-request lines of a long serve */
+	now_ms = clock_ms();
+	if (last_tx_ms)
+		dsp_ms += now_ms - last_tx_ms;
+	last_rx_ms = now_ms;
+	if (fastrpc_verbose)
 		printf("rpc: %s <- rsp ctx %llx ret %d (%zu bytes)\n", s->name, (unsigned long long)ctx, ret, n);
 	if (!ret)
 		fetch_outs(s);
@@ -998,9 +1017,10 @@ static const char *st_name[] = { "off", "attach", "remotectl_open", "register", 
 
 void fastrpc_status(char *buf, size_t n)
 {
-	snprintf(buf, n, "root %s %u calls ctx %llx, sensors %s %u calls ctx %llx, %u invokes", st_name[s_root.state],
+	snprintf(buf, n, "root %s %u calls ctx %llx, sensors %s %u calls ctx %llx, %u invokes; "
+		 "waiting on the DSP %llu ms, on us %llu ms", st_name[s_root.state],
 		 s_root.calls, (unsigned long long)s_root.cur_ctx, st_name[s_sns.state], s_sns.calls,
-		 (unsigned long long)s_sns.cur_ctx, seq);
+		 (unsigned long long)s_sns.cur_ctx, seq, (unsigned long long)dsp_ms, (unsigned long long)ours_ms);
 }
 
 void fastrpc_summary(void)

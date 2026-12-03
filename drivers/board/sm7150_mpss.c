@@ -92,6 +92,10 @@ static void ew_if_create(void);
 #define SCM_PAS_INIT_IMAGE      SCM_CALL(2, 1)
 #define SCM_PAS_MEM_SETUP       SCM_CALL(2, 2)
 #define SCM_PAS_AUTH_AND_RESET  SCM_CALL(2, 5)
+
+/* true once TrustZone has started the modem: the audio DSP, which shares its rails and the always-on processor's mailboxes, starts after it (sm7150_adsp.c) */
+volatile bool hakios_mpss_started;
+
 #define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)
 #define SCM_ONE_VALUE           1
 #define SCM_THREE_VALUES        3
@@ -541,6 +545,7 @@ skip_shutdown:
 		return false;
 	}
 	hakios_say("mpss: TRUSTZONE HAS AUTHENTICATED AND STARTED THE MODEM\n");
+	hakios_mpss_started = true;
 	return true;
 }
 
