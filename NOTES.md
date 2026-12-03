@@ -54,7 +54,10 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    own metadata (~145 KB per 1 s commit) is now the largest share; native UFS (ufshc) still hangs.
    Earlier: 938af035 no push at close; 4817985e loader BLOCK_OP_WRITE_FAST + BLOCK_OP_FLUSH.
 3. Widget extensions killed by RunningBoard's watchdog (ns 20, code 0x3e9), ~12-15 a boot: cputop=10 shows most
-   killed ones use little CPU (hang/wait, not spin; phone at ~25% of 8 cores). Next: RunningBoard log over SSH.
+   killed ones use little CPU (hang/wait, not spin; phone at ~25% of 8 cores). Killed in batches (4-5 at one
+   moment), so likely chronod's own task watchdog (ChronoCore "Watchdog expired with running tasks",
+   taskServiceWatchdogTimeoutInSeconds), not one per process; MTLCompilerService ~18% CPU then (guess: renders
+   wait on shader compiles). Next: chronod + RunningBoard log over SSH.
    Idle lock screen: backboardd draws ~10 frames/s with nothing moving; sapd ~5% CPU constantly.
 4. Frame rate 30-45 fps. Measured 2026-12-02: ~12 ms GPU per frame (565 and 700 MHz the same: memory-bound;
    CA's main pass stays in sysmem, render.cpp "texture over colour attachment"). Zero-copy display DONE
