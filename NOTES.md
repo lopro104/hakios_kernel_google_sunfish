@@ -126,7 +126,10 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    memory protection + shutdown OK (3f1a1fba, 2cfa0c18), 4 HFI queues + SYS_INIT OK, firmware
    VIDEO.IR.1.2-00053 (queues in lowdma at IOVA 0x40000000 via hakios_sm7150_smmu_space, a bank of its
    own for SIDs 0x1080/0x60), 5 session OK, 6 H.264 decode BIT-EXACT (10/10 frames' luma CRC = ffmpeg;
-   test clip venus-test.h264 in firmware/image, git-ignored). Next: 7 VT plug-in (reach the driver from the sandboxed decoder: check the profile first).
+   test clip venus-test.h264 in firmware/image, git-ignored). 7 in progress: our plug-in loads as VideoDecoders/ExampleIPB.videodecoder (init bindfs), in videocodecd
+   (iOS 27 decodes there), ranked first; declines for now -> software fallback OK (hakios-vttest, vttest=1).
+   Sandbox confines nothing here. Next: kernel IOUserClient for Venus + decoder in the plug-in.
+   Trap: five-finger exit fired with no one touching (now opt-in touch_exit=1).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
 
 ## Plan
