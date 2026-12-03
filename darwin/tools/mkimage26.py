@@ -99,6 +99,10 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
               'System/Library/Frameworks/QuartzCore.framework/default.metallib')
+# Spotlight's ranking and query models: select-system.py leaves every .mlmodelc out, and without them the home
+# screen's search aborts as soon as results come back (-[L3ModelManager loadModel]: +[NSURL fileURLWithPath:nil],
+# "SpotlightResources could not find file paths parameter QueryUnderstanding"). 75 MB, all languages' bundles.
+KEPT_DIRS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/',)
 LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
@@ -263,7 +267,7 @@ def selection(minimal):
                 rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_DIRS) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))
