@@ -118,7 +118,8 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    the glass); sensor registry regenerated after the soc0 g_platform_* files were added.
 
 ## Plan
-- Phase 1 daily use: items above.
+- Phase 1 daily use: items above. Then faster sensors (item 10: what the sensors PD waits for in its
+  first 25 s; GLINK served during the amp firmware load).
 - Phase 2 boot without a computer: loader + kernel + RAM disk on the phone, flash boot_a once at the end.
 - Phase 3 cellular (SIM, data, calls/SMS via CommCenter), GPS fix, fingerprint (passcode stand-in at most).
 - Phase 4 Apple services: App Store browse -> Apple ID sign-in; FairPlay apps likely impossible; iCloud last.
