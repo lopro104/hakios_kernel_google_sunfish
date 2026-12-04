@@ -102,6 +102,9 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    its known-network load (EmptyKnownNetworks), recovered by "most recently joined". Boot with boot.sh
    "oslog=wifid,securityd" (rc.jobs.ssh oslog --boot -> /private/var/tmp/oslog-boot.txt) until it repeats.
    Suspect: the keychain item of the password not on flash before the reset.
+   12-04: 05:23-05:41 boots (venus=7/vttest=1) never joined: wifid's scanType=1 background scans all empty
+   (38/38), scanType=2 (Settings page open) had networks. 05:49 plain boot joined in 30 s. Not lowdma
+   (efcf62b9: Wi-Fi takes none of it). Next: wifid's unified log on a failing boot, to the console (fastboot).
 
 9. Motion (12-03, hakios26 854e8208): CMMotionManager accel and gyro work (52/47 updates in 5 s). Fixed:
    hakios-sensors now restarts its run (rc.jobs ran it once; run 1 ends early each boot, cause open: DSP
