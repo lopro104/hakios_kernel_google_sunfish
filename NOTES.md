@@ -128,12 +128,11 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    own for SIDs 0x1080/0x60), 5 session OK, 6 H.264 decode BIT-EXACT (10/10 frames' luma CRC = ffmpeg;
    test clip venus-test.h264 in firmware/image, git-ignored). 7 in progress: our plug-in loads as VideoDecoders/ExampleIPB.videodecoder (init bindfs), in videocodecd
    (iOS 27 decodes there), ranked first; declining -> software fallback OK (hakios-vttest, vttest=1).
-   Decoder object done (d54ffeac, d60c57db): H264H8's vtable layout, __ptrauth discriminators; hakios_vdec=grey
-   gives 10 grey frames, "HARDWARE decoder". Pool buffers = Venus NV12 layout (rows 128-aligned, chroma after
-   align32(h) rows), IOSurface-backed: decode straight into them. Sandbox confines nothing here.
-   Next: kernel user client (one session; dec_close on client death; surfaces mapped into the Venus SMMU,
-   cache clean/invalidate; DPB/scratch in wired page memory, not lowdma; no idle polling), then the plug-in
-   feeds it (AVCC -> Annex B, SPS/PPS first; emit once per frame).
+   7 WORKS (7f8881d8, d675c707): venus=7 publishes HakiosVideo (BoardVideo.cpp, one session, clientClose ends it);
+   plug-in feeds Annex B, kernel copies frames into the pool's IOSurfaces, decode order (OUTPUT_ORDER 0x1203005).
+   hakios-vttest: 320x240 = ffmpeg, 1080p High+B 60/60 = software decoder. Kernel time ~7 ms/frame at 1080p.
+   OPEN: VideoToolbox through videocodecd costs 0.13-1.6 s per frame for ANY decoder (software: 0.6 fps even at
+   320x240): a platform bug of ours, likely why Safari video is slow. Next: find it. Then zero-copy, power down when idle.
    Trap: five-finger exit fired with no one touching (now opt-in touch_exit=1).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
 
