@@ -139,8 +139,10 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    YouTube still lags with venus=7 (640x360 session, decode fast): the screen side. metal_fps=1 in backboardd: ~45
    command buffers/s, half late, 15 passes each with a flush+idle wait, 75 us of plug-in CPU per draw (~40% of a
    core); YCbCr shadow copy ~6 ms/frame (CPU, not the cause). Next: per-draw cost / passes. Then zero-copy, idle power.
-   Per draw: host bench 5.1 us (hakios26 bench_test.cpp) vs 69 us on the phone's A76 cores. Suspect: the core reading
-   back from write-combined GPU buffers. Trap: gpu_cached=1 hangs the GPU on submission 2 and the hang report then
+   Per draw: host bench 2-5 us, the phone's A76 with the fake GPU 9-16 us, with its real GPU (write-combined) the
+   same (render_test the_cost_of_a_draw, HAKIOS_METAL_BENCH_GPU=1): not WC. backboardd's 69 us is something else.
+   Next: waitstack=metal (realtime sampler, 74170dea) WHILE a video plays; idle it points at CommandBuffer::finish,
+   its destructor and malloc. Trap: gpu_cached=1 hangs the GPU on submission 2 and the hang report then
    PANICS (data abort far 0x24a8, backboardd's io_connect_method, 12-04 06:42): don't boot it until fixed.
    Trap: five-finger exit fired with no one touching (now opt-in touch_exit=1).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
