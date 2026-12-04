@@ -441,30 +441,40 @@ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" uint64_t
 hakios_lowdma_take(size_t bytes, uint8_t ** virt)
 {
-	static uint64_t base, top;
-	static bool taken;
+	/*
+	 * Taken from by drivers on threads of their own (the window server's flip buffers, the Wi-Fi and video SMMU
+	 * tables, Venus's queues): the top moves by compare-and-swap, so that two at once never get the same memory.
+	 * Every take is said once (a handful a boot), for who has which.
+	 */
+	static volatile uint64_t base, top;
+	static volatile UInt32 ready;
+	uint64_t old, at;
 
-	if (!taken) {
-		uint64_t at = 0;
+	if (OSCompareAndSwap(0, 1, &ready)) {
+		uint64_t from = 0;
 		uint32_t mb = 0;
 
-		taken = true;
-		if (PE_parse_boot_argn("lowdma", &at, sizeof(at)) && PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) && at != 0 &&
-		    mb != 0 && at + ((uint64_t) mb << 20) <= 0x100000000ULL) {
-			base = at;
-			top = at + ((uint64_t) mb << 20);
+		if (PE_parse_boot_argn("lowdma", &from, sizeof(from)) && PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) &&
+		    from != 0 && mb != 0 && from + ((uint64_t) mb << 20) <= 0x100000000ULL) {
+			base = from;
+			top = from + ((uint64_t) mb << 20);
 		}
+		OSCompareAndSwap(1, 2, &ready);
 	}
-	if (top == 0 || bytes > top - base || ((top - bytes) & ~(uint64_t) PAGE_MASK) < base) {
-		return 0;
+	while (ready != 2) {
+		/* (the first caller is reading the boot-args) */
 	}
-	const uint64_t at = (top - bytes) & ~(uint64_t) PAGE_MASK;
+	do {
+		old = top;
+		if (old == 0 || bytes > old - base || ((old - bytes) & ~(uint64_t) PAGE_MASK) < base) {
+			IOLog("lowdma: %zu bytes asked for, %llu KB left: none\n", bytes, old != 0 ? (old - base) >> 10 : 0);
+			return 0;
+		}
+		at = (old - bytes) & ~(uint64_t) PAGE_MASK;
+	} while (!OSCompareAndSwap64(old, at, (volatile UInt64 *) &top));
 	*virt = (uint8_t *) ml_io_map_wcomb((vm_offset_t) at, (vm_size_t) bytes);
-	if (*virt == NULL) {
-		return 0;
-	}
-	top = at;
-	return at;
+	IOLog("lowdma: %zu KB at %#llx (%llu KB left)%s\n", bytes >> 10, at, (at - base) >> 10, *virt == NULL ? ": NOT MAPPED" : "");
+	return *virt != NULL ? at : 0;
 }
 
 unsigned
