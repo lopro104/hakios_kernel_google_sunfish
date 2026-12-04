@@ -127,13 +127,19 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    VIDEO.IR.1.2-00053 (queues in lowdma at IOVA 0x40000000 via hakios_sm7150_smmu_space, a bank of its
    own for SIDs 0x1080/0x60), 5 session OK, 6 H.264 decode BIT-EXACT (10/10 frames' luma CRC = ffmpeg;
    test clip venus-test.h264 in firmware/image, git-ignored). 7 in progress: our plug-in loads as VideoDecoders/ExampleIPB.videodecoder (init bindfs), in videocodecd
-   (iOS 27 decodes there), ranked first; declines for now -> software fallback OK (hakios-vttest, vttest=1).
-   Sandbox confines nothing here. Next: kernel IOUserClient for Venus + decoder in the plug-in.
+   (iOS 27 decodes there), ranked first; declining -> software fallback OK (hakios-vttest, vttest=1).
+   Decoder object done (d54ffeac, d60c57db): H264H8's vtable layout, __ptrauth discriminators; hakios_vdec=grey
+   gives 10 grey frames, "HARDWARE decoder". Pool buffers = Venus NV12 layout (rows 128-aligned, chroma after
+   align32(h) rows), IOSurface-backed: decode straight into them. Sandbox confines nothing here.
+   Next: kernel user client (one session; dec_close on client death; surfaces mapped into the Venus SMMU,
+   cache clean/invalidate; DPB/scratch in wired page memory, not lowdma; no idle polling), then the plug-in
+   feeds it (AVCC -> Annex B, SPS/PPS first; emit once per frame).
    Trap: five-finger exit fired with no one touching (now opt-in touch_exit=1).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
 
 ## Plan
-- Phase 1 daily use: items above. Then faster sensors (item 10: what the sensors PD waits for in its
+- Phase 1 daily use: items above. Battery reading next or near the end (user, 2026-12-04): 3% on one
+  boot, 29% on the next a few minutes later. Then faster sensors (item 10: what the sensors PD waits for in its
   first 25 s; GLINK served during the amp firmware load).
 - Phase 2 boot without a computer: loader + kernel + RAM disk on the phone, flash boot_a once at the end.
 - Phase 3 cellular (SIM, data, calls/SMS via CommCenter), GPS fix, fingerprint (passcode stand-in at most).
