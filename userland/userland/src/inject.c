@@ -2383,6 +2383,7 @@ dc_report(void *unused)
 #include <mach-o/dyld_images.h>
 #include <os/log.h>
 #include <mach-o/loader.h>
+#include <mach-o/dyld.h>
 
 #define DS_SLOTS 256
 static struct {
@@ -2752,6 +2753,42 @@ ws_turn_say(uintptr_t cache, size_t cache_length)
 	ws_turn_samples = 0;
 }
 
+/*
+ * waitstack=metal: a profile of where the window server's threads spend their time inside the Metal plug-in. A running
+ * sample is counted by the innermost frame in HakiosMetal (where the plug-in is, or what it called), its caller in
+ * HakiosMetal, and the pc when that is outside the plug-in (memcpy, malloc, a lock): a few hundred keys, not one per
+ * instruction as waitstack=1's running stacks (whose table overflowed at 512). Said as waitstack=1's lines are, the
+ * frames "?3 LIBPC HakiosMetal+A HakiosMetal+B" (LIBPC ?4 when the pc is in the plug-in; "?3" alone: running elsewhere).
+ */
+static bool ws_metal_on;
+static uintptr_t ws_metal_lo, ws_metal_hi;
+
+static bool
+ws_metal_find(void)
+{
+	if (ws_metal_hi != 0) return true;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *name = _dyld_get_image_name(i);
+		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		const struct load_command *lc;
+
+		if (name == NULL || mh == NULL || strstr(name, "HakiosMetal.bundle/HakiosMetal") == NULL) continue;
+		lc = (const struct load_command *)(mh + 1);
+		for (uint32_t k = 0; k < mh->ncmds; k++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+
+			if (lc->cmd == LC_SEGMENT_64 && strcmp(seg->segname, "__TEXT") == 0) {
+				ws_metal_lo = (uintptr_t)mh;
+				ws_metal_hi = (uintptr_t)mh + seg->vmsize;
+				say("hakios: waitstack=metal: the plug-in %s at %p, %llu KB of text\n", name, (void *)mh,
+				    (unsigned long long)(seg->vmsize >> 10));
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void *
 ws_sampler(void *unused)
 {
@@ -2762,6 +2799,25 @@ ws_sampler(void *unused)
 
 	(void)unused;
 	pthread_setname_np("hakios.waitstack");
+	/*
+	 * waitstack=metal: the sampler on the realtime band. The window server's render thread runs at 54 (fixed) and a
+	 * sampler at 31 then runs only once it has stopped: 22000 samples in 5 s caught it running some 25 times while ps
+	 * gave it 83% of a core (12-04). A time-constraint thread preempts it, as a profiler's interrupt would.
+	 */
+	if (ws_metal_on) {
+		mach_timebase_info_data_t tb;
+		thread_time_constraint_policy_data_t tc;
+
+		mach_timebase_info(&tb);
+		tc.period = (uint32_t)(2000000ull * tb.denom / tb.numer);
+		tc.computation = (uint32_t)(1000000ull * tb.denom / tb.numer);
+		tc.constraint = (uint32_t)(2000000ull * tb.denom / tb.numer);
+		tc.preemptible = 1;
+		if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
+		    THREAD_TIME_CONSTRAINT_POLICY_COUNT) != KERN_SUCCESS) {
+			say("hakios: waitstack=metal: the sampler could not be made realtime: its samples miss the render thread\n");
+		}
+	}
 	for (;;) {
 		thread_act_array_t threads;
 		mach_msg_type_number_t count = 0;
@@ -2769,6 +2825,10 @@ ws_sampler(void *unused)
 
 		usleep(2000);
 		ticks++;
+		/* (looked for here, with no thread stopped: dyld's list is behind its lock, which a stopped thread may hold) */
+		if (ws_metal_on && ws_metal_hi == 0 && ticks % 500 == 1) {
+			(void)ws_metal_find();
+		}
 		if (task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS) {
 			for (mach_msg_type_number_t t = 0; t < count; t++) {
 				thread_basic_info_data_t basic;
@@ -2884,7 +2944,29 @@ ws_sampler(void *unused)
 					thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &en);
 					/* CoreAnimation's threads (waitstack=1): the two innermost frames, a 0, and the outermost ones -- which
 					 * of the run loop's callouts it is in; every other thread its innermost frames */
-					if ((strncmp(ext.pth_name, "com.apple.coreanim", 18) == 0 || threads[t] == ws_main) && n > WS_DEPTH) {
+					uint32_t insn = 0;
+					vm_size_t insn_read = 0;
+					if (ws_metal_on && ws_metal_hi != 0 &&
+					    !(vm_read_overwrite(mach_task_self(), (vm_address_t)(all[0] - 4), 4, (vm_address_t)(uintptr_t)&insn,
+					    &insn_read) == KERN_SUCCESS && insn_read == 4 && insn == 0xd4001001u)) {
+						unsigned m = 0;
+
+						while (m < n && (all[m] < ws_metal_lo || all[m] >= ws_metal_hi)) m++;
+						if (m == n) {
+							/* (running, not in the plug-in: by the 4 KB pages of its pc and lr, which ipsw names) */
+							frames[got++] = 3;
+							frames[got++] = all[0] & ~(uintptr_t)0xfff;
+							frames[got++] = n > 1 ? all[1] & ~(uintptr_t)0xfff : 4;
+						} else {
+							unsigned c = m + 1;
+
+							while (c < n && (all[c] < ws_metal_lo || all[c] >= ws_metal_hi)) c++;
+							frames[got++] = 3;
+							frames[got++] = m == 0 ? 4 : all[0];   /* (4: the pc is in the plug-in itself) */
+							frames[got++] = all[m];
+							frames[got++] = c < n ? all[c] : 4;
+						}
+					} else if ((strncmp(ext.pth_name, "com.apple.coreanim", 18) == 0 || threads[t] == ws_main) && n > WS_DEPTH) {
 						uint32_t before = 0;
 						vm_size_t read = 0;
 						/* in a system call (the instruction before the pc an svc): where it waits; running: anywhere, 2 */
@@ -2991,7 +3073,8 @@ wait_stack_start(const char *arguments)
 {
 	pthread_t thread;
 
-	if (strstr(arguments, "waitstack=1") == NULL) {
+	ws_metal_on = strstr(arguments, "waitstack=metal") != NULL;
+	if (strstr(arguments, "waitstack=1") == NULL && !ws_metal_on) {
 		return;
 	}
 	ws_main = mach_thread_self();   /* (called from the constructor, on the main thread) */
