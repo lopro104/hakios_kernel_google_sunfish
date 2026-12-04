@@ -134,8 +134,11 @@ darwin from block 2097152 (12 GiB, `var_apfs=1`), kept across boots.
    7 WORKS (7f8881d8, d675c707): venus=7 publishes HakiosVideo (BoardVideo.cpp, one session, clientClose ends it);
    plug-in feeds Annex B, kernel copies frames into the pool's IOSurfaces, decode order (OUTPUT_ORDER 0x1203005).
    hakios-vttest: 320x240 = ffmpeg, 1080p High+B 60/60 = software decoder. Kernel time ~7 ms/frame at 1080p.
-   OPEN: VideoToolbox through videocodecd costs 0.13-1.6 s per frame for ANY decoder (software: 0.6 fps even at
-   320x240): a platform bug of ours, likely why Safari video is slow. Next: find it. Then zero-copy, power down when idle.
+   No VT delay (12-04): the slow runs were the first minutes after boot (vttest --boot now waits 120 s) and the
+   test's own CRC (~50 ms a 1080p frame). Settled: 320x240 130 fps, 1080p ~65 fps decoded (605ace33).
+   YouTube still lags with venus=7 (640x360 session, decode fast): the screen side. metal_fps=1 in backboardd: ~45
+   command buffers/s, half late, 15 passes each with a flush+idle wait, 75 us of plug-in CPU per draw (~40% of a
+   core); YCbCr shadow copy ~6 ms/frame (CPU, not the cause). Next: per-draw cost / passes. Then zero-copy, idle power.
    Trap: five-finger exit fired with no one touching (now opt-in touch_exit=1).
    Reference: Yofuness/ios-sunfish venus_core.c (MIT).
 
