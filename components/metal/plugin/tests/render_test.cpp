@@ -15,6 +15,9 @@
 #include <cstring>
 #include <map>
 #include <vector>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
@@ -55,6 +58,12 @@ struct Rig {
         auto f = std::make_unique<FakeGpu>();
         fake = f.get();
         gpu = std::make_unique<Gpu>(std::move(f));
+        std::string why;
+        queue = CommandQueue::make(*gpu, &why);
+    }
+    // the phone's own GPU (its buffers write-combined, as the plug-in's are), for a timing beside the fake's; no fake
+    explicit Rig(std::unique_ptr<Transport> t) : fake(nullptr) {
+        gpu = std::make_unique<Gpu>(std::move(t));
         std::string why;
         queue = CommandQueue::make(*gpu, &why);
     }
@@ -3320,7 +3329,19 @@ TEST(static_groups_leave_each_draw_the_registers_it_has_without_them) {
 // (a profiler preloaded into the test samples only between these: the encoding, not the fake GPU's run of it)
 extern "C" void hakios_bench_mark(int encoding) __attribute__((weak));
 TEST(the_cost_of_a_draw_on_this_machine) {
-    Rig r;
+    // HAKIOS_METAL_BENCH_GPU=1 on the phone: the kernel's GPU in place of the fake (what differs is the buffers' memory)
+    std::unique_ptr<Rig> real;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (getenv("HAKIOS_METAL_BENCH_GPU") != nullptr) {
+        std::string why;
+        std::unique_ptr<Transport> t = openKernelGpu(&why);
+        if (t == nullptr) std::printf("       no kernel GPU: %s\n", why.c_str());
+        else real = std::make_unique<Rig>(std::move(t));
+    }
+#endif
+    Rig fakeRig;
+    Rig& r = real != nullptr ? *real : fakeRig;
+    std::printf("       on the %s\n", real != nullptr ? "kernel's GPU (write-combined buffers)" : "fake GPU (ordinary memory)");
     auto t = target(r, 828, 1792);
     auto tex = target(r, 256, 256, kTextureUsageRead);
     Sampler smp = nearestClamp();
