@@ -619,6 +619,7 @@ static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_sample
 #define HM_IMAGE_ROOT "/hakios"
 #endif
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/hakios-metal-cache"     /* the same, baked into the image (read-only) */
+static BOOL hm_file_switches(void);                  /* metal_files=1: the /private/var/tmp switches looked at */
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
@@ -4827,7 +4828,7 @@ hm_target_samples(NSUInteger asked)
 	}
 	int most = boot;
 	char word[8] = {0};
-	const int fd = open("/private/var/tmp/hakios-max-samples", O_RDONLY);
+	const int fd = !hm_file_switches() ? -1 : open("/private/var/tmp/hakios-max-samples", O_RDONLY);
 	if (fd >= 0) {
 		if (read(fd, word, sizeof(word) - 1) > 0) most = atoi(word);
 		close(fd);
@@ -6825,7 +6826,7 @@ hm_statics_exclude(void)
 	static double lastLook = -1;
 	static int v = 0;
 
-	if (hm_now() - lastLook >= 0.5) {
+	if (hm_file_switches() && hm_now() - lastLook >= 0.5) {
 		FILE *f = fopen("/private/var/tmp/hakios-metal-statics-exclude", "r");
 		int n = 0;
 		lastLook = hm_now();
@@ -6846,7 +6847,7 @@ hm_statics_on(void)
 	static double lastLook = -1;
 	static BOOL file;
 
-	if (hm_now() - lastLook >= 1.0) {
+	if (hm_file_switches() && hm_now() - lastLook >= 1.0) {
 		lastLook = hm_now();
 		file = access("/private/var/tmp/hakios-metal-statics", F_OK) == 0;
 	}
@@ -6867,7 +6868,7 @@ hm_canary_on(void)
 		boot = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_canary=1") != NULL;
 	}
 	if (boot) return YES;
-	if (hm_now() - lastLook >= 1.0) {
+	if (hm_file_switches() && hm_now() - lastLook >= 1.0) {
 		lastLook = hm_now();
 		file = access("/private/var/tmp/hakios-metal-canary", F_OK) == 0;
 	}
@@ -6907,7 +6908,7 @@ hm_depth_limit(void)
 	static double lastLook = -1;
 	static unsigned k;
 
-	if (hm_now() - lastLook >= 1.0) {
+	if (hm_file_switches() && hm_now() - lastLook >= 1.0) {
 		lastLook = hm_now();
 		FILE *f = fopen("/private/var/tmp/hakios-metal-depth", "r");
 		unsigned v = 0;
@@ -6934,7 +6935,7 @@ hm_sched_old(void)
 	static double lastLook = -1;
 	static BOOL file;
 
-	if (hm_now() - lastLook >= 1.0) {
+	if (hm_file_switches() && hm_now() - lastLook >= 1.0) {
 		lastLook = hm_now();
 		file = access("/private/var/tmp/hakios-sched-old", F_OK) == 0;
 	}
@@ -7710,6 +7711,26 @@ hm_fps_draws(void)
 	return on != 0;
 }
 
+/*
+ * boot-arg metal_files=1: the switches read from files in /private/var/tmp (hakios-gmem-off, hakios-metal-statics,
+ * -canary, -depth, -sched-old, -statics-exclude, hakios-max-samples) are looked at, for a bisect on the phone without a
+ * restart. Off otherwise: each look is an open on the data volume from the thread that draws, 10-20 ms there, eight a
+ * second in every process that draws (the window server's render thread caught in fopen, 12-04).
+ */
+static BOOL
+hm_file_switches(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_files=1") != NULL;
+	}
+	return on;
+}
+
 /* boot-arg metal_gmem_off=N: GMEM's refinements off by the bits of N (hakios_metal_cb_set_gmem_off; 8: the choice of GMEM
  * or sysmem by what each costs, hakios_metal_cb_set_gmem_tuned; 16: the hardware's binning, where metal_gmem_binning=1
  * turns it on (hm_binning_on), hakios_metal_cb_set_gmem_binning; 32: every fragment texture the null one, wrong pictures but each draw's time without
@@ -7762,7 +7783,7 @@ hm_gmem_off(void)
 	{
 		static double lastLook = -1;
 		static int fromFile = -1;
-		if (hm_now() - lastLook >= 0.5) {
+		if (hm_file_switches() && hm_now() - lastLook >= 0.5) {
 			lastLook = hm_now();
 			FILE *f = fopen("/private/var/tmp/hakios-gmem-off", "r");
 			int v = -1;
