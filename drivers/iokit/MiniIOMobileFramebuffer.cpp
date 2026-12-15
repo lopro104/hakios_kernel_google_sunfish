@@ -256,6 +256,39 @@ swapQueue(void)
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
+
+/*
+ * The "fps:" line is printed from a thread call, never by the frame that ends the second: printed there, with the display's
+ * lock held, it was itself in that frame's way. LATE: when the frames over 34 ms came (ms of uptime), the first few of the second.
+ */
+#define FPS_LATE_SAID   4
+static struct fps_second {
+	uint64_t start_ms, moving_us;
+	uint32_t frames, moving, longest, late, late2;
+	uint32_t late_at[FPS_LATE_SAID], late_ms[FPS_LATE_SAID];
+} gFpsSaid;
+static LCK_GRP_DECLARE(gFpsLockGroup, "fb-fps");
+static LCK_SPIN_DECLARE(gFpsLock, &gFpsLockGroup);
+static thread_call_t gFpsCall;
+
+static void
+fpsSay(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	struct fps_second f;
+	char at[96] = "";
+	size_t n = 0;
+
+	lck_spin_lock(&gFpsLock);
+	f = gFpsSaid;
+	lck_spin_unlock(&gFpsLock);
+	for (uint32_t i = 0; i < f.late2 && i < FPS_LATE_SAID && n < sizeof(at); i++) {
+		n += scnprintf(at + n, sizeof(at) - n, "%s%u.%03u (%u ms)", i == 0 ? "; late at " : ", ", f.late_at[i] / 1000, f.late_at[i] % 1000, f.late_ms[i]);
+	}
+	IOLog("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34%s\n",
+	    f.start_ms / 1000, f.start_ms % 1000, f.frames, f.moving_us ? (uint32_t) (f.moving * 1000000ull / f.moving_us) : 0,
+	    f.moving_us ? (uint32_t) (f.moving * 10000000ull / f.moving_us % 10) : 0, f.moving, f.moving_us / 1000,
+	    f.longest, f.late, f.late2, at);
+}
 /*
  * Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through,
  * soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). Written into the one buffer the panel is read from,
@@ -602,6 +635,7 @@ public:
 	 * missed at 60 a second) and over 34 (two missed) */
 	uint64_t        fSecStart, fSecMoving;
 	uint32_t        fSecFrames, fSecMovingFrames, fSecLongest, fSecLate, fSecLate2;
+	uint32_t        fSecLateAt[FPS_LATE_SAID], fSecLateMs[FPS_LATE_SAID];     /* (when, and how long after the one before) */
 	/* flipping (gFlip): the buffers, the pipe's and the control path's registers, which buffer is on the panel and which
 	 * is flushed and not yet taken; how many flips, how many of them flushed over one not yet taken */
 	uint8_t *       fFlipVirt[FLIP_BUFFERS];
@@ -2611,14 +2645,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (gFps && (fSecStart == 0 || began - fSecStart >= usToAbs(1000000))) {
 		/* a second over: said when anything moved in it (a still screen draws nothing, which is no frame rate) */
 		if (fSecMovingFrames >= 2) {
-			uint64_t moving_us = micros(fSecMoving), start_ms;
+			uint64_t start_ms;
 
 			absolutetime_to_nanoseconds(fSecStart, &start_ms);
-			start_ms /= NSEC_PER_MSEC;
-			IOLog("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34\n",
-			    start_ms / 1000, start_ms % 1000, fSecFrames, moving_us ? (uint32_t) (fSecMovingFrames * 1000000ull / moving_us) : 0,
-			    moving_us ? (uint32_t) (fSecMovingFrames * 10000000ull / moving_us % 10) : 0, fSecMovingFrames, moving_us / 1000,
-			    fSecLongest, fSecLate, fSecLate2);
+			lck_spin_lock(&gFpsLock);
+			gFpsSaid.start_ms = start_ms / NSEC_PER_MSEC;
+			gFpsSaid.moving_us = micros(fSecMoving);
+			gFpsSaid.frames = fSecFrames;
+			gFpsSaid.moving = fSecMovingFrames;
+			gFpsSaid.longest = fSecLongest;
+			gFpsSaid.late = fSecLate;
+			gFpsSaid.late2 = fSecLate2;
+			memcpy(gFpsSaid.late_at, fSecLateAt, sizeof(gFpsSaid.late_at));
+			memcpy(gFpsSaid.late_ms, fSecLateMs, sizeof(gFpsSaid.late_ms));
+			lck_spin_unlock(&gFpsLock);
+			if (gFpsCall == NULL) {
+				gFpsCall = thread_call_allocate(fpsSay, NULL);
+			}
+			if (gFpsCall != NULL) {
+				thread_call_enter(gFpsCall);
+			}
 		}
 		fSecStart = began;
 		fSecMoving = 0;
@@ -2637,7 +2683,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fSecMovingFrames++;
 			fSecLongest = nanos > fSecLongest ? (uint32_t) nanos : fSecLongest;
 			fSecLate += nanos > 20;
-			fSecLate2 += nanos > 34;
+			if (nanos > 34) {
+				if (fSecLate2 < FPS_LATE_SAID) {
+					uint64_t at;
+
+					absolutetime_to_nanoseconds(began, &at);
+					fSecLateAt[fSecLate2] = (uint32_t) (at / NSEC_PER_MSEC);
+					fSecLateMs[fSecLate2] = (uint32_t) nanos;
+				}
+				fSecLate2++;
+			}
 		}
 	}
 	fLastFrame = began;
