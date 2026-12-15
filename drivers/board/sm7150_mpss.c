@@ -412,6 +412,7 @@ mpss_assign_rmtfs(void)
 #include "ipa_v42_qmi.h"
 
 static uint32_t g_ipa;                          /* boot-arg modem_ipa */
+extern int coachz_baseband_enabled(void);
 static bool g_ipa_clock, g_ipa_fw;
 static uint32_t g_ipa_mem_offset;
 
