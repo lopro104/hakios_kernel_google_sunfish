@@ -141,6 +141,12 @@ static volatile bool g_wlan_crashed;       /* the WLAN protection domain crashed
 static volatile uint32_t g_wlan_thread_running;   /* set by wlan_start_thread (compare-and-swap), so a second start cannot run a second service thread */
 static volatile bool g_wlan_halt;          /* a restart is under way: the service thread must not touch the chip's registers (its rails go off) */
 static char g_last_crash[128];
+/* where the modem's service thread is (a line of this file), and since when: mpss_watch says it when it stands still */
+static volatile uint32_t g_mpss_line;
+static volatile uint64_t g_mpss_beat;
+static char g_first_crash[128], g_newest_crash[128];    /* kept over restarts, unlike g_last_crash */
+static uint32_t g_crashes_said;
+#define MPSS_AT() do { g_mpss_line = __LINE__; g_mpss_beat = mach_absolute_time(); } while (0)
 static bool g_crash_seen;
 static size_t g_events_length;
 static uint32_t g_events_second;
@@ -796,6 +802,9 @@ mpss_start(void)
 	(void)scm("to give up a modem image it may hold", SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_MODEM, 0, 0,
 	    &answer);
 skip_shutdown:
+	/* on with the baseband bridge: with a SIM registered and no IPA driver answering it, the modem's data task waits until
+	 * its watchdog bites ("Task starvation: dcc", 97 s into the modem's life, 2026-12-16) */
+	g_ipa = coachz_baseband_enabled() ? 1 : 0;
 	PE_parse_boot_argn("modem_ipa", &g_ipa, sizeof(g_ipa));
 	/* (once a boot: TrustZone keeps the IPA's firmware running across the modem's restarts) */
 	if (g_ipa != 0 && !g_ipa_fw && (g_ipa_clock || ipa_power())) {
@@ -1163,6 +1172,7 @@ sweet_smem_check_crash(struct smem_partition_header *phdr, uint32_t part_size)
 	if (cmsg && cmsg[0]) {
 		if (strncmp(g_last_crash, cmsg, sizeof(g_last_crash) - 1) != 0) {
 			strncpy(g_last_crash, cmsg, sizeof(g_last_crash) - 1);
+			strlcpy(g_crashes_said++ == 0 ? g_first_crash : g_newest_crash, g_last_crash, sizeof(g_first_crash));
 			static unsigned ncrash;
 
 			hakios_say("SWEET MPSS CRASH: %s\n", cmsg);
@@ -9615,9 +9625,11 @@ mpss_run(void)
 
 					clock_interval_to_deadline(50, NSEC_PER_MSEC, &tick_end);
 					do {
+						MPSS_AT();
 						glink_ring_wait(tick_end);
 						if (g_glink.ready && !g_modem_crashed) {
 							sweet_glink_poll();
+							MPSS_AT();
 							sweet_tftp_pump();
 						}
 					} while (mach_absolute_time() < tick_end);
@@ -9657,6 +9669,7 @@ mpss_run(void)
 					sweet_smp2p_setup_outbound(phdr, part_size);
 				}
 
+				MPSS_AT();
 				/* 2. Inbound SMP2P status (item 435) */
 				sweet_smp2p_poll_inbound(phdr, part_size, tick);
 
@@ -9667,15 +9680,19 @@ mpss_run(void)
 					sweet_glink_poll();
 				}
 
+				MPSS_AT();
 				(void)qrtr_ctl_pump();          /* RESUME_TX / DEL_CLIENT GLINK couldn't take earlier */
+				MPSS_AT();
 				coachz_baseband_poll();         /* the bridge's QMI requests and released clients (baseband=1) */
 
 				/* 4. Check crash log (item 421 in Part 9) */
+				MPSS_AT();
 				if (phdr9) {
 					sweet_smem_check_crash(phdr9, p9_size);
 				}
 
 				/* 5. 1 Hz alive banner */
+				MPSS_AT();
 				if (tick % 20 == 0) {
 					int sec = tick / 20;
 					if (sec <= 30 || sec % 10 == 0) {
@@ -9696,6 +9713,7 @@ mpss_run(void)
 						sweet_dms_send();
 					}
 					if (sec % 30 == 0) {
+						MPSS_AT();
 						coachz_baseband_report((unsigned)sec);
 					}
 					for (unsigned k = 0; k < 4; k++) {
@@ -9749,20 +9767,24 @@ mpss_run(void)
 static void
 mpss_restart_cleanup(void)
 {
+	MPSS_AT();
 	g_wlan_halt = true;
 	for (unsigned t = 0; t < 8000 && g_wlan_thread_running; t += 10) {
 		sleep_ms(10);
 	}
 	/* Linux's q6v5_pas stop (qcom_q6v5_unprepare): the AOP is told the image is off, so the next "on" powers it up again */
+	MPSS_AT();
 	hakios_say("mpss: AOP told the modem's image is off: %s\n",
 	    aop_send("{class: image, res: load_state, name: modem, val: off}") ? "acknowledged" : "NOT acknowledged");
 	/* the DSP's channels to the dead modem cleaned up before the new one runs (glink_ssr, as Linux's SSR notifier does) */
 	{
 		extern bool hakios_adsp_ssr_cleanup_mpss(void);
 
+		MPSS_AT();
 		hakios_say("mpss: the audio DSP told of the restart (glink_ssr): %s\n",
 		    hakios_adsp_ssr_cleanup_mpss() ? "cleaned up" : "NO answer");
 	}
+	MPSS_AT();
 	memset(&g_glink, 0, sizeof(g_glink));
 	g_tftp_ch = NULL;
 	memset(g_rmtfs_callers, 0, sizeof(g_rmtfs_callers));
@@ -9781,6 +9803,7 @@ mpss_restart_cleanup(void)
 		if (g_wlan_thread_running) {
 			ev("EW: service thread still running: rails left on");      /* its next register access would fault with the rails off */
 		} else {
+			MPSS_AT();
 			wlan_rails_cycle();
 		}
 	}
@@ -9862,6 +9885,29 @@ sysctl_mpss_restart SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, sweet_mpss_restart, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_mpss_restart, "I",
     "1: restart the modem as after a crash");
 
+/* Its own thread: says where the service thread stands still (5 s or more), and what the modem crashed of, again every 20 s
+ * while that is so (the loader's log forgets its middle). Nothing in a healthy run. */
+extern volatile uint32_t g_coachz_bb_line;
+static void
+mpss_watch(void *arg, wait_result_t result)
+{
+#pragma unused(arg, result)
+	for (;;) {
+		uint64_t beat = g_mpss_beat, still = 0;
+
+		sleep_ms(5000);
+		if (beat != 0 && g_mpss_beat == beat) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - beat, &still);
+		}
+		if (still != 0 || g_mpss_restarts != 0 || g_modem_crashed) {
+			hakios_say("mpss-watch: at %u s: service thread at line %u (bridge line %u), still for %llu ms; modem restarts %u, crashed now %d; "
+			    "crash texts %u: first \"%s\", newest \"%s\"\n", g_events_second, g_mpss_line, g_coachz_bb_line, still / NSEC_PER_MSEC,
+			    g_mpss_restarts, g_modem_crashed, g_crashes_said, g_first_crash, g_newest_crash);
+			sleep_ms(15000);
+		}
+	}
+}
+
 static void
 mpss_thread(void *arg, wait_result_t result)
 {
@@ -9871,10 +9917,12 @@ mpss_thread(void *arg, wait_result_t result)
 			/* before the modem boots, as ath10k_snoc enables its "qdss" clock before the firmware runs */
 			(void)aop_send("{class: clock, res: qdss, val: 1}");
 		}
+		MPSS_AT();
 		if (!mpss_start()) {
 			hakios_say("mpss: failed to start\n");
 			break;
 		}
+		MPSS_AT();
 		mpss_run();
 		if (g_wlan_probe < 8) {
 			break;
@@ -9972,6 +10020,9 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
 	PE_parse_boot_argn("mpss_dump", &g_ev_dump, sizeof(g_ev_dump));
 	PE_parse_boot_argn("wlannoht", &swu_no_ht, sizeof(swu_no_ht));
+	if (kernel_thread_start_priority(mpss_watch, NULL, SWEET_WLAN_PRI, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
 	if (kernel_thread_start_priority(mpss_thread, NULL, SWEET_WLAN_PRI, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {

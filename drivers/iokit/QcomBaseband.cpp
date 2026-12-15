@@ -1736,23 +1736,32 @@ static void bb_note_unanswered(void)
 }
 
 // On the Wi-Fi thread: QMI requests for the modem, then DEL_CLIENT for released clients.
+extern "C" { volatile uint32_t g_coachz_bb_line; }   // where coachz_baseband_poll is (0: not in it): mpss_watch says it
+#define BB_AT() (g_coachz_bb_line = __LINE__)
 extern "C" void coachz_baseband_poll(void)
 {
   if (!bb_lock || !bb_send) return;
+  BB_AT();
   bb_tx batch[16];
   uint32_t n = 0, released[16], r = 0, port;
   IOLockLock(bb_lock);
+  BB_AT();
   bb_esim_step();
+  BB_AT();
   bb_pdc_step();
+  BB_AT();
   bb_uim_step();
+  BB_AT();
   while (bb_tx_count && n < 16) {
     batch[n++] = bb_txq[bb_tx_head];
     bb_tx_head = (bb_tx_head + 1) % BB_TX;
     bb_tx_count--;
   }
   while (r < 16 && (port = cbq_next_release(&bb_qmux))) released[r++] = port;
+  BB_AT();
   bb_note_unanswered();
   IOLockUnlock(bb_lock);
+  BB_AT();
   // HakiOS: a message the transport can't take now goes back to the front, in order, for the next poll. Dropping it left
   // CommCenter's request unanswered (ATCS_TIMEOUT) and ABM reset the baseband. bb_send: 1 sent, 0 the transport is busy
   // (nothing more this time), -1 that destination is flow-controlled (QRTR RESUME_TX pending): its later messages wait
@@ -1793,7 +1802,9 @@ extern "C" void coachz_baseband_poll(void)
     if (bb_trace_on()) printf("COACHZ qmi: DEL_CLIENT port 0x%x t %u\n", released[i], bb_now_ms());
     if (bb_del_client) bb_del_client(released[i]);
   }
+  BB_AT();
   bb_pdp_poll();
+  g_coachz_bb_line = 0;
 }
 
 extern "C" void coachz_baseband_report(unsigned second)
