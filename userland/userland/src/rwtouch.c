@@ -40,10 +40,16 @@
 
 static int device;
 
+/*
+ * The last finger the window server's side knows (inject.c MAX_FINGERS 10), not the panel's first, 0: with the same
+ * number a tap on the glass during a script lifted the script's finger, and its moves were dropped from then on.
+ */
+#define SCRIPT_FINGER   9
+
 static void
 post(uint32_t type, double x, double y)
 {
-	struct hakios_touch t = { .type = type, .finger = 0, .x = (uint32_t)(x * 65535.0 + 0.5), .y = (uint32_t)(y * 65535.0 + 0.5) };
+	struct hakios_touch t = { .type = type, .finger = SCRIPT_FINGER, .x = (uint32_t)(x * 65535.0 + 0.5), .y = (uint32_t)(y * 65535.0 + 0.5) };
 
 	if (write(device, &t, sizeof(t)) != (ssize_t)sizeof(t)) {
 		perror("rwtouch: write");
