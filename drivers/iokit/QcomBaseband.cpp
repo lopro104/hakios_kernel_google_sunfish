@@ -58,6 +58,7 @@
 #include "coachz_bb_data.h"
 #include "coachz_bb_pdp.h"
 #include "coachz_bb_esim.h"
+#include "coachz_bb_uim.h"
 
 #define BB_FRAME_MAX (64u * 1024u)       // one read or write: a QMUX frame, a SAHARA packet or a READ_DATA answer
 // Frames waiting for ABM, per channel. At boot the 53 clients' registrations and indications arrive faster than ABM reads; with 64 the
@@ -126,6 +127,9 @@ static int bb_esim_slot = -1;
 // selected and holds, asked once over PDC (QMI 0x24) by a client of the bridge's own. NAS 0x73 (IMS preference)
 // is held or answered DEVICE_NOT_READY; Android's RIL selects/activates configs over PDC, ABM never does.
 static int bb_pdc_slot = -1;
+static struct cbu bb_uim;                 // HakiOS: the SIM's state, and its activation when nobody else did it (coachz_bb_uim.h)
+static int bb_uim_slot = -1;              // the bridge's own UIM client for it, taken when first needed
+static uint32_t bb_uim_lines;
 static uint32_t bb_pdc_state;   // 0 not asked, 1 asked, 2 off
 static uint32_t bb_pdc_said;
 static char bb_pdc_lines[40][160];   // kept for the 30 s reports: the probe runs before anyone can read the dmesg ring
@@ -660,6 +664,43 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
     printf("COACHZ baseband: data port: service %u message 0x%x endpoint %u/%u %s %u/%u\n", r.service, (uint32_t)(sdu[3] | sdu[4] << 8),
            f.before_type, f.before_interface, f.inserted ? "added as" : "now", CBD_EP_EMBEDDED, CBD_EP_INTERFACE);
   bb_queue_tx(r.local_port, r.node, r.port, bb_fix, f.len);
+}
+
+// HakiOS: what the modem says of the SIM, a line per change (states only: no ICCID, IMSI or AID).
+static char bb_uim_text[320] = "COACHZ sim: no card status yet";   // the last one, repeated by the 30 s report: the log's ring forgets
+static void bb_uim_say(void)
+{
+  const struct cbu_card &c = bb_uim.card;
+  char (&line)[320] = bb_uim_text;
+  uint32_t n = (uint32_t)snprintf(line, sizeof line, "COACHZ sim: GW sessions 0x%x 0x%x", c.primary, c.secondary);
+  for (uint32_t i = 0; i < c.slots && n < sizeof line; i++)
+    n += (uint32_t)snprintf(line + n, sizeof line - n, "; slot %u card %u error %u, %u apps, SIM type %u state %u PIN1 %u", i + 1,
+                            c.slot[i].card, c.slot[i].error, c.slot[i].apps, c.slot[i].type, c.slot[i].state, c.slot[i].pin1);
+  for (uint32_t i = 0; bb_esim.slots.known && i < bb_esim.slots.count && i < CBE_SLOTS && n < sizeof line; i++)
+    n += (uint32_t)snprintf(line + n, sizeof line - n, "; physical %u present %u eUICC %u logical %u", i + 1, bb_esim.slots.present[i],
+                            bb_esim.slots.is_euicc[i], bb_esim.slots.is_active[i] ? bb_esim.slots.logical_of[i] : 0u);
+  if (bb_uim_lines++ < 40) printf("%s\n", line);
+}
+
+// (bb_lock held) boot-arg baseband_sim=0: only said, never activated
+static void bb_uim_step(void)
+{
+  static int on = -1;
+  if (!bb_uim.since || bb_esim.freeze) return;
+  if (on < 0) {
+    uint32_t value = 1;
+    PE_parse_boot_argn("baseband_sim", &value, sizeof value);
+    on = value != 0;
+  }
+  const struct cbq_server *server = cbq_server_find(&bb_qmux, CBE_SVC_UIM);
+  if (!on || !server || bb_tx_count >= BB_TX) return;
+  uint8_t sdu[64];
+  const uint32_t n = cbu_provision(&bb_uim, bb_now_ms(), bb_uim.tries + 1u, sdu, sizeof sdu);
+  if (!n) return;
+  if (bb_uim_slot < 0 || !bb_qmux.client[bb_uim_slot].used) bb_uim_slot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, CBE_SVC_UIM);
+  if (bb_uim_slot < 0) return;
+  bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_uim_slot, server->node, server->port, sdu, n);
+  printf("COACHZ sim: ready but in no GW session for %u s: made the primary one (try %u)\n", CBU_WAIT_MS / 1000u, bb_uim.tries);
 }
 
 // eSIM control runs on the same QRTR owner as the other QMI traffic (bb_lock held).
@@ -1562,6 +1603,7 @@ extern "C" void coachz_baseband_del_server(uint32_t service, uint32_t node, uint
     bzero(bb_pdc_hw_id, sizeof bb_pdc_hw_id);
   }
   if (service == CBD_SVC_WDS) bzero(bb_pdp_clients, sizeof bb_pdp_clients);
+  if (service == CBE_SVC_UIM) bzero(&bb_uim, sizeof bb_uim);
   IOLockUnlock(bb_lock);
 }
 
@@ -1575,6 +1617,10 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
     bb_trace("int-rx", 0, r.service, r.cid, static_cast<const uint8_t *>(body), size);
     if (bb_pdc_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_pdc_slot) {
       bb_pdc_answer(static_cast<const uint8_t *>(body), size);
+    } else if (bb_uim_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_uim_slot) {
+      const uint8_t *a = static_cast<const uint8_t *>(body);
+      if (cbd_sdu_ok(a, size) && a[0] == CBQ_QMI_RESPONSE && cbd_rd16(a + 3) == CBU_PROVISION)
+        printf("COACHZ sim: activation answered, error %u\n", cbd_error(a, size));
     } else if (bb_esim_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_esim_slot) {
       cbe_answer(&bb_esim, static_cast<const uint8_t *>(body), size, bb_now_ms());
     } else if (cbd_answer(&bb_data, r.service, static_cast<const uint8_t *>(body), size)) bb_data_step();
@@ -1586,6 +1632,7 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
         sdu[0] == CBQ_QMI_INDICATION && cbd_rd16(sdu + 3) == 0x32u) {
       return;
     }
+    if (r.service == CBE_SVC_UIM && cbu_note(&bb_uim, sdu, size, bb_now_ms())) bb_uim_say();
     const uint32_t fixed = cbe_card_status_fix(&bb_esim, r.service,
       static_cast<const uint8_t *>(body), size, bb_fix, sizeof bb_fix);
     if (fixed) {
@@ -1697,6 +1744,7 @@ extern "C" void coachz_baseband_poll(void)
   IOLockLock(bb_lock);
   bb_esim_step();
   bb_pdc_step();
+  bb_uim_step();
   while (bb_tx_count && n < 16) {
     batch[n++] = bb_txq[bb_tx_head];
     bb_tx_head = (bb_tx_head + 1) % BB_TX;
@@ -1799,6 +1847,9 @@ extern "C" void coachz_baseband_report(unsigned second)
              cbh_published[c], ch->opens, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->frames_dropped, ch->count,
              ch->reads_waiting);
   }
+  char sim[sizeof bb_uim_text];
+  memcpy(sim, bb_uim_text, sizeof sim);
+  const uint32_t tries = bb_uim.tries, lines = bb_uim_lines;
   IOLockUnlock(bb_lock);
-  printf("%s\n", per_sub);
+  printf("%s\n%s (%u changes, %u activations)\n", per_sub, sim, lines, tries);
 }
