@@ -119,7 +119,8 @@ static inline int cbq_bind_message(uint32_t service, uint32_t message)
 struct cbq_server { uint32_t service, version, instance, node, port; uint8_t present; };
 struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending; uint32_t bind; uint8_t sub; };
 /* sub: the bind request's first TLV value + 1 (0: not bound). NAS/WMS: 1 = primary, 2 = secondary; DMS: 2 = 1st, 3 = 2nd */
-struct cbq_shared { uint8_t used, channel, service, release_pending; uint16_t next_txn; uint32_t bind; uint8_t sub; };
+struct cbq_shared { uint8_t used, channel, service, release_pending; uint16_t next_txn; uint32_t bind; uint8_t sub;
+                    uint8_t ind_on[0x40]; };   /* NAS Register Indications: the TLVs (0x10..0x3f) a client turned on */
 struct cbq_txn { uint8_t used, shared, slot; uint16_t modem_txn, host_txn, message; uint32_t hash, len, seq; };
 struct cbq_bridge {
     struct cbq_server server[CBQ_MAX_SERVERS];
@@ -255,6 +256,23 @@ static inline uint32_t cbq_body_hash(const uint8_t *p, uint32_t n)
     for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
     return h;
 }
+/*
+ * NAS Register Indications (0x0003) says on or off per indication for the whole modem client, and that one is shared:
+ * a client turning one off would take it from those that turned it on. Once on, it stays on for the shared client.
+ * (hakios-thyme 741c659 does the same.)
+ */
+static inline void cbq_keep_indications(struct cbq_shared *s, uint8_t *sdu, uint32_t n)
+{
+    for (uint32_t at = CBQ_SDU_HDR; at + 3u <= n; ) {
+        const uint32_t type = sdu[at], len = cbq_rd16(sdu + at + 1);
+        if (len > n - at - 3u) return;
+        if (len == 1u && type >= 0x10u && type < sizeof s->ind_on) {
+            if (sdu[at + 3]) s->ind_on[type] = 1;
+            else if (s->ind_on[type]) sdu[at + 3] = 1;
+        }
+        at += 3u + len;
+    }
+}
 static inline uint32_t cbq_share_request(struct cbq_bridge *b, struct cbq_result *r, const uint8_t *sdu, uint8_t *out, uint32_t room)
 {
     const uint32_t slot = r->local_port - CBQ_PORT_BASE;
@@ -294,6 +312,7 @@ static inline uint32_t cbq_share_request(struct cbq_bridge *b, struct cbq_result
     if (joined) return CBQ_JOINED;
     for (uint32_t i = 0; i < r->len; i++) out[i] = sdu[i];
     cbq_wr16(out + 1, s->next_txn);
+    if (c->service == 3u && message == 0x0003u) cbq_keep_indications(s, out, r->len);
     r->local_port = CBQ_SHARED_BASE + (uint32_t)(s - b->shared);
     return r->len;
 }
