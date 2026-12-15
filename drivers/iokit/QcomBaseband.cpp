@@ -229,6 +229,12 @@ static uint32_t bb_txn_ms[CBQ_TXNS];
 // Counted always (cheap), printed only in the 30 s report: does the modem answer the second SIM slot's clients?
 static uint32_t bb_sh_sent[CBQ_SHARED], bb_sh_answered[CBQ_SHARED], bb_sh_silent[CBQ_SHARED];
 static uint8_t bb_txn_counted[CBQ_TXNS];
+// HakiOS: a request the modem leaves unanswered is answered by the bridge, QMI_ERR_INTERNAL, after this long (boot-arg
+// baseband_answer_ms, 0: never): CommCenter waits about 10 s, takes silence for a dead modem (ATCS timeout) and has ABM reset it,
+// Wi-Fi with it. An error it handles like any the modem gives. As hakios-thyme's umi_bb_pending.h (MIT, the HakiOS authors).
+#define BB_ANSWER_MS 8000u
+static uint32_t bb_answer_ms = BB_ANSWER_MS, bb_answered_here;
+static struct { uint16_t message; uint8_t service, sub; uint32_t count; } bb_here[12];   // which ones, for the 30 s report
 static uint8_t bb_txn_said[CBQ_TXNS];
 static bool bb_trace_on()
 {
@@ -1639,6 +1645,11 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
 static void bb_note_unanswered(void)
 {
   static uint32_t last;
+  static bool read;
+  if (!read) {
+    read = true;
+    PE_parse_boot_argn("baseband_answer_ms", &bb_answer_ms, sizeof bb_answer_ms);
+  }
   const uint32_t now = bb_now_ms();
   if (now - last < 1000u) return;
   last = now;
@@ -1647,6 +1658,22 @@ static void bb_note_unanswered(void)
     if (t->used && !bb_txn_counted[i] && now - bb_txn_ms[i] >= 5000u) {
       bb_txn_counted[i] = 1;
       bb_sh_silent[t->shared % CBQ_SHARED]++;
+    }
+  }
+  for (uint32_t i = 0; bb_answer_ms != 0 && i < CBQ_TXNS; i++) {
+    struct cbq_txn *t = &bb_qmux.txn[i];
+    if (!t->used || now - bb_txn_ms[i] < bb_answer_ms) continue;
+    t->used = 0;   // (a late answer finds no request and goes nowhere: CommCenter never sees two)
+    const struct cbq_client *c = &bb_qmux.client[t->slot % CBQ_MAX_CLIENTS];
+    if (!c->used || c->channel >= CBQ_CHANNELS) continue;
+    const uint32_t size = cbq_private_message(CBQ_QMI_RESPONSE, t->host_txn, t->message, c->service, c->cid, CBE_ERR_INTERNAL, nullptr, 0, bb_out, sizeof bb_out);
+    if (!size) continue;
+    bb_push(c->channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, size);
+    bb_answered_here++;
+    for (auto &h : bb_here) {
+      if (h.count && (h.message != t->message || h.service != c->service || h.sub != c->sub)) continue;
+      h.message = t->message; h.service = c->service; h.sub = c->sub; h.count++;
+      break;
     }
   }
   if (bb_trace_on()) {
@@ -1746,7 +1773,7 @@ extern "C" void coachz_baseband_report(unsigned second)
   printf("COACHZ qmi: %u s: %u trace lines, %u held back by the budget\n", second, bb_trace_lines, bb_trace_held);
   // per service and binding (summed over the shared clients): sent/answered/silent 5 s+; ONE line, printed after the
   // lock is let go (this runs on the modem's thread: 16 lines here under bb_lock made ABM reset the modem ~18x in 7 min)
-  char per_sub[320];
+  char per_sub[512];
   uint32_t used = (uint32_t)snprintf(per_sub, sizeof per_sub, "COACHZ qmi: %u s: per binding sent/answered/silent:", second);
   for (uint32_t svc = 2; svc <= 5 && used < sizeof per_sub; svc++) {
     for (uint32_t sub = 0; sub < 4 && used < sizeof per_sub; sub++) {
@@ -1760,6 +1787,11 @@ extern "C" void coachz_baseband_report(unsigned second)
                                    sub == 0 ? "-unbound" : sub == 1 ? "-b0" : sub == 2 ? "-b1" : "-b2", sent, answered, silent);
     }
   }
+  // (and what the bridge answered itself, the modem silent: service:message/binding xTIMES)
+  if (used < sizeof per_sub) used += (uint32_t)snprintf(per_sub + used, sizeof per_sub - used, "; answered here %u:", bb_answered_here);
+  for (const auto &h : bb_here)
+    if (h.count && used < sizeof per_sub)
+      used += (uint32_t)snprintf(per_sub + used, sizeof per_sub - used, " %x:%x/%u x%u", h.service, h.message, h.sub, h.count);
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) {
     const bb_channel *ch = &bb_ch[c];
     if (ch->opens)
