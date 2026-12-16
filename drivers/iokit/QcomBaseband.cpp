@@ -50,6 +50,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>                // HakiOS: PE_parse_boot_argn
+#include <sys/sysctl.h>
 
 #include "coachz_bb_qmux.h"
 #include "coachz_bb_sahara.h"
@@ -615,6 +616,13 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
     printf("COACHZ pdp: WDS type %u message 0x%x txn %u mux %u family %u active %u error %u address-fields %u\n",
       sdu[0], cbd_rd16(sdu + 3), cbd_rd16(sdu + 1), c.mux, c.family, c.active,
       sdu[0] == 2 ? cbd_error(sdu, n) : 0, c.settings);
+  if (sdu[0] == 0 && cbd_rd16(sdu + 3) == CBP_START) {   // which fields iOS sends, never what is in them (the APN, a login)
+    char fields[160] = "";
+    uint32_t o = 0;
+    for (uint32_t at = 7u, end = 7u + cbd_rd16(sdu + 5); at < end && o + 10u < sizeof fields; at += 3u + cbd_rd16(sdu + at + 1))
+      o += (uint32_t)snprintf(fields + o, sizeof fields - o, " %02x:%u", sdu[at], cbd_rd16(sdu + at + 1));
+    printf("COACHZ pdp: start asked, fields (type:length)%s\n", fields);
+  }
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     // libqmi WDS 0x20 responses and 0x22 indications use the same call-end TLVs.
@@ -631,10 +639,67 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
 
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
 
+// kern.baseband_start, tests of iOS's START_NETWORK on this modem: 1 leave out 0x3e (the APN types), 2 the call type 0x35,
+// 4 name the IP family (0x19, as the client set it), 8 leave out the profile 0x31 (the modem's default one is used then)
+static int bb_start_try;
+SYSCTL_INT(_kern, OID_AUTO, baseband_start, CTLFLAG_RW | CTLFLAG_LOCKED, &bb_start_try, 0, "fields of the data session request");
+static uint8_t bb_start_sdu[512];
+static uint32_t bb_start_fix(const struct cbq_result &r, const uint8_t *sdu)
+{
+  if (!bb_start_try || r.service != CBD_SVC_WDS || sdu[0] != 0 || r.len + 4u > sizeof bb_start_sdu || !cbd_sdu_ok(sdu, r.len) ||
+      cbd_rd16(sdu + 3) != CBP_START) return 0;
+  uint32_t w = 7;
+  memcpy(bb_start_sdu, sdu, 7);
+  if (bb_start_try & 4) {
+    const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    const uint8_t family = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].family == 6 ? 6 : 4;
+    w += cbd_tlv(bb_start_sdu + w, sizeof bb_start_sdu - w, 0x19, &family, 1);
+  }
+  for (uint32_t at = 7u, end = 7u + cbd_rd16(sdu + 5); at < end; at += 3u + cbd_rd16(sdu + at + 1)) {
+    const uint8_t t = sdu[at];
+    if ((t == 0x3e && (bb_start_try & 1)) || (t == 0x35 && (bb_start_try & 2)) || (t == 0x19 && (bb_start_try & 4)) ||
+        (t == 0x31 && (bb_start_try & 8))) continue;
+    w += cbd_tlv(bb_start_sdu + w, sizeof bb_start_sdu - w, t, sdu + at + 3, cbd_rd16(sdu + at + 1));
+  }
+  cbd_wr16(bb_start_sdu + 5, w - 7u);
+  printf("COACHZ pdp: start sent as %u bytes (baseband_start %d)\n", w, bb_start_try);
+  return w;
+}
+
+// What a data format request or its answer says: numbers of the data path, nothing of the user's
+static void bb_format_note(uint32_t service, const uint8_t *sdu, uint32_t n)
+{
+  static unsigned said;
+  if (service != CBD_SVC_WDA || !cbd_sdu_ok(sdu, n) || cbd_rd16(sdu + 3) != CBD_WDA_SET_DATA_FORMAT || said++ >= 16) return;
+  char t[240] = "";
+  uint32_t o = 0;
+  for (uint32_t at = 7u, end = 7u + cbd_rd16(sdu + 5); at < end && o + 24u < sizeof t; at += 3u + cbd_rd16(sdu + at + 1)) {
+    const uint32_t l = cbd_rd16(sdu + at + 1);
+    o += (uint32_t)snprintf(t + o, sizeof t - o, " %02x=%x", sdu[at], l >= 4u ? cbd_rd32(sdu + at + 3) : l ? sdu[at + 3] : 0u);
+  }
+  printf("COACHZ wda: format %s:%s\n", sdu[0] == 2 ? "answered" : "asked", t);
+}
+
 // A request for the modem, with the data port named as this modem has it.
 static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
 {
   if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, r.len);
+  bb_format_note(r.service, sdu, r.len);
+  if (const uint32_t n = bb_start_fix(r, sdu)) {
+    bb_queue_tx(r.local_port, r.node, r.port, bb_start_sdu, n);
+    return;
+  }
+  // The data format is the data path's (the IPA endpoints are programmed for it), set by bb_data_step and not iOS's to choose.
+  // CommCenter asks for QMAPv5 (9) at every start, as Apple's modems have it. This modem says success to that and turns QMAP off
+  // (12=0 13=0 in its answer), and then never answers START_NETWORK. So iOS's request goes out with the format we run.
+  if (r.service == CBD_SVC_WDA && cbd_sdu_ok(sdu, r.len) && sdu[0] == 0 && cbd_rd16(sdu + 3) == CBD_WDA_SET_DATA_FORMAT) {
+    const uint32_t dap = bb_data.step == CBD_DONE && !bb_data.wda_error ? bb_data.dl_dap : cbd_daps[0];
+    const uint32_t n = cbd_wda_set(bb_start_sdu, sizeof bb_start_sdu, cbd_rd16(sdu + 1), dap);
+    if (n) {
+      bb_queue_tx(r.local_port, r.node, r.port, bb_start_sdu, n);
+      return;
+    }
+  }
   bb_sim_request(r, sdu);
   if (r.service == CBE_SVC_UIM && bb_esim.route_failed) {
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, CBE_ERR_INTERNAL, nullptr, 0, bb_out, sizeof bb_out);
@@ -1626,6 +1691,7 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
     } else if (cbd_answer(&bb_data, r.service, static_cast<const uint8_t *>(body), size)) bb_data_step();
   } else if (r.kind == CBQ_TO_HOST) {
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
+    bb_format_note(r.service, static_cast<const uint8_t *>(body), size);
     // A temporary eUICC card-status indication is not the restored logical SIM.
     const uint8_t *sdu = static_cast<const uint8_t *>(body);
     if (bb_esim.freeze && r.service == CBE_SVC_UIM && size >= 7 &&
@@ -1820,9 +1886,9 @@ extern "C" void coachz_baseband_report(unsigned second)
   uint32_t clients = 0, servers = 0;
   for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) clients += bb_qmux.client[i].used;
   for (uint32_t i = 0; i < CBQ_MAX_SERVERS; i++) servers += bb_qmux.server[i].present;
-  printf("COACHZ baseband: %u s: %u QMI services, %u clients, dropped %u/%u, %u waits for the modem; sahara state %u, %u executes, %u requests; board calls %u (%u unsupported); data port step %u, %u endpoints named, %u activations\n",
+  printf("COACHZ baseband: %u s: %u QMI services, %u clients, dropped %u/%u, %u waits for the modem; sahara state %u, %u executes, %u requests; board calls %u (%u unsupported); data port step %u (DPM %u error 0x%x, WDA error 0x%x, downlink %d), %u endpoints named, %u activations\n",
          second, servers, clients, bb_qmux.dropped, bb_tx_dropped, bb_tx_waits, bb_sahara.state, bb_sahara.executes, bb_sahara.requests, bb_control.calls, bb_control.unsupported,
-         bb_data.step, bb_endpoint_fixes, bb_activations);
+         bb_data.step, bb_data.has_dpm, bb_data.dpm_error, bb_data.wda_error, (int)bb_data.dl_dap, bb_endpoint_fixes, bb_activations);
   if (bb_pdc_mode) {   // baseband_pdc: the same summary in the loader's log (a modem restart takes Wi-Fi, so dmesg can't be read)
     char line[200];
     snprintf(line, sizeof line, "COACHZ baseband: %u s: %u services, %u clients, sahara state %u, data port step %u, pdc %u\n",

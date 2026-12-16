@@ -178,6 +178,29 @@ static inline const uint8_t *ci_find(const struct ci_msg *m, uint8_t type, uint1
     }
     return NULL;
 }
+/*
+ * The answer to INSTALL_FILTER_RULE (0x23): success, and the ids of the rules asked for (TLV 0x11: a count and the ids), as
+ * Android's ipa3_handle_install_filter_rule_req gives them. The rules come in TLV 0x15: a count and as many
+ * ipa_filter_spec_ex_type_v01 of 173 bytes on the wire (ip type 4, rule 150, action 4, route index 1 + 4, mux id 1 + 4, rule id 4,
+ * hashable 1). *rules: how many; 0 when the message has none, or not of this shape: success alone.
+ */
+#define CI_FILTER_RULE 173u
+#define CI_FILTER_RULE_ID 168u
+#define CI_FILTER_RULES 64u
+static inline size_t ci_filter_rule_rsp(uint8_t *out, size_t room, const struct ci_msg *m, unsigned *rules)
+{
+    struct ci_buf b = { out, room, 0, 0 };
+    uint16_t l = 0;
+    const uint8_t *v = ci_find(m, 0x15, &l);
+    *rules = v && l && v[0] <= CI_FILTER_RULES && l == 1u + v[0] * CI_FILTER_RULE ? v[0] : 0;
+    ci_header(&b, CI_QMI_RESPONSE, m->txn, m->id);
+    ci_u8(&b, 0x02); ci_u16(&b, 4); ci_u16(&b, 0); ci_u16(&b, 0);
+    if (*rules) {
+        ci_u8(&b, 0x11); ci_u16(&b, (uint16_t)(1u + 4u * *rules)); ci_u8(&b, (uint8_t)*rules);
+        for (unsigned i = 0; i < *rules; i++) ci_put(&b, v + 1 + i * CI_FILTER_RULE + CI_FILTER_RULE_ID, 4);
+    }
+    return ci_finish(&b);
+}
 static inline uint32_t ci_le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 /* qmi_response_type_v01: 0 when TLV 0x02 says result 0 */
 static inline int ci_result(const struct ci_msg *m, uint16_t *error)

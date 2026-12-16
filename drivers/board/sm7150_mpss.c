@@ -9476,11 +9476,12 @@ ipa_qmi(bool client, uint32_t node, uint32_t port, const uint8_t *p, uint32_t le
 			ci_on_init_driver_success(&g_ipa_hs);
 		}
 	} else {
-		uint8_t rsp[32];
+		static uint8_t rsp[32 + 4 * CI_FILTER_RULES];
+		unsigned rules = 0;
 		size_t n;
 		/* (and what else the modem asks the AP's server after the handshake, answered success as Android's
-		 * ipa_qmi_service.c does: 0x23 INSTALL_FILTER_RULE -- its uplink rules, for tethering, which is not here; the
-		 * optional rule-id echo left out --, 0x24 FILTER_INSTALLED_NOTIF, 0x27 IPA_CONFIG) */
+		 * ipa_qmi_service.c does: 0x23 INSTALL_FILTER_RULE -- its uplink rules, for tethering, which is not here; their
+		 * ids are echoed --, 0x24 FILTER_INSTALLED_NOTIF, 0x27 IPA_CONFIG) */
 		bool known = m.type == CI_QMI_REQUEST && (m.id == CI_INDICATION_REGISTER || m.id == CI_DRIVER_INIT_COMPLETE ||
 		    m.id == 0x23 || m.id == 0x24 || m.id == 0x27);
 
@@ -9491,7 +9492,15 @@ ipa_qmi(bool client, uint32_t node, uint32_t port, const uint8_t *p, uint32_t le
 		g_ipa_peer_node = node;
 		g_ipa_peer_port = port;
 		g_ipa_peer_known = true;
-		n = ci_success_rsp(rsp, sizeof(rsp), m.txn, m.id);
+		if (m.id == 0x23) {
+			uint16_t l = 0;
+
+			n = ci_filter_rule_rsp(rsp, sizeof(rsp), &m, &rules);
+			(void)ci_find(&m, 0x15, &l);
+			hakios_say("mpss: ipa: %u filter rules (%u bytes), their ids answered\n", rules, l);
+		} else {
+			n = ci_success_rsp(rsp, sizeof(rsp), m.txn, m.id);
+		}
 		if (n == 0 || !tftp_send_to(node, port, IPA_HOST_PORT, rsp, n)) {
 			hakios_say("mpss: ipa: the answer to %#x NOT sent\n", m.id);
 			return;
