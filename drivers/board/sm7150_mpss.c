@@ -153,6 +153,7 @@ static uint32_t g_events_second;
 
 static uint32_t g_ev_dump;       /* boot-arg mpss_dump=N: the event ring every N seconds */
 static uint32_t g_ev_log;        /* boot-arg mpss_log=1: every event in the kernel's log as well */
+static uint32_t g_wifi_nss = 2;  /* boot-arg wifi_nss: spatial streams at most (the chip's and the AP's number count too) */
 static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps: the station's power save 0 off, 1 on 2.4 GHz only, 2 on 5 GHz too */
 
 static void
@@ -5720,9 +5721,36 @@ jn_mode_name(uint32_t m)
 	}
 }
 
-/* highest 1-stream PHY rate of the negotiated mode (short GI), Mbit/s */
+/* the streams we can use, and those used with this AP (its association response or beacon says how many it receives) */
+static unsigned
+jn_our_nss(void)
+{
+	return g_wifi_nss >= 2 && g_fw_chains >= 2 ? 2 : 1;
+}
+
+static unsigned
+jn_nss(void)
+{
+	const struct swu_ap_caps *v = (jn.ar.caps.vht || !jn.bcaps.vht) ? &jn.ar.caps : &jn.bcaps;
+	const struct swu_ap_caps *h = jn.ar.caps.ht ? &jn.ar.caps : &jn.bcaps;
+
+	if (jn_our_nss() < 2 || !jn.ar.ht) {
+		return 1;
+	}
+	return (jn.plan.vht && v->vht) ? (((v->vht_rx_map >> 2) & 3u) != 3 ? 2 : 1) : (h->ht && h->ht_mcs[1] != 0 ? 2 : 1);
+}
+
+static unsigned jn_phy_rate1(void);
+
+/* highest PHY rate of the negotiated mode (short GI), Mbit/s */
 static unsigned
 jn_phy_rate(void)
+{
+	return jn_phy_rate1() * jn_nss();
+}
+
+static unsigned
+jn_phy_rate1(void)
 {
 	unsigned m = 0;      /* VHT: highest MCS the AP takes at 1 stream: 7, 8 or 9 */
 
@@ -5777,7 +5805,8 @@ static bool
 jn_peer_assoc(void)
 {
 	static const uint8_t ours[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
-	uint8_t ht_rates[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	uint8_t ht_rates[16] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	const unsigned nss = jn_nss();
 	uint8_t legacy[16], c[8 + 76 + 4 + 16 + 4 + 16 + 4 + 16];
 	unsigned nl = 0, n_ht = 0;
 	bool g5 = jn.mhz > 4900;
@@ -5852,11 +5881,11 @@ jn_peer_assoc(void)
 		for (unsigned i = 0; i < 8; i++) {
 			ht_rates[i] = (uint8_t)i;
 		}
-		if (hc->ht && (hc->ht_mcs[0] & 0xff) != 0) {
+		if (hc->ht && hc->ht_mcs[0] != 0) {
 			unsigned k = 0;
 
-			for (unsigned i = 0; i < 8; i++) {
-				if (hc->ht_mcs[0] & (1u << i)) {
+			for (unsigned i = 0; i < 8 * nss; i++) {
+				if (hc->ht_mcs[i / 8] & (1u << (i % 8))) {
 					ht_rates[k++] = (uint8_t)i;
 				}
 			}
@@ -5865,7 +5894,7 @@ jn_peer_assoc(void)
 	}
 	a[6] = jn.ar.cap;
 	a[7] = 1;
-	a[12] = 1;                                              /* nss */
+	a[12] = nss;
 	if (jn.ar.ht) {
 		a[14] = jn.plan.mode;                           /* MODE_11NA_HT20 (4) ... MODE_11AC_VHT80 (10): the same as the channel's */
 	} else {
@@ -5890,8 +5919,8 @@ jn_peer_assoc(void)
 		wp_tlv(c, &n, 17, NULL, 0);
 	}
 	wp_tlv(c, &n, 102, vht, 16);
-	hakios_say("wifi: %u MHz, %s, %u MHz wide, WMM %u, AP HT %u VHT %u, at most %u Mbit/s, beacon %u dtim %u, chains %u\n", jn.mhz, jn_mode_name(a[14]), jn.plan.bw,
-	    jn.ar.wmm, hc->ht, pc->vht, jn_phy_rate(), wp.bss[jn.bss].bint, jn.dtim, g_fw_chains);
+	hakios_say("wifi: %u MHz, %s, %u MHz wide, WMM %u, AP HT %u VHT %u, at most %u Mbit/s, beacon %u dtim %u, streams %u of %u\n", jn.mhz, jn_mode_name(a[14]), jn.plan.bw,
+	    jn.ar.wmm, hc->ht, pc->vht, jn_phy_rate(), wp.bss[jn.bss].bint, jn.dtim, nss, g_fw_chains);
 	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u (%s), %u legacy, %u HT rates, %u VHT MCS (rx map %#x tx map %#x), max mpdu %u, max PHY rate %u Mbit/s",
 	    jn.aid, a[5], a[6], a[14], jn_mode_name(a[14]), nl, n_ht, n_vht, vht[1], vht[3], a[9], jn_phy_rate());
 	return wp_wmi("peer assoc", c, n);
@@ -6277,22 +6306,22 @@ jn_join(void)
 		as.ap_ies_len = wp.bss[jn.bss].ie_len;
 		as.rsn_ie = rsn;
 		as.rsn_ie_len = rl;
+		as.nss = (uint8_t)jn_our_nss();
 		if (jn.plan.bw >= 40) {
 			as.ht_cap_info = 0x012d | 0x0002 | 0x0040;      /* + 40 MHz channel width, short GI 40 */
 		}
 		if (jn.plan.vht) {
 			static uint8_t vie[14];
-			uint32_t vc = g_fw_vht_cap & (0x3u | 0x10u | 0x20u | 0x100u | (7u << 23));      /* the firmware's: MPDU length, LDPC, SGI80, rx STBC 1, A-MPDU exponent (one chain: no tx STBC, no beamforming) */
+			uint32_t vc = g_fw_vht_cap & (0x3u | 0x10u | 0x20u | 0x100u | (7u << 23));      /* the firmware's: MPDU length, LDPC, SGI80, rx STBC 1, A-MPDU exponent (no tx STBC, no beamforming) */
 
 			if (g_fw_vht_cap == 0) {
 				vc = 0x2u | 0x10u | 0x20u | 0x100u | (7u << 23);
 			}
 			vie[0] = 191; vie[1] = 12;
 			memcpy(vie + 2, &vc, 4);
-			vie[6] = 0xfe; vie[7] = 0xff;           /* rx MCS map: 1 stream MCS 0-9, the rest none */
-			vie[8] = 0xb1; vie[9] = 0x01;           /* rx highest 433 */
-			vie[10] = 0xfe; vie[11] = 0xff;         /* tx MCS map */
-			vie[12] = 0xb1; vie[13] = 0x01;
+			vie[6] = jn_our_nss() == 2 ? 0xfa : 0xfe; vie[7] = 0xff;        /* rx MCS map: MCS 0-9 on our streams, the rest none */
+			vie[8] = jn_our_nss() == 2 ? 0x63 : 0xb1; vie[9] = jn_our_nss() == 2 ? 0x03 : 0x01;     /* rx highest 867 / 433 */
+			memcpy(vie + 10, vie + 6, 4);           /* tx the same */
 			as.vht_ie = vie;
 			as.vht_ie_len = sizeof(vie);
 		}
@@ -6318,6 +6347,7 @@ jn_join(void)
 	swu_wpa_start(&jn.wpa, &jn_ops, NULL, jn.pmk, jn.bssid, wp_mac, jn.sta_rsn, jn.sta_rsn_len);
 	if (!jn_vdev_param(0x0d, jn.dtim, "dtim period") ||
 	    !jn_vdev_param(0x14, 1, "feature wmm") ||
+	    !jn_vdev_param(0x22, jn_nss(), "spatial streams") ||
 	    !jn_vdev_wmm_params() ||
 	    !jn_peer_assoc()) {
 		return false;
@@ -6939,7 +6969,7 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		break;
 	case 8:                                                 /* RATE: in req_val, Mbit/s */
 		if (!set) {
-			rq->req_val = up ? jn_phy_rate() : 0;           /* the negotiated mode's top rate (1 stream, short GI) */
+			rq->req_val = up ? jn_phy_rate() : 0;           /* the negotiated mode's top rate (short GI) */
 			err = 0;
 		}
 		break;
@@ -10351,6 +10381,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlanprobe", &g_wlan_probe, sizeof(g_wlan_probe));
 	PE_parse_boot_argn("mpss_log", &g_ev_log, sizeof(g_ev_log));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
+	PE_parse_boot_argn("wifi_nss", &g_wifi_nss, sizeof(g_wifi_nss));
 	/* HakiOS: with the baseband bridge CommCenter sets the operating mode (online, airplane mode's LPM): not this file. */
 	if (!PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm)) && coachz_baseband_enabled()) {
 		g_modem_lpm = 0;

@@ -13,6 +13,7 @@ struct swu_assoc {
 	size_t ap_ies_len;
 	const uint8_t *rsn_ie;
 	size_t rsn_ie_len;
+	uint8_t nss;                    /* spatial streams we receive: 2, else 1 */
 	uint16_t ht_cap_info;           /* our HT capabilities (0: the 20 MHz default) */
 	const uint8_t *vht_ie;          /* our VHT capabilities element, complete with id and length (NULL: none) */
 	size_t vht_ie_len;
