@@ -82,6 +82,8 @@ enum {
 #define SWAP_LAYERS_CLEARED     0x108
 #define SWAP26_SIZE             0x588                   /* Darwin 26's request ... */
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
+#define SWAP273_SIZE            0x830                   /* iOS 27.3's request (27.2's has 0x6e0 bytes) ... */
+#define SWAP273_SHIFT           0x88                    /* ... with them 0x40 further on again */
 #define SWAP_LAYERS             4
 
 #define kFBNotifyVSync          5
@@ -3359,11 +3361,13 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			 * Darwin 26's request (0x588 bytes) is Darwin 16.5's with 0x48 bytes more ahead of the swap's own
 			 * fields: the ID, the layers' surfaces, source rectangles, flags, destination rectangles and the
 			 * masks of the layers set and cleared all sit 0x48 further on (kern_SwapBegin/SwapSetLayer in
-			 * IOMobileFramebuffer.framework). Seen from there it is the old one.
+			 * IOMobileFramebuffer.framework). Seen from there it is the old one. In iOS 27.3's (0x830 bytes) they
+			 * sit 0x88 further on: read at 0x48, no swap had a layer and the panel kept the loader's text.
 			 */
 			uint8_t old[SWAP_SIZE];
 
-			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
+			memcpy(old, (const uint8_t *) args->structureInput +
+			    (args->structureInputSize >= SWAP273_SIZE ? SWAP273_SHIFT : SWAP26_SHIFT), SWAP_SIZE);
 			fOwner->present(old);
 			return kIOReturnSuccess;
 		}
