@@ -3,7 +3,7 @@
 phone's ARMv8.2 cores: every arm64e Mach-O goes through pacstrip, the dyld shared cache is the one
 pacstrip rewrote (darwin26/dyld-strip).
 
-usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
+usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune | --full] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
                                                               repository; darwin/tools/unpack.sh)
 
   --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
@@ -116,12 +116,10 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
-# --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
-# nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
-# replayer)
+# --metal: the Metal libraries that stay out all the same, machine learning's and the GPU tools' that nothing on the
+# screen draws with (GESS's MLX, Espresso, the GPU trace replayer). MPS's neural network and NDArray kernels (113 MB) are
+# in: Vision runs its networks on them, and without them MPS aborts the application (Messages' Create New Contact).
 METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
-                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/',
-                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
 # --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
@@ -206,6 +204,14 @@ def trim_loctable(src, dst):
 
 
 PRUNE = False
+# --full: everything Apple's system has, all languages too (about 17 GB): what was left out as big or not needed here was
+# again and again what some program stops without (MPS's kernels, the message categorization model, Spotlight's, the safety
+# alerts' bundle, the placeholders). Left out is only what is known to do harm, each with its reason:
+#   Setup.app: the Setup Assistant would take the phone over, and it cannot be finished without Apple's activation
+# (and, as in every image, what belongs to the data volume, and Apple's launchd job lists: ours are in their place).
+# It needs a system part of that size: the darwin partition's old layout has 8.4 GB (darwin-write.py SYSTEM_END).
+FULL = False
+FULL_LEFT_OUT = ('Applications/Setup.app/',)
 
 
 def is_arm64e_macho(path):
@@ -269,6 +275,10 @@ def selection(minimal):
             if rel.startswith(sel.STAGED_APPS):
                 rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
             elif rel.startswith('private/var/'):
+                continue
+            if FULL:
+                if not rel.startswith(FULL_LEFT_OUT):
+                    chosen.append((rel, full))
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_DIRS) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
@@ -505,10 +515,14 @@ def write_job_cache(jobs):
 
 
 def main():
-    global PRUNE, METAL
+    global PRUNE, METAL, FULL
     minimal = '--min' in sys.argv
     PRUNE = '--prune' in sys.argv
     METAL = '--metal' in sys.argv
+    FULL = '--full' in sys.argv
+    if FULL and (PRUNE or minimal):
+        sys.exit('mkimage26: --full leaves nothing out: not with --prune or --min')
+    METAL = METAL or FULL
     out = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)

@@ -419,15 +419,19 @@ for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServi
 done
 # The job cache: launchd takes its jobs from the cache launchd_cache_loader hands it, not from the LaunchDaemons
 # directory (a union mount over that changed nothing), so /jobcache here is the installed image's System/Library/xpc
-# ($IOS/image-tree, which made it) with EVERY job of $J that its launchd.plist lacks added; init's
+# ($IMAGE_TREE, which made it) with EVERY job of $J that its launchd.plist lacks added; init's
 # system_image_jobcache binds it over the system's. The image's cache was made once; each job allowed since (locationd,
 # lockdownd, ReportCrash and 15 more, 2026-12-10) was only in $J -- no job to launchd -- until named here by hand.
 # EXTRA_JOBS=LABELS limits the additions to those labels. (Not by launchd_unsecure_cache=PATH: with a path the loader
 # asks AMFI, which this kernel has not got, and the boot panics, "launchd_cache_loader exited: Unable to find AMFI".)
 rm -rf "$T/jobs-extra" "$T/jobcache"
 mkdir -p "$T/jobcache"
-cp -p "$IOS/image-tree/System/Library/xpc/"* "$T/jobcache/"
-python3 - "$IOS/image-tree/System/Library/xpc/launchd.plist" "$J" "$T/jobcache/launchd.plist" ${EXTRA_JOBS-} <<'PY'
+# (the tree of the last system image: build.sh's is image-tree-prune, mkimage26.py's own default image-tree)
+IMAGE_TREE=${IMAGE_TREE:-$IOS/image-tree}
+[ -d "$IMAGE_TREE/System/Library/xpc" ] || IMAGE_TREE=$IOS/image-tree-prune
+[ -d "$IMAGE_TREE/System/Library/xpc" ] || { echo "root26-darwin.sh: no system image made yet in $IOS: its jobs are written ($J), so make it now (build.sh system), then this again" >&2; exit 1; }
+cp -p "$IMAGE_TREE/System/Library/xpc/"* "$T/jobcache/"
+python3 - "$IMAGE_TREE/System/Library/xpc/launchd.plist" "$J" "$T/jobcache/launchd.plist" ${EXTRA_JOBS-} <<'PY'
 import os, plistlib, sys
 src, jobs, out, only = sys.argv[1], sys.argv[2], sys.argv[3], set(sys.argv[4:])
 with open(src, 'rb') as f:
