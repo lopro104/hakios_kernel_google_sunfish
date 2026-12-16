@@ -51,8 +51,6 @@ import boards  # noqa: E402
 
 NAME = 'darwin'
 BS = 4096
-SYSTEM_END = 2042368            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c
-DATA_FIRST = 2097152            # where the data volume begins: UFS_DATA_FIRST of bsd/dev/board/ufs.c (/dev/ufs_darwin_data)
 DEV = '/dev/block/by-name/darwin'
 TMP = '/data/local/tmp/darwin-write.img'
 LOG = os.path.join(ROOT, 'logs', 'darwin-write.log')
@@ -77,10 +75,13 @@ def load_identity():
     except OSError:
         sys.exit(f'darwin-write: no {path}: which partition darwin is on this phone is written there when the '
                  f'port is set up (lun, partition, first, last, type, unique, node)')
-    return (d['lun'], d['partition'], d['first'], d['last'], d['type'].upper(), d['unique'].upper(), d['node'])
+    # system_end: where the kernel's part begins (UFS_WRITE_FIRST of bsd/dev/board/ufs.c); data_first: where the data volume
+    # does (ufs_var_first, /dev/ufs_darwin_data). A darwin.json without them is one of the first layout, 8 GiB of system
+    return (d['lun'], d['partition'], d['first'], d['last'], d['type'].upper(), d['unique'].upper(), d['node'],
+            d.get('system_end', 2042368), d.get('data_first', 2097152))
 
 
-LUN, PARTN, FIRST, LAST, TYPE, UNIQUE, NODE = load_identity()
+LUN, PARTN, FIRST, LAST, TYPE, UNIQUE, NODE, SYSTEM_END, DATA_FIRST = load_identity()
 BLOCKS = LAST - FIRST + 1
 UNIT = NODE.rstrip('0123456789')                        # /dev/block/sda34 -> /dev/block/sda
 UNIT_NAME = os.path.basename(UNIT)
