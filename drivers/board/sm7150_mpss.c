@@ -153,7 +153,7 @@ static uint32_t g_events_second;
 
 static uint32_t g_ev_dump;       /* boot-arg mpss_dump=N: the event ring every N seconds */
 static uint32_t g_ev_log;        /* boot-arg mpss_log=1: every event in the kernel's log as well */
-static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save stays off (as before 2026-11-20) */
+static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps: the station's power save 0 off, 1 on 2.4 GHz only, 2 on 5 GHz too */
 
 static void
 ev(const char *format, ...)
@@ -4135,6 +4135,24 @@ wlfw_ce_rx_test(volatile uint32_t *regs)
  */
 #define WP_POOL         0x1000000u
 #define WP_HOSTMEM      0x100000u
+/* WMI phy modes (ath10k wmi.h enum wmi_phy_mode, the same numbers in the TLV firmware) */
+#define WPM_11A         0u
+#define WPM_11G         1u
+#define WPM_11NA_HT20   4u
+#define WPM_11NG_HT20   5u
+#define WPM_11NA_HT40   6u
+#define WPM_11NG_HT40   7u
+#define WPM_VHT20       8u
+#define WPM_VHT40       9u
+#define WPM_VHT80       10u
+/* boot-arg wlan_mode_max: how wide the station may go (default vht80); a failed join steps it down for the next try */
+enum { WLM_HT20, WLM_HT40, WLM_VHT20, WLM_VHT40, WLM_VHT80 };
+static unsigned g_mode_max = WLM_VHT80;
+static bool g_mode_explicit;
+static unsigned g_mode_demote;
+static uint32_t g_fw_vht_cap, g_fw_chains = 1;          /* from SERVICE_READY */
+static const char *const wlm_names[] = { "HT20", "HT40", "VHT20", "VHT40", "VHT80" };
+
 #define WP_BUF          2048u
 #define WP_NR           10
 #define WP_HTT_FRAG     0x400000u
@@ -4441,6 +4459,8 @@ wp_service_ready(const uint8_t *t, uint32_t len)
 	memset(wp.svc, 0, sizeof(wp.svc));
 	memcpy(wp.svc, bmap, MIN((uint32_t)bmapl, (uint32_t)sizeof(wp.svc)));
 	wp.svc_bytes = bmapl;
+	g_fw_vht_cap = e[11];
+	g_fw_chains = e[9] ? e[9] : 1;
 	ev("WMI: SERVICE_READY fw %#x abi %#x ns %#x %#x phy_cap %#x chains %u ht %#x vht %#x, %u memory requests, service map %u bytes",
 	    e[0], e[1], e[3], e[4], e[7], e[9], e[10], e[11], e[18], bmapl);
 	wp.nreq = 0;
@@ -4572,6 +4592,8 @@ static struct {
 	uint64_t tx_frames, tx_eapol, tx_fail, rx_drop, rx_eapol, rx_frames, rx_logged;
 	uint8_t txfree[256];
 	struct swu_assoc_resp ar;
+	struct swu_ap_caps bcaps;                       /* the beacon's HT/VHT elements */
+	struct { uint32_t mode, center; unsigned bw; bool vht; } plan;
 	struct swu_wpa wpa;
 } jn;
 
@@ -5226,9 +5248,12 @@ jn_pick(void)
 		if (!rsn || rsn[1] < 8) {
 			continue;
 		}
-		if (wp.bss[k].rssi > best_rssi) {
+		/* the same network on both bands: 5 GHz while it is heard well (-70 dBm), though 2.4 GHz is nearly always the louder */
+		int score = wp.bss[k].rssi + (wp.bss[k].mhz > 4900 && wp.bss[k].rssi >= -70 ? 30 : 0);
+
+		if (score > best_rssi) {
 			best = (int)k;
-			best_rssi = wp.bss[k].rssi;
+			best_rssi = score;
 		}
 	}
 	if (best < 0) {
@@ -5397,7 +5422,12 @@ jn_tx_eth(const uint8_t *eth, size_t len, bool eapol)
 	}
 	sc = (uint16_t)(jn.seq++ << 4);
 	memcpy(fr + 22, &sc, 2);
-	if (!jn_htt_tx((unsigned)id, (uint16_t)n, false, !jn.ptk_installed, 16)) {
+	/*
+	 * The traffic class: best effort (0) to a WMM peer. 16 is HTT_DATA_TX_EXT_TID_NON_QOS_MCAST_BCAST, which the firmware
+	 * never aggregates (ath10k_htt_tx_get_tid): all of the data went out with it, one frame at a time.
+	 */
+	if (!jn_htt_tx((unsigned)id, (uint16_t)n, false, !jn.ptk_installed,
+	    jn.ptk_installed && jn.ar.wmm && !eapol && (eth[0] & 1) == 0 ? 0 : 16)) {
 		jn_txid_free((unsigned)id);
 		return 28;
 	}
@@ -5607,25 +5637,134 @@ jn_vdev_wmm_params(void)
 	return wp_wmi("vdev set wmm", c, n);
 }
 
+/*
+ * The widest mode both sides do (ath10k_vdev_start / ath10k_peer_assoc_h_phymode): the AP's HT operation gives the 40 MHz
+ * secondary channel, its VHT operation whether the BSS is 80 MHz wide; the 80 MHz block is worked out from the primary
+ * channel (some APs put a wrong segment 0 for 160 MHz BSSs). Capped by wlan_mode_max, less one step per failed join.
+ */
+static void
+jn_plan(void)
+{
+	static const unsigned maxbw[5] = { 20, 40, 20, 40, 80 };
+	static const unsigned blocks[6] = { 36, 52, 100, 116, 132, 149 };
+	const struct swu_ap_caps *c = &jn.bcaps;
+	bool g5 = jn.mhz > 4900;
+	int lim = (int)g_mode_max - (int)g_mode_demote;
+	unsigned ch = g5 ? (unsigned)(jn.mhz - 5000) / 5u : 0, bw = 20, apbw = 20;
+	uint32_t center = jn.mhz;
+	bool ht = !swu_no_ht && c->ht, vht = false;
+
+	swu_ap_parse(wp.bss[jn.bss].ie, wp.bss[jn.bss].ie_len, &jn.bcaps);
+	ht = !swu_no_ht && c->ht;
+	if (lim < 0) {
+		lim = 0;
+	}
+	memset(&jn.plan, 0, sizeof(jn.plan));
+	jn.plan.bw = 20;
+	jn.plan.center = jn.mhz;
+	jn.plan.mode = g5 ? WPM_11A : WPM_11G;
+	if (!ht) {
+		return;
+	}
+	jn.plan.mode = g5 ? WPM_11NA_HT20 : WPM_11NG_HT20;
+	if (c->ht_w40 && (c->ht_sec == 1 || c->ht_sec == 3) && (c->ht_cap & 2) && (g5 || g_mode_explicit)) {
+		apbw = 40;
+		center = c->ht_sec == 1 ? jn.mhz + 10u : jn.mhz - 10u;
+	}
+	vht = g5 && c->vht && lim >= WLM_VHT20;
+	if (vht && c->vht_op && c->vht_width >= 1) {
+		for (unsigned b = 0; b < 6; b++) {
+			if (ch >= blocks[b] && ch <= blocks[b] + 12) {
+				if (maxbw[lim] >= 80 && apbw >= 40) {
+					apbw = 80;
+					center = 5000u + 5u * (blocks[b] + 6);
+				}
+				break;
+			}
+		}
+	}
+	bw = MIN(apbw, maxbw[lim]);
+	if (bw == 20) {
+		center = jn.mhz;
+	} else if (bw == 40 && apbw == 80) {
+		center = (c->ht_sec == 1) ? jn.mhz + 10u : jn.mhz - 10u;       /* the 40 MHz pair of the primary channel */
+	}
+	if (bw == 40 && !(c->ht_w40 && (c->ht_sec == 1 || c->ht_sec == 3))) {
+		bw = 20;
+		center = jn.mhz;
+	}
+	jn.plan.bw = bw;
+	jn.plan.center = center;
+	jn.plan.vht = vht;
+	if (vht) {
+		jn.plan.mode = bw == 80 ? WPM_VHT80 : bw == 40 ? WPM_VHT40 : WPM_VHT20;
+	} else {
+		jn.plan.mode = bw == 40 ? (g5 ? WPM_11NA_HT40 : WPM_11NG_HT40) : (g5 ? WPM_11NA_HT20 : WPM_11NG_HT20);
+	}
+	ev("JOIN: plan: AP HT %u (caps %#x, sec offset %u, width40 %u) VHT %u (op width %u seg0 %u seg1 %u), limit %s -> %u MHz, center %u, phy mode %u",
+	    c->ht, c->ht_cap, c->ht_sec, c->ht_w40, c->vht, c->vht_width, c->vht_seg0, c->vht_seg1, wlm_names[lim], bw, center, jn.plan.mode);
+}
+
+static const char *
+jn_mode_name(uint32_t m)
+{
+	switch (m) {
+	case WPM_11A: return "11a";
+	case WPM_11G: return "11g";
+	case WPM_11NA_HT20: case WPM_11NG_HT20: return "HT20";
+	case WPM_11NA_HT40: case WPM_11NG_HT40: return "HT40";
+	case WPM_VHT20: return "VHT20";
+	case WPM_VHT40: return "VHT40";
+	case WPM_VHT80: return "VHT80";
+	default: return "?";
+	}
+}
+
+/* highest 1-stream PHY rate of the negotiated mode (short GI), Mbit/s */
+static unsigned
+jn_phy_rate(void)
+{
+	unsigned m = 0;      /* VHT: highest MCS the AP takes at 1 stream: 7, 8 or 9 */
+
+	if (jn.plan.vht) {
+		unsigned f = jn.ar.caps.vht ? jn.ar.caps.vht_rx_map & 3u : jn.bcaps.vht_rx_map & 3u;
+
+		m = f == 0 ? 7 : f == 1 ? 8 : 9;
+		if (jn.plan.bw == 20 && m == 9) {
+			m = 8;
+		}
+		if (jn.plan.bw == 80) {
+			return m == 7 ? 292 : m == 8 ? 325 : 433;
+		}
+		if (jn.plan.bw == 40) {
+			return m == 7 ? 150 : m == 8 ? 180 : 200;
+		}
+		return m == 7 ? 72 : 86;
+	}
+	if (jn.plan.mode >= WPM_11NA_HT20 && jn.plan.mode <= WPM_11NG_HT40) {
+		return jn.plan.bw == 40 ? 150 : 72;
+	}
+	return 54;
+}
+
 static bool
 jn_vdev_start(void)
 {
 	uint8_t c[128];
 	uint32_t v[18], n;
-	bool g5 = jn.mhz > 4900;
-	uint32_t mode = g5 ? 0u : 1u;                           /* 11A / 11G */
 	uint32_t ch[6];
 
-	if (!swu_no_ht && swu_ie_find(wp.bss[jn.bss].ie, wp.bss[jn.bss].ie_len, 45) != NULL) {
-		mode = g5 ? 4u : 5u;                            /* MODE_11NA_HT20 / MODE_11NG_HT20: the peer is associated as an HT peer */
-	}
+	jn_plan();
 	/*
 	 * No WMI_CHAN_FLAG_DFS for a station: ath10k_vdev_start_restart sets chan_radar for an AP vdev only. (Not the
 	 * cause of the 5 GHz power save loss either, NOTES 2026-12-08.)
 	 */
-	ch[0] = jn.mhz; ch[1] = jn.mhz; ch[2] = 0; ch[3] = mode;
+	ch[0] = jn.mhz; ch[1] = jn.plan.center; ch[2] = 0; ch[3] = jn.plan.mode;
 	ch[4] = 0u | (40u << 8) | (40u << 16); ch[5] = 0u | (40u << 8);
+	ev("JOIN: vdev start %u MHz, center %u, phy mode %u (%s)", jn.mhz, jn.plan.center, jn.plan.mode, jn_mode_name(jn.plan.mode));
 	memset(v, 0, sizeof(v));
+	v[2] = wp.bss[jn.bss].bint;                             /* bcn_intval, dtim_period (ath10k_vdev_start_restart) */
+	v[3] = jn.dtim;
 	n = wp_cmd(c, 0x5003, 88, v, 72);
 	wp_tlv(c, &n, 80, ch, 24);
 	wp_tlv(c, &n, 18, NULL, 0);
@@ -5638,13 +5777,18 @@ static bool
 jn_peer_assoc(void)
 {
 	static const uint8_t ours[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
-	static const uint8_t ht_rates[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	uint8_t ht_rates[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 	uint8_t legacy[16], c[8 + 76 + 4 + 16 + 4 + 16 + 4 + 16];
 	unsigned nl = 0, n_ht = 0;
 	bool g5 = jn.mhz > 4900;
 	uint32_t a[19], n;
 	uint8_t pad[16], pad_ht[16];
 	uint32_t vht[4] = { 0, 0, 0, 0 };
+	const struct swu_ap_caps *pc = (jn.ar.caps.vht || !jn.bcaps.vht) ? &jn.ar.caps : &jn.bcaps;
+	const struct swu_ap_caps *hc = jn.ar.caps.ht ? &jn.ar.caps : &jn.bcaps;
+	unsigned bw = jn.plan.bw, n_vht = 0, mpdu = 65535, dens = 0;
+	uint32_t rate_caps = 0;
+	bool vhtp = jn.plan.vht && pc->vht;
 
 	for (unsigned r = 0; r < 12; r++) {
 		if (g5 && r < 4) {
@@ -5666,16 +5810,64 @@ jn_peer_assoc(void)
 	if (jn.ar.ht) {
 		a[5] |= 0x1000;                                 /* WMI_PEER_HT */
 		a[8] = jn.ar.ht_caps ? jn.ar.ht_caps : 0x012d;  /* ht_caps */
-		a[9] = 65535;                                   /* max_mpdu (64k) */
-		a[10] = 0;                                      /* mpdu_density */
-		a[11] |= 0x08;                                  /* WMI_RC_HT_FLAG */
+		if (hc->ht) {
+			static const unsigned dmap[8] = { 0, 1, 1, 1, 2, 4, 8, 16 };
+
+			mpdu = (1u << (13 + (hc->ht_ampdu & 3u))) - 1;  /* ath10k_peer_assoc_h_ht */
+			dens = dmap[(hc->ht_ampdu >> 2) & 7u];
+		}
+		rate_caps = 0x08;                               /* WMI_RC_HT_FLAG */
+		if (bw >= 40) {
+			a[5] |= 0x2000;                         /* WMI_PEER_40MHZ */
+			rate_caps |= 0x02;                      /* WMI_RC_CW40_FLAG */
+		}
+		if (a[8] & 1u) {
+			a[5] |= 0x10000;                        /* WMI_PEER_LDPC */
+		}
+		if (a[8] & 0x60u) {
+			rate_caps |= 0x04;                      /* WMI_RC_SGI_FLAG */
+		}
+		if (vhtp) {
+			unsigned vx = (pc->vht_cap >> 23) & 7u;
+			uint32_t vm = (1u << (13 + vx)) - 1;
+
+			if (vm > mpdu) {
+				mpdu = vm;                      /* the larger of the HT and VHT limits, as ath10k */
+			}
+			a[5] |= 0x02000000;                     /* WMI_PEER_VHT */
+			if (bw >= 80) {
+				a[5] |= 0x04000000;             /* WMI_PEER_80MHZ */
+			}
+			a[13] = pc->vht_cap;
+			vht[0] = pc->vht_rx_high;
+			vht[1] = pc->vht_rx_map;
+			vht[2] = pc->vht_tx_high;
+			vht[3] = pc->vht_tx_map;
+			n_vht = (pc->vht_rx_map & 3u) == 3 ? 0 : 8u + (pc->vht_rx_map & 3u);
+		}
+		a[9] = mpdu;
+		a[10] = dens;
+		a[11] |= rate_caps;
 		n_ht = 8;
+		for (unsigned i = 0; i < 8; i++) {
+			ht_rates[i] = (uint8_t)i;
+		}
+		if (hc->ht && (hc->ht_mcs[0] & 0xff) != 0) {
+			unsigned k = 0;
+
+			for (unsigned i = 0; i < 8; i++) {
+				if (hc->ht_mcs[0] & (1u << i)) {
+					ht_rates[k++] = (uint8_t)i;
+				}
+			}
+			n_ht = k;
+		}
 	}
 	a[6] = jn.ar.cap;
 	a[7] = 1;
 	a[12] = 1;                                              /* nss */
 	if (jn.ar.ht) {
-		a[14] = g5 ? 4 : 5;                             /* MODE_11NA_HT20 (4) / MODE_11NG_HT20 (5) */
+		a[14] = jn.plan.mode;                           /* MODE_11NA_HT20 (4) ... MODE_11AC_VHT80 (10): the same as the channel's */
 	} else {
 		{
 			unsigned r0 = nl ? (legacy[0] & 0x7fu) : 0;
@@ -5698,7 +5890,10 @@ jn_peer_assoc(void)
 		wp_tlv(c, &n, 17, NULL, 0);
 	}
 	wp_tlv(c, &n, 102, vht, 16);
-	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u, %u legacy, %u HT rates", jn.aid, a[5], a[6], a[14], nl, n_ht);
+	hakios_say("wifi: %u MHz, %s, %u MHz wide, WMM %u, AP HT %u VHT %u, at most %u Mbit/s, beacon %u dtim %u, chains %u\n", jn.mhz, jn_mode_name(a[14]), jn.plan.bw,
+	    jn.ar.wmm, hc->ht, pc->vht, jn_phy_rate(), wp.bss[jn.bss].bint, jn.dtim, g_fw_chains);
+	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u (%s), %u legacy, %u HT rates, %u VHT MCS (rx map %#x tx map %#x), max mpdu %u, max PHY rate %u Mbit/s",
+	    jn.aid, a[5], a[6], a[14], jn_mode_name(a[14]), nl, n_ht, n_vht, vht[1], vht[3], a[9], jn_phy_rate());
 	return wp_wmi("peer assoc", c, n);
 }
 
@@ -6082,6 +6277,25 @@ jn_join(void)
 		as.ap_ies_len = wp.bss[jn.bss].ie_len;
 		as.rsn_ie = rsn;
 		as.rsn_ie_len = rl;
+		if (jn.plan.bw >= 40) {
+			as.ht_cap_info = 0x012d | 0x0002 | 0x0040;      /* + 40 MHz channel width, short GI 40 */
+		}
+		if (jn.plan.vht) {
+			static uint8_t vie[14];
+			uint32_t vc = g_fw_vht_cap & (0x3u | 0x10u | 0x20u | 0x100u | (7u << 23));      /* the firmware's: MPDU length, LDPC, SGI80, rx STBC 1, A-MPDU exponent (one chain: no tx STBC, no beamforming) */
+
+			if (g_fw_vht_cap == 0) {
+				vc = 0x2u | 0x10u | 0x20u | 0x100u | (7u << 23);
+			}
+			vie[0] = 191; vie[1] = 12;
+			memcpy(vie + 2, &vc, 4);
+			vie[6] = 0xfe; vie[7] = 0xff;           /* rx MCS map: 1 stream MCS 0-9, the rest none */
+			vie[8] = 0xb1; vie[9] = 0x01;           /* rx highest 433 */
+			vie[10] = 0xfe; vie[11] = 0xff;         /* tx MCS map */
+			vie[12] = 0xb1; vie[13] = 0x01;
+			as.vht_ie = vie;
+			as.vht_ie_len = sizeof(vie);
+		}
 		n = swu_assoc_req(f, sizeof(f), &as);
 		if (n == 0) {
 			ev("JOIN: could not build the association request");
@@ -6150,7 +6364,7 @@ jn_join(void)
 
 
 /* ---- ew0: the network interface iOS sees (the Wi-Fi equivalent of ue0 in sweet_usb.c) ---- */
-#define EW_TXQ          32u
+#define EW_TXQ          128u
 #define EW_FRAME_MAX    1600u
 
 static struct {
@@ -6160,7 +6374,7 @@ static struct {
 	uint16_t txq_len[EW_TXQ];
 	unsigned head, n;
 	bool up;
-	uint64_t rx_frames, tx_frames, tx_drop, rx_drop;
+	uint64_t rx_frames, tx_frames, tx_drop, rx_drop, rx_bytes, tx_bytes;
 	char info[160];
 	bool have_ip;
 	uint8_t cur_ip[4];
@@ -6663,7 +6877,14 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		break;
 	}
 	case 4: {                                               /* CHANNEL: {version, {version, channel, flags}} */
-		uint32_t out[4] = { 1, 1, up ? ew_a80211_channel(jn.mhz) : 0, up ? ew_a80211_chflags(jn.mhz) : 0 };
+		uint32_t cf = up ? ew_a80211_chflags(jn.mhz) : 0;
+
+		if (up && jn.plan.bw == 40) {
+			cf = (cf & ~0x2u) | 0x4u;               /* 40 MHz */
+		} else if (up && jn.plan.bw == 80) {
+			cf = (cf & ~0x2u) | 0x400u;             /* 80 MHz (itlwm's APPLE80211_C_FLAG_80MHZ) */
+		}
+		uint32_t out[4] = { 1, 1, up ? ew_a80211_channel(jn.mhz) : 0, cf };
 
 		if (!set) {
 			err = ew_a80211_out(rq, out, sizeof(out));
@@ -6696,10 +6917,11 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 	}
 	case 14: {                                              /* PHY_MODE: {version, supported modes, active mode}: 11a 1, 11b 2, 11g 4, 11n 8 */
 		/*
-		 * the active mode one bit: the station joins with HT (802.11n, "phy mode 4" of the peer's association) on either
-		 * band. Answered as 11a|11n / 11g|11n, iOS 27's network details said "Wi-Fi 3 (802.11g)" (the lowest bit)
+		 * Apple's APPLE80211_MODE_* bits: auto 0x1, 11a 0x2, 11b 0x4, 11g 0x8, 11n 0x10, 11ac 0x80; the active mode one
+		 * bit, Settings' "Wi-Fi 4" or "5" comes from it. 8 was meant as 11n and read "Wi-Fi 3 (802.11g)".
 		 */
-		uint32_t out[3] = { 1, 0xf, up ? 0x8u : 0 };
+		uint32_t act = jn.plan.vht ? 0x80u : jn.plan.mode >= WPM_11NA_HT20 ? 0x10u : jn.mhz > 4900 ? 0x2u : 0x8u;
+		uint32_t out[3] = { 1, 0x9fu, up ? act : 0 };
 
 		if (!set) {
 			err = ew_a80211_out(rq, out, sizeof(out));
@@ -6714,7 +6936,7 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		break;
 	case 8:                                                 /* RATE: in req_val, Mbit/s */
 		if (!set) {
-			rq->req_val = up ? 72 : 0;     /* (HT20, one stream, MCS 7 with the short guard interval: not 802.11g's 54) */
+			rq->req_val = up ? jn_phy_rate() : 0;           /* the negotiated mode's top rate (1 stream, short GI) */
 			err = 0;
 		}
 		break;
@@ -7228,6 +7450,7 @@ ew_rx(const uint8_t *eth, size_t len)
 		return;
 	}
 	ew.rx_frames++;
+	ew.rx_bytes += len;
 	hakios_net_input(eth, len);              /* copied there; this is the radio's service thread, not an interrupt */
 }
 
@@ -7238,7 +7461,11 @@ sysctl_wlan_info SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, ew.info, strlen(ew.info) + 1);
 }
 
-/* kern.sweet_wlan_vparam = (vdev param id << 24) | value: set a WMI vdev parameter on the running station (e.g. 0x1b000004 = fixed rate OFDM 24 Mbit/s, 0x1b000207 = HT MCS 7, 0x1b000000 = back to rate control) */
+/*
+ * kern.sweet_wlan_vparam = (vdev param id << 24) | value: set a WMI vdev parameter on the running station. 0x1b is the fixed
+ * rate, coded as ath10k's hw_rate, preamble << 6 | streams - 1 << 4 | rate: 0x1b000000 OFDM 48 Mbit/s (not "automatic"),
+ * 0x1b000004 OFDM 54, 0x1b000087 HT MCS 7, 0x1b0000ff back to the firmware's rate control.
+ */
 static volatile uint32_t g_vparam;
 
 static int
@@ -7855,6 +8082,7 @@ wlan_tx_pump(void)
 		lck_mtx_unlock(ew.lock);
 		if (e == 0) {
 			ew.tx_frames++;
+			ew.tx_bytes += ew.txq_len[k];
 		} else {
 			ew.tx_drop++;
 		}
@@ -7903,8 +8131,6 @@ wlan_station_loop(void)
 	uint64_t started = nt_us();
 	unsigned lines = 0;
 	bool hist_done = false;
-	unsigned rc_phase = 0;
-	uint64_t rc_next = nt_us() + 3000000, rc_at = 0;
 	unsigned quiet = 0;
 
 	for (;;) {
@@ -7952,6 +8178,10 @@ wlan_station_loop(void)
 			}
 		}
 		if (!found || !jn_join()) {
+			if (found && g_mode_demote < g_mode_max) {
+				g_mode_demote++;                /* the next try goes one step narrower (VHT80 -> VHT40 -> ... -> HT20) */
+				ev("EW: join failed at %s: the next try is limited to %s", jn_mode_name(jn.plan.mode), wlm_names[g_mode_max - g_mode_demote]);
+			}
 			ev("EW: no connection (found %u): trying again in 5 s", found);
 			if (g_ujoin_valid) {
 				/* the join Settings asked for failed: forget it (the next try is the stored network) and tell wifid */
@@ -7980,13 +8210,19 @@ wlan_station_loop(void)
 			}
 			continue;
 		}
+		g_mode_demote = 0;
 		wp_fault_check("join done");
 		/*
 		 * Station power save on once associated (boot-arg wifi_ps, default 1; 0: as before). The join turns it off
 		 * (WMI_STA_POWERSAVE_MODE 0 before VDEV_UP, as ath10k does), and Linux turns it back on after association
 		 * (ath10k_config_ps); this driver never did, so the radio stayed awake listening all the time.
 		 */
-		if (g_wifi_ps) {
+		/*
+		 * Not on 5 GHz (wifi_ps=2: there too): the AP never learns that the station sleeps. With power save on, none of
+		 * its beacons marks traffic for our AID, it sends at once and 50-90% of it is lost while the radio sleeps
+		 * (2026-12-16, channel 112; not the rates, QPower, the antennas or the beacon interval of VDEV_START).
+		 */
+		if (g_wifi_ps > 1 || (g_wifi_ps == 1 && jn.mhz < 4900)) {
 			uint8_t c[32];
 			uint32_t v[2] = { 0, 1 };                       /* vdev 0, WMI_STA_PS_MODE_ENABLED */
 
@@ -8038,20 +8274,6 @@ wlan_station_loop(void)
 				g_vparam = 0;
 				ev("EW: vdev param %#x = %#x: %s", vp >> 24, vp & 0xffffff, jn_vdev_param(vp >> 24, vp & 0xffffff, "vparam") ? "sent" : "failed");
 			}
-			/*
-			 * The firmware's rate control starts at a poor TX rate on some links (5 GHz: 4.5 Mbit/s for hours where 13 is possible) and does
-			 * not climb by itself; forcing a fixed OFDM rate for a second and then handing the vdev back to rate control restarts it.
-			 * Once 3 s after the link comes up and then every 5 minutes (it costs a second at 24 Mbit/s).
-			 */
-			if (rc_phase == 0 && nt_us() >= rc_next) {
-				(void)jn_vdev_param(0x1b, 4, "rate control reset");             /* WMI_VDEV_PARAM_FIXED_RATE = OFDM 24 Mbit/s */
-				rc_phase = 1;
-				rc_at = nt_us() + 1000000;
-				rc_next = nt_us() + 300000000ull;
-			} else if (rc_phase == 1 && nt_us() >= rc_at) {
-				(void)jn_vdev_param(0x1b, 0, "rate control back");              /* 0 = rate control */
-				rc_phase = 0;
-			}
 			if (g_scan_req != 0) {
 				const uint32_t req = g_scan_req;
 				const uint64_t t0 = nt_us();
@@ -8076,7 +8298,7 @@ wlan_station_loop(void)
 			wl_by_inflight += jn.tx_inflight != 0;
 			wl_waits += quiet >= 20;
 			if (quiet < 20) {
-				sleep_ms(2);
+				delay_for_interval(500, 1000);          /* us, while there is traffic (2 ms: a tenth less to send with; 200 us: no gain) */
 			} else {
 				uint64_t deadline;
 
@@ -10049,6 +10271,25 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
 	PE_parse_boot_argn("mpss_dump", &g_ev_dump, sizeof(g_ev_dump));
 	PE_parse_boot_argn("wlannoht", &swu_no_ht, sizeof(swu_no_ht));
+	{
+		char mm[16] = "";
+
+		if (PE_parse_boot_argn("wlan_mode_max", mm, sizeof(mm))) {
+			for (unsigned k = 0; k < 5; k++) {
+				const char *nm = wlm_names[k];
+				unsigned i = 0;
+
+				while (nm[i] && mm[i] && (mm[i] | 0x20) == (nm[i] | 0x20)) {
+					i++;
+				}
+				if (nm[i] == 0 && mm[i] == 0) {
+					g_mode_max = k;
+					g_mode_explicit = true;
+				}
+			}
+			hakios_say("mpss: wlan_mode_max=%s -> %s\n", mm, wlm_names[g_mode_max]);
+		}
+	}
 	if (kernel_thread_start_priority(mpss_watch, NULL, SWEET_WLAN_PRI, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
