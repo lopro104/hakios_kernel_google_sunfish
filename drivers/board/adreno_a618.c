@@ -1462,7 +1462,11 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    first, second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 	hold(true);
-	for (int i = 0; i < 100; i++) {
+	uint64_t give_up;
+
+	clock_interval_to_deadline(10, NSEC_PER_SEC, &give_up);
+	/* (called again after each interrupt, for up to 10 s: see sm7150_mpss.c's scm) */
+	for (int i = 0; i < 100 || mach_absolute_time() < give_up; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;

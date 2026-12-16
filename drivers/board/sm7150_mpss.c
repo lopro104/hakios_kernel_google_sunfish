@@ -221,7 +221,12 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 
 	hakios_say("mpss: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", what, function, first,
 	    second, third);
-	for (int i = 0; i < 100; i++) {
+	uint64_t give_up;
+
+	clock_interval_to_deadline(10, NSEC_PER_SEC, &give_up);
+	/* TrustZone returns at each interrupt and is called again to go on: as often as it takes, for up to 10 s. (100 times
+	 * was not enough to start the modem on a busy phone, 2026-12-16.) */
+	for (int i = 0; i < 100 || mach_absolute_time() < give_up; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -237,6 +242,9 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		if (x0 != SCM_INTERRUPTED) {
 			hakios_say("mpss: TrustZone returns %d, answer %#llx\n", (int32_t)x0, x1);
 			note("[%#llx -> %d,%#llx]", function & 0xff, (int32_t)x0, x1);
+			if (i > 100) {
+				hakios_say("mpss: (that call was interrupted %d times)\n", i);
+			}
 			*answer = x1;
 			return (int32_t)x0;
 		}
@@ -568,12 +576,20 @@ ipa_fw_start(void)
 #define GSI_MSI_BASE_MSB        0x1f18c
 #define GSI_TYPE_GLOB_EE        0x4u
 #define GSI_GP_INT1             0x2u
+#define GSI_HALT_CHANNEL        1u
 #define GSI_ALLOC_CHANNEL       2u
+#define GSI_CODE_RETRY          6u
 #define GSI_EE_MODEM            1u
 static const uint8_t ipa_modem_channels[] = { 0, 1, 2, 3, 4 };
 
+static bool g_ipa_channels;                     /* the modem's channels are allocated (once a boot) */
+
+/* halt false: the channels allocated, before the modem's first start. halt true: halted, once a modem has died
+ * (ipa3_q6_post_shutdown_cleanup, all of the modem's from IPA v4.0 on). They stay allocated. Without the halt the next
+ * modem's IPA start got no answer ("ipa_hwp_init_rsp_timer_cb: didnt rx any ind frm HWP") and it crashed in a loop
+ * (2026-12-16). */
 static void
-ipa_gsi_alloc_modem_channels(uint32_t step)
+ipa_gsi_modem_channels(uint32_t step, bool halt)
 {
 	volatile uint32_t *gsi = (volatile uint32_t *)ml_io_map_unmappable(GSI_PA + 0x1f000, 0x1000, WIMG_IO);
 	uint32_t status = 0, en, type, waited = 0;
@@ -609,14 +625,16 @@ ipa_gsi_alloc_modem_channels(uint32_t step)
 	en = GSI_REG(GSI_GLOB_IRQ_EN);
 	GSI_REG(GSI_GLOB_IRQ_EN) = en | GSI_GP_INT1;
 	for (unsigned i = 0; i < sizeof(ipa_modem_channels); i++) {
-		uint32_t ch = ipa_modem_channels[i], code;
+		uint32_t ch = ipa_modem_channels[i], code, tries = 0;
 		uint64_t deadline;
-		bool done = false;
+		bool done;
 
+again:
+		done = false;
 		GSI_REG(GSI_GLOB_IRQ_CLR) = GSI_GP_INT1;
 		GSI_REG(GSI_SCRATCH_0) = GSI_REG(GSI_SCRATCH_0) & ~(7u << 5);
 		__asm__ volatile ("dsb sy" ::: "memory");
-		GSI_REG(GSI_GENERIC_CMD) = GSI_ALLOC_CHANNEL | ch << 5 | GSI_EE_MODEM << 10;
+		GSI_REG(GSI_GENERIC_CMD) = (halt ? GSI_HALT_CHANNEL : GSI_ALLOC_CHANNEL) | ch << 5 | GSI_EE_MODEM << 10;
 		clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
 		while (mach_absolute_time() < deadline) {
 			if (GSI_REG(GSI_GLOB_IRQ_STTS) & GSI_GP_INT1) {
@@ -627,9 +645,14 @@ ipa_gsi_alloc_modem_channels(uint32_t step)
 		}
 		code = (GSI_REG(GSI_SCRATCH_0) >> 5) & 7;
 		GSI_REG(GSI_GLOB_IRQ_CLR) = GSI_GP_INT1;
-		hakios_say("mpss: ipa: the modem's GSI channel %u: %s (code %u: 1 success, 5 bad index, 7 out of resources)\n", ch,
-		    !done ? "NO ANSWER" : code == 1 ? "allocated" : "REFUSED", code);
+		if (halt && done && code == GSI_CODE_RETRY && tries++ < 10) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+			goto again;
+		}
+		hakios_say("mpss: ipa: the modem's GSI channel %u: %s (code %u: 1 success, 2 wrong state, 5 bad index, 6 busy, "
+		    "7 out of resources)\n", ch, !done ? "NO ANSWER" : code != 1 ? "REFUSED" : halt ? "halted" : "allocated", code);
 	}
+	g_ipa_channels = true;
 	GSI_REG(GSI_GLOB_IRQ_EN) = en;
 	GSI_REG(GSI_TYPE_IRQ_MSK) = type;
 #undef GSI_REG
@@ -813,12 +836,12 @@ skip_shutdown:
 	}
 	/* modem_ipa_gsi: 0 leaves the GSI alone, 1 only reads its status, 2 (default) allocates the modem's channels too
 	 * (a split while it is new: the first v1-map run ended in a watchdog reset with no log) */
-	if (g_ipa_fw) {
+	if (g_ipa_fw && !g_ipa_channels) {
 		uint32_t gsi_step = 2;
 
 		PE_parse_boot_argn("modem_ipa_gsi", &gsi_step, sizeof(gsi_step));
 		if (gsi_step != 0) {
-			ipa_gsi_alloc_modem_channels(gsi_step);
+			ipa_gsi_modem_channels(gsi_step, false);
 		}
 	}
 	memcpy((void *)(page + 2 * PAGE_SIZE), mdt, (size_t)mdt_size);
@@ -9037,6 +9060,10 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 static struct ci_handshake g_ipa_hs;
 static uint32_t g_ipa_modem_node, g_ipa_modem_port, g_ipa_peer_node, g_ipa_peer_port;
 static bool g_ipa_modem_known, g_ipa_peer_known, g_ipa_init_sent;
+/* The IPA's microcontroller runs: the modem loads it once a boot and says so with DRIVER_INIT_COMPLETE. It keeps running
+ * when the modem restarts, and INIT_DRIVER tells the new modem so (Android's is_ssr_bootup, mainline's skip_uc_load).
+ * Told 0 the modem loads it again, gets no answer and asserts in ipa_hwp_init.c, each time (2026-12-16). */
+static bool g_ipa_uc_loaded;
 static uint16_t g_ipa_txn;
 
 static void
@@ -9049,9 +9076,10 @@ ipa_init_driver(void)
 		return;
 	}
 	ci_setup(&g_ipa_hs);
-	n = ci_init_driver_req(m, sizeof(m), ++g_ipa_txn, g_ipa_mem_offset, 0);
+	n = ci_init_driver_req(m, sizeof(m), ++g_ipa_txn, g_ipa_mem_offset, g_ipa_uc_loaded);
 	g_ipa_init_sent = n != 0 && tftp_send_to(g_ipa_modem_node, g_ipa_modem_port, IPA_CLIENT_PORT, m, n);
-	hakios_say("mpss: ipa: INIT_DRIVER (%u bytes, memory offset %#x) to %u:%u: %s\n", (unsigned)n, g_ipa_mem_offset,
+	hakios_say("mpss: ipa: INIT_DRIVER (%u bytes, memory offset %#x, microcontroller %s) to %u:%u: %s\n", (unsigned)n, g_ipa_mem_offset,
+	    g_ipa_uc_loaded ? "running already" : "not loaded",
 	    g_ipa_modem_node, g_ipa_modem_port, g_ipa_init_sent ? "sent" : "NOT sent");
 }
 
@@ -9141,6 +9169,7 @@ ipa_qmi(bool client, uint32_t node, uint32_t port, const uint8_t *p, uint32_t le
 		if (m.id == CI_INDICATION_REGISTER) {
 			ci_on_indication_register_answered(&g_ipa_hs);
 		} else if (m.id == CI_DRIVER_INIT_COMPLETE) {
+			g_ipa_uc_loaded = true;
 			ci_on_driver_init_complete_answered(&g_ipa_hs);
 		}
 	}
@@ -9772,6 +9801,10 @@ mpss_restart_cleanup(void)
 	g_wlan_halt = true;
 	for (unsigned t = 0; t < 8000 && g_wlan_thread_running; t += 10) {
 		sleep_ms(10);
+	}
+	if (g_ipa_channels) {
+		MPSS_AT();
+		ipa_gsi_modem_channels(2, true);
 	}
 	/* Linux's q6v5_pas stop (qcom_q6v5_unprepare): the AOP is told the image is off, so the next "on" powers it up again */
 	MPSS_AT();
