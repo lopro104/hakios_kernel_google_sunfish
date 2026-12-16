@@ -3097,9 +3097,14 @@ wait_stack_start(const char *arguments)
  * (CA::OGL::Context's) does nothing, and the pipelines it asks for are built on the pipeline queue as CoreAnimation
  * builds any other asynchronously: a thread of its own waits for them as well as the main thread did.
  */
+#if defined(HAKIOS_24C65)                       /* iOS 27.3: the same slot and signature */
+#define VT27_METAL_CONTEXT      0x1e21ba3d8UL
+#define CA27_WARMUP_SHADERS     0x184612bc4UL
+#else
 #define VT27_METAL_CONTEXT      0x1e224df10UL   /* vtable for CA::OGL::MetalContext (iOS 27.2) */
-#define VT27_WARMUP_SLOT        0xf0            /* its warmup_shaders(bool) */
 #define CA27_WARMUP_SHADERS     0x1845d5db8UL   /* CA::OGL::MetalContext::warmup_shaders(bool) */
+#endif
+#define VT27_WARMUP_SLOT        0xf0            /* its warmup_shaders(bool) */
 #define CA27_WARMUP_DIVERSITY   0x59b           /* the slot's signature: key IA, its address blended with this */
 
 static void (*warmup_original)(void *context, bool flag);

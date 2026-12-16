@@ -145,6 +145,23 @@ struct patch {
 	uint32_t n;
 	uint32_t was[10], now[10];
 };
+#if defined(HAKIOS_24C65)
+/* iOS 27.3: the same code, moved; the capability mask has one bit more below bit 4, so its tests are for 5, 6 and 10 */
+static const struct patch patches[] = {
+	{ "bundlecheck", 0x100057980ULL, 2, { 0xeb1602bf, 0x54000300 }, { 0xb40003a0, 0xd503201f } },
+	{ "multiconst",  0x1017729ecULL, 1, { 0x37000128 },             { 0x14000009 } },
+	{ "legacycompass", 0x100b02ce8ULL, 1, { 0x34000160 },           { 0x1400000b } },
+	{ "fusion6",     0x1012090c0ULL, 1, { 0x37282800 },             { 0x14000003 } },
+	{ "fusion9",     0x101209120ULL, 1, { 0x37301100 },             { 0xd503201f } },
+	{ "gyroonly1",   0x10120920cULL, 1, { 0x37501100 },             { 0xd503201f } },
+	{ "gyroonly2",   0x10120998cULL, 1, { 0x37500480 },             { 0xd503201f } },
+	{ "gyroonly3",   0x101208358ULL, 1, { 0x37500280 },             { 0xd503201f } },
+	{ "fitnessactivated", 0x1003cbfb8ULL, 1, { 0x3941e677 },        { 0x52800037 } },
+	{ "orientationconfig", 0x1004acca0ULL, 10,
+	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
+	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
+};
+#else
 static const struct patch patches[] = {
 	{ "bundlecheck", 0x1000578ccULL, 2, { 0xeb1602bf, 0x54000300 }, { 0xb40003a0, 0xd503201f } },
 	{ "multiconst",  0x101746fc8ULL, 1, { 0x37000128 },             { 0x14000009 } },
@@ -165,6 +182,7 @@ static const struct patch patches[] = {
 	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
 	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
 };
+#endif
 
 static intptr_t locationd_slide;
 static bool locationd_found;
@@ -270,6 +288,27 @@ struct hakios_motion {
 
 #define STEP_ENTRY_SIZE         0xc8
 #define STEP_TYPE_DESCRIPTOR    0x1081c00ed926357ull
+#if defined(HAKIOS_24C65)               /* iOS 27.3: the record is as long as 27.2's and its history table has the same fields */
+#define STEP_COPROCESSOR        0x1025e13a8ULL
+#define STEP_HAND_ON            0x100091940ULL
+#define STEP_RELEASE            0x10185d668ULL
+#define STEP_SHARED_VTABLE      0x102466600ULL
+#define STEP_RUN_LOOP           0x1025e3d78ULL
+static const struct {
+	uint64_t vmaddr;
+	uint32_t word;
+} step_marks[] = {
+	{ 0x100008664ULL, 0x946d8988 },
+	{ 0x1000086b4ULL, 0x940224a3 },
+	{ 0x1000086bcULL, 0x946153eb },
+	{ 0x1000513d8ULL, 0xf946be68 },
+};
+#else
+#define STEP_COPROCESSOR        0x10259bf80ULL
+#define STEP_HAND_ON            0x1000917f4ULL
+#define STEP_RELEASE            0x101831d58ULL
+#define STEP_SHARED_VTABLE      0x102425710ULL  /* __shared_ptr_emplace<vector<CLStepCountEntry>>'s */
+#define STEP_RUN_LOOP           0x10259e938ULL
 static const struct {
 	uint64_t vmaddr;
 	uint32_t word;
@@ -279,6 +318,7 @@ static const struct {
 	{ 0x10000861cULL, 0x9460a5cf },         /* bl 0x101831d58 */
 	{ 0x100051328ULL, 0xf9449e68 },         /* ldr x8, [x19, #0x938]: the motion thread's run loop */
 };
+#endif
 
 static struct {
 	uint32_t seen;                  /* the kernel's sample count last taken */
@@ -293,9 +333,9 @@ steps_give(uint32_t count, double now, double first, double cadence, double stri
 	void *(*typed_new)(size_t, uint64_t) = (void *(*)(size_t, uint64_t))dlsym(RTLD_DEFAULT, "_ZnwmSt19__type_descriptor_t");
 	void *(*plain_new)(size_t) = (void *(*)(size_t))dlsym(RTLD_DEFAULT, "_Znwm");
 	uintptr_t slide = (uintptr_t)locationd_slide;
-	void *mc = *(void **)(slide + 0x10259bf80ULL);
-	void (*hand_on)(void *, void *) = (void (*)(void *, void *))(slide + 0x1000917f4ULL);
-	void (*release)(void *) = (void (*)(void *))(slide + 0x101831d58ULL);
+	void *mc = *(void **)(slide + STEP_COPROCESSOR);
+	void (*hand_on)(void *, void *) = (void (*)(void *, void *))(slide + STEP_HAND_ON);
+	void (*release)(void *) = (void (*)(void *))(slide + STEP_RELEASE);
 	uint64_t *control;
 	uint8_t *entry;
 	void *shared[2];
@@ -319,7 +359,7 @@ steps_give(uint32_t count, double now, double first, double cadence, double stri
 
 		memcpy(entry + 0xa4, &workout, 4);
 	}
-	control[0] = (uint64_t)(slide + 0x102425710ULL);   /* __shared_ptr_emplace<vector<CLStepCountEntry>>'s vtable */
+	control[0] = (uint64_t)(slide + STEP_SHARED_VTABLE);
 	control[1] = 0;                                     /* (shared owners - 1: ours) */
 	control[2] = 0;
 	control[3] = (uint64_t)entry;                       /* the vector: begin, end, capacity */
@@ -393,7 +433,7 @@ steps_tick(void)
 	steps_state.last_step = now;
 	steps_state.cadence = cadence;
 	{
-		CFRunLoopRef loop = **(CFRunLoopRef **)((uintptr_t)locationd_slide + 0x10259e938ULL);
+		CFRunLoopRef loop = **(CFRunLoopRef **)((uintptr_t)locationd_slide + STEP_RUN_LOOP);
 		double first = steps_state.walk_start, active = steps_state.active;
 
 		if (loop == NULL) {
