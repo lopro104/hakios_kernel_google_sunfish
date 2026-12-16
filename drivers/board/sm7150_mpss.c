@@ -418,6 +418,7 @@ mpss_assign_rmtfs(void)
 #define IPA_SHARED_MEM_SIZE     0x54            /* BADDR (31:16) and SIZE (15:0), in 8-byte units */
 #define IPA_CANARY              0xdeadbeefu
 #include "ipa_v42_qmi.h"
+#include "sm7150_ipa.h"
 
 static uint32_t g_ipa;                          /* boot-arg modem_ipa */
 extern int coachz_baseband_enabled(void);
@@ -838,6 +839,8 @@ skip_shutdown:
 	 * (a split while it is new: the first v1-map run ended in a watchdog reset with no log) */
 	if (g_ipa_fw && !g_ipa_channels) {
 		uint32_t gsi_step = 2;
+
+		(void)sm7150_ipa_setup();       /* our own end (modem_data=1), before the modem runs */
 
 		PE_parse_boot_argn("modem_ipa_gsi", &gsi_step, sizeof(gsi_step));
 		if (gsi_step != 0) {
@@ -2438,24 +2441,6 @@ bb_qrtr_del_client(uint32_t local_port)
 	m.ctrl.client.node = 1;
 	m.ctrl.client.port = local_port;
 	qrtr_ctl_send((const struct qrtr_ctl_msg *)&m);
-}
-
-/* The data path behind the bridge's pdp_ip interfaces (QMAP mux 1-4 over the IPA): not here yet. */
-static void (*g_bb_data_receiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version);
-
-int
-coachz_modem_data_send(uint32_t mux, const uint8_t *ip, uint32_t length)
-{
-	(void)mux;
-	(void)ip;
-	(void)length;
-	return 6;                               /* ENXIO: no IPA data path yet */
-}
-
-void
-coachz_modem_data_receiver(void (*receiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version))
-{
-	g_bb_data_receiver = receiver;
 }
 
 /* QRTR flow control (af_qrtr.c qrtr_send_resume_tx): a packet with confirm_rx set wants a RESUME_TX back, else the sender stops. */
@@ -9075,7 +9060,11 @@ ipa_init_driver(void)
 	if (!g_ipa_fw || !g_ipa_modem_known || g_ipa_init_sent) {
 		return;
 	}
-	ci_setup(&g_ipa_hs);
+	if (g_ipa_uc_loaded) {
+		ci_teardown(&g_ipa_hs);         /* a restarted modem: it does not send DRIVER_INIT_COMPLETE again */
+	} else {
+		ci_setup(&g_ipa_hs);
+	}
 	n = ci_init_driver_req(m, sizeof(m), ++g_ipa_txn, g_ipa_mem_offset, g_ipa_uc_loaded);
 	g_ipa_init_sent = n != 0 && tftp_send_to(g_ipa_modem_node, g_ipa_modem_port, IPA_CLIENT_PORT, m, n);
 	hakios_say("mpss: ipa: INIT_DRIVER (%u bytes, memory offset %#x, microcontroller %s) to %u:%u: %s\n", (unsigned)n, g_ipa_mem_offset,
@@ -9118,7 +9107,8 @@ ipa_step(void)
 			continue;
 		}
 		if (step.start_modem) {
-			hakios_say("mpss: IPA HANDSHAKE COMPLETE (the data path, ipa_modem_start, is not here yet)\n");
+			hakios_say("mpss: IPA HANDSHAKE COMPLETE\n");
+			sm7150_ipa_modem_ready();
 		}
 		return;
 	}
@@ -9661,6 +9651,7 @@ mpss_run(void)
 							sweet_glink_poll();
 							MPSS_AT();
 							sweet_tftp_pump();
+							sm7150_ipa_poll();
 						}
 					} while (mach_absolute_time() < tick_end);
 				}
@@ -9714,6 +9705,9 @@ mpss_run(void)
 				(void)qrtr_ctl_pump();          /* RESUME_TX / DEL_CLIENT GLINK couldn't take earlier */
 				MPSS_AT();
 				coachz_baseband_poll();         /* the bridge's QMI requests and released clients (baseband=1) */
+				if (tick % 600 == 0) {
+					sm7150_ipa_report((unsigned)(tick / 20));
+				}
 
 				/* 4. Check crash log (item 421 in Part 9) */
 				MPSS_AT();
@@ -9804,6 +9798,7 @@ mpss_restart_cleanup(void)
 	}
 	if (g_ipa_channels) {
 		MPSS_AT();
+		sm7150_ipa_modem_gone();
 		ipa_gsi_modem_channels(2, true);
 	}
 	/* Linux's q6v5_pas stop (qcom_q6v5_unprepare): the AOP is told the image is off, so the next "on" powers it up again */
