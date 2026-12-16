@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,6 +34,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosUserMemory = 0x7b,   // hakios's own (BoardGPU.cpp userBuffer): whole pages of this process as a buffer
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
 };
 
@@ -61,11 +63,13 @@ struct DrmGemClose { uint32_t handle, pad; };
 // FourCC, 'BGRA' and so on) and PLANES
 struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 constexpr uint32_t kHakiosDescribe = 0xffffffffu;
+// struct hakios_user_memory (BoardGPU.cpp): SIZE bytes of this process from ADDRESS, whole pages; HANDLE back, the buffer
+struct HakiosUserMemory { uint64_t address, size; uint32_t handle, flags; };
 
 static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
 static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
 static_assert(sizeof(MsmWaitFence) == 32, "msm_drm.h layout");
-static_assert(sizeof(HakiosSurface) == 40, "hakios.gpu.cpp layout");
+static_assert(sizeof(HakiosSurface) == 40 && sizeof(HakiosUserMemory) == 24, "hakios.gpu.cpp layout");
 
 // what the kernel says of an IOSurface whose memory became a buffer
 struct SurfaceInfo {
@@ -146,6 +150,8 @@ private:
     uint64_t iova_;
     void* cpu_;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
+    bool foreign_ = false;   // cpu_ is the caller's own memory (Gpu::userBo), not a mapping to undo
+    std::function<void()> gone_;   // called when the GPU has let go of it (Gpu::userBo)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
 };
 
@@ -196,6 +202,12 @@ public:
     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
     // own memory, ENOMEM.
     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
+    // SIZE bytes of this process from ADDRESS, whole pages, as a buffer: the pages themselves, wired while the Bo lives
+    // and pushed out of the processor's cache by the kernel at every submission that names them, so what is written to
+    // them between two submissions is what the second one reads. Pages this process may only read are the GPU's to read
+    // only. GONE, if any, is called once the handle is closed: the memory is the caller's again. nullptr with *error
+    // when the kernel does not take them (and GONE is not called).
+    std::unique_ptr<Bo> userBo(void* address, uint64_t size, std::function<void()> gone, int* error);
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
     // handle left open for the owner to close
     void disown(std::unique_ptr<Bo> bo);

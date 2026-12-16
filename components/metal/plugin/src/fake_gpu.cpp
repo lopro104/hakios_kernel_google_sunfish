@@ -2863,6 +2863,17 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         buffers_.emplace(n->handle, std::move(b));
         return 0;
     }
+    case kHakiosUserMemory: {
+        // (what the GPU writes does not go back to the program's pages here, as it does on the phone)
+        if (size != sizeof(HakiosUserMemory)) return EINVAL;
+        auto* u = static_cast<HakiosUserMemory*>(data);
+        if (u->size == 0 || u->size % 4096 != 0 || u->address % 4096 != 0) return EINVAL;
+        Buffer b{nextIova_, std::vector<uint8_t>(u->size), reinterpret_cast<const uint8_t*>(uintptr_t(u->address))};
+        nextIova_ += (u->size + 0xffff) & ~0xffffull;
+        u->handle = nextHandle_++;
+        buffers_.emplace(u->handle, std::move(b));
+        return 0;
+    }
     case kGemInfo: {
         if (size != sizeof(MsmGemInfo)) return EINVAL;
         auto* i = static_cast<MsmGemInfo*>(data);
@@ -2939,7 +2950,9 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s->bos));
         auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s->cmds));
         for (uint32_t i = 0; i < s->nr_bos; i++) {
-            if (buffers_.count(bos[i].handle) == 0) return ENOENT;   // a buffer the GPU would not know: refused
+            auto b = buffers_.find(bos[i].handle);
+            if (b == buffers_.end()) return ENOENT;   // a buffer the GPU would not know: refused
+            if (b->second.user != nullptr) memcpy(b->second.bytes.data(), b->second.user, b->second.bytes.size());
         }
         Job job{0, {}};
         for (uint32_t i = 0; i < s->nr_cmds; i++) {

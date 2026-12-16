@@ -74,6 +74,16 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why) {
     return addressed(new Buffer(std::move(bo), length));
 }
 
+std::shared_ptr<Buffer> newBufferOver(Gpu& gpu, void* bytes, uint64_t length, std::function<void()> gone, std::string* why) {
+    int error = 0;
+    std::unique_ptr<Bo> bo = gpu.userBo(bytes, length, std::move(gone), &error);
+    if (bo == nullptr) {
+        *why = "the driver does not take " + std::to_string(length) + " bytes of the caller's memory: " + strerror(error);
+        return nullptr;
+    }
+    return addressed(new Buffer(std::move(bo), length));
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a

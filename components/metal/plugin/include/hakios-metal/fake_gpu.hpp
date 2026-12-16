@@ -232,6 +232,7 @@ private:
     struct Buffer {
         uint64_t iova;
         std::vector<uint8_t> bytes;
+        const uint8_t* user = nullptr;   // kHakiosUserMemory: the program's pages, read again at every submission that names them
     };
     struct Job {
         uint32_t fence;

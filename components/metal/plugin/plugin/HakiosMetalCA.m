@@ -3872,19 +3872,55 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
-/* The GPU's memory is the kernel's allocation and nothing else: an application's own pages cannot be handed to it as
- * they are. So the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
- * the buffer goes, as Metal promises. What the copy loses is the sharing: a write by the GPU is not seen in the caller's
- * pages, nor a later write by the caller in the GPU's. QuartzCore's one caller (CA::OGL::MetalContext::
- * copy_image_to_texture) wraps a decoded image to blit it into a texture at once, which loses neither; refusing it had
- * left those textures as whatever memory they were given. */
+/* what a shared no-copy buffer's deallocator is called with, once the GPU is done with the pages too */
+struct hm_caller_pages {
+	void (^deallocator)(void *, NSUInteger);
+	void *bytes;
+	NSUInteger length;
+};
+
+static void
+hm_caller_pages_gone(void *context)
+{
+	struct hm_caller_pages *pages = context;
+
+	pages->deallocator(pages->bytes, pages->length);
+	Block_release(pages->deallocator);
+	free(pages);
+}
+
+/* The caller's own pages as a buffer, as Metal promises: shared, so that each side sees the other's later writes. QuartzCore
+ * counts on it (CA::OGL::MetalContext::copy_image_to_texture): an image in shared memory whose address and row bytes are
+ * multiples of -deviceLinearReadOnlyTextureAlignmentBytes becomes a linear texture over such a buffer, once, is marked as
+ * live memory, and is never uploaded again -- an application's CPU-drawn backing store is drawn into, frame after frame,
+ * under the same texture. A copy, which this was, showed each of the two buffers of such a layer as it was first drawn:
+ * Messages' To: field stopped at the second digit typed (12.16).
+ * Pages the kernel does not take (not whole ones, or no room) are still copied, and said. */
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	HakiosMetalBuffer *buffer = [self newBufferWithBytes:bytes length:length options:options];
+	HakiosMetalBuffer *buffer;
 
-	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
-		"writes\n");
+	if (bytes != NULL && length != 0 && (((uintptr_t)bytes | length) & vm_kernel_page_mask) == 0) {
+		struct hm_caller_pages *pages = NULL;
+		hakios_metal_buffer *shared;
+
+		if (deallocator != nil && (pages = malloc(sizeof(*pages))) != NULL) {
+			*pages = (struct hm_caller_pages){ Block_copy(deallocator), bytes, length };
+		}
+		shared = deallocator != nil && pages == NULL ? NULL :
+			 hakios_metal_buffer_new_over([self hakiosDevice], bytes, length, pages != NULL ? hm_caller_pages_gone : NULL, pages);
+		if (shared != NULL) {
+			return [[HakiosMetalBuffer alloc] initWithHakiosDevice:self shared:shared];
+		}
+		if (pages != NULL) {
+			Block_release(pages->deallocator);
+			free(pages);
+		}
+	}
+	buffer = [self newBufferWithBytes:bytes length:length options:options];
+	HM_ONCE("a no-copy buffer of %lu bytes at %p could not share the caller's pages (%s); they are copied, so neither side sees "
+		"the other's later writes\n", (unsigned long)length, bytes, hakios_metal_error());
 	if (buffer != nil && deallocator != nil) {
 		[buffer hakiosSetDeallocator:deallocator bytes:bytes length:length];
 	}
@@ -5806,6 +5842,19 @@ hm_refuse_sampler(NSString *why)
 
 HM_REFUSES_OUT_LOUD
 
+/* the caller's pages themselves; BUFFER is this object's from here on */
+- (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device shared:(hakios_metal_buffer *)buffer
+{
+	self = [super init];
+	if (self == nil) {
+		hakios_metal_buffer_free(buffer);
+		return nil;
+	}
+	_buffer = buffer;
+	_device = [device retain];
+	return self;
+}
+
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device length:(NSUInteger)length
 {
 	self = [super init];
@@ -5881,7 +5930,8 @@ HM_REFUSES_OUT_LOUD
  * memory as they lie: a pitch and a start that are multiples of 64 bytes. Rows that are not -- QuartzCore's
  * copy_image_to_texture hands an image's own row bytes, whatever its width made them -- are copied into a texture of
  * the GPU's layout instead, as the texture is made: a copy then, not a view, so a later write to the buffer is not seen
- * through it. Its one caller writes the buffer before and never after. */
+ * through it. (QuartzCore asks for a texture over live memory only where the rows are multiples of 64 bytes, the
+ * alignment this device reports: -newBufferWithBytesNoCopy:.) */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
 {
 	MTLTextureUsage usage;

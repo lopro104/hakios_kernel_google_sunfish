@@ -92,8 +92,27 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
+std::unique_ptr<Bo> Gpu::userBo(void* address, uint64_t size, std::function<void()> gone, int* error) {
+    HakiosUserMemory u{uint64_t(uintptr_t(address)), size, 0, 0};
+    if ((*error = t_->call(kHakiosUserMemory, &u, sizeof(u))) != 0) {
+        return nullptr;
+    }
+    MsmGemInfo info{};
+    info.handle = u.handle;
+    info.info = kInfoGetIova;
+    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+        DrmGemClose c{u.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+        return nullptr;
+    }
+    std::unique_ptr<Bo> bo(new Bo(*this, u.handle, size, info.value, address));
+    bo->foreign_ = true;
+    bo->gone_ = std::move(gone);
+    return bo;
+}
+
 void Gpu::disown(Bo& bo) {
-    if (bo.cpu_ != nullptr) {
+    if (bo.cpu_ != nullptr && !bo.foreign_) {
         t_->unmap(bo.handle_, bo.cpu_);
         bo.cpu_ = nullptr;
     }
@@ -118,11 +137,12 @@ void Gpu::release(Bo& bo) {
         allocated_ -= bo.size_;
         bo.counted_ = false;
     }
-    if (bo.cpu_ != nullptr) {
+    if (bo.cpu_ != nullptr && !bo.foreign_) {
         t_->unmap(bo.handle_, bo.cpu_);
     }
     DrmGemClose c{bo.handle_, 0};
     t_->call(kGemClose, &c, sizeof(c));
+    if (bo.gone_) bo.gone_();
 }
 
 Gpu::~Gpu() {

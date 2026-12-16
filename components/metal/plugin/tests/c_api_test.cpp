@@ -183,6 +183,40 @@ TEST(c_api_the_last_reference_to_a_queue_may_go_in_a_deferred_refusal) {
     hakios_metal_close(d);
 }
 
+// A buffer over the caller's own pages reads what they hold at each submission, not what they held when it was made
+// (QuartzCore draws into a backing store under a texture it made once), and gives them back once, after its last user.
+TEST(c_api_a_buffer_over_the_callers_pages_sees_later_writes) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    const uint64_t before = hakios_metal_device_allocated_bytes(d);
+    alignas(4096) static uint8_t pages[8192];
+    int gone = 0;
+    memset(pages, 0x11, sizeof(pages));
+    CHECK(hakios_metal_buffer_new_over(d, pages + 64, 4096, nullptr, nullptr) == nullptr);   // (not whole pages)
+    hakios_metal_buffer* over = hakios_metal_buffer_new_over(d, pages, sizeof(pages), [](void* n) { ++*static_cast<int*>(n); }, &gone);
+    CHECK(over != nullptr);
+    if (over == nullptr) return;
+    CHECK(hakios_metal_buffer_contents(over) == pages);
+    CHECK_EQ(hakios_metal_device_allocated_bytes(d), before);   // (the caller's memory, not the device's)
+    hakios_metal_buffer* to = hakios_metal_buffer_new(d, 4096);
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+    for (uint8_t value : {0x11, 0x22, 0x33}) {
+        memset(pages, value, sizeof(pages));
+        hakios_metal_cb* c = hakios_metal_cb_new(q);
+        CHECK_EQ(hakios_metal_cb_copy(c, over, 4096, to, 0, 256), 0);
+        hakios_metal_cb_commit(c, nullptr, nullptr);
+        hakios_metal_cb_wait(c);
+        hakios_metal_cb_free(c);
+        CHECK_EQ(static_cast<uint8_t*>(hakios_metal_buffer_contents(to))[255], value);
+    }
+    hakios_metal_queue_free(q);
+    CHECK_EQ(gone, 0);
+    hakios_metal_buffer_free(over);
+    CHECK_EQ(gone, 1);
+    CHECK_EQ(pages[0], 0x33);
+    hakios_metal_buffer_free(to);
+    hakios_metal_close(d);
+}
+
 // A texture over a buffer at the caller's offset and pitch, both 64-bit: the end of its last row wrapped round past 2^64
 // to a small number inside the buffer, and the texture was made over memory that is not the buffer's. Twins: the same
 // texture at an offset and a pitch that fit is made, and one at the largest pitch the descriptor holds is refused only

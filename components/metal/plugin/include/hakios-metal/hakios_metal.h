@@ -100,6 +100,10 @@ uint64_t hakios_metal_gpu_id(hakios_metal_device *device);
 int hakios_metal_has_compiler(void);
 
 hakios_metal_buffer *hakios_metal_buffer_new(hakios_metal_device *device, uint64_t length);
+/* ...over LENGTH bytes of the caller's own memory (BYTES and LENGTH in whole pages), shared and not copied: the GPU reads what
+ * the pages hold at each submission. GONE(context), if not NULL, is called when the last user, the GPU's work included, is
+ * done with them, on whatever thread that is. NULL when the kernel does not take the pages; GONE is not called then. */
+hakios_metal_buffer *hakios_metal_buffer_new_over(hakios_metal_device *device, void *bytes, uint64_t length, void (*gone)(void *), void *context);
 void hakios_metal_buffer_free(hakios_metal_buffer *buffer);
 void *hakios_metal_buffer_contents(hakios_metal_buffer *buffer);
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer *buffer);

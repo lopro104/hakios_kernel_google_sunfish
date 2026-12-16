@@ -447,6 +447,18 @@ hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t le
     return r;
 }
 
+hakios_metal_buffer* hakios_metal_buffer_new_over(hakios_metal_device* d, void* bytes, uint64_t length, void (*gone)(void*), void* context) {
+    std::string why;
+    auto b = newBufferOver(*d->gpu, bytes, length, gone != nullptr ? std::function<void()>([gone, context] { gone(context); }) : nullptr, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new hakios_metal_buffer;
+    r->buffer = std::move(b);
+    return r;
+}
+
 void hakios_metal_buffer_free(hakios_metal_buffer* b) { delete b; }
 void* hakios_metal_buffer_contents(hakios_metal_buffer* b) { return b->buffer->contents(); }
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer* b) { return b->buffer->length(); }
