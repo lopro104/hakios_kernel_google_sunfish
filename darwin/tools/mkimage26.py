@@ -204,7 +204,7 @@ def trim_loctable(src, dst):
 
 
 PRUNE = False
-# --full: everything Apple's system has, all languages too (about 17 GB): what was left out as big or not needed here was
+# --full: everything Apple's system has, all languages too (10.8 GB with 27.3): what was left out as big or not needed here was
 # again and again what some program stops without (MPS's kernels, the message categorization model, Spotlight's, the safety
 # alerts' bundle, the placeholders). Left out is only what is known to do harm, each with its reason:
 #   Setup.app: the Setup Assistant would take the phone over, and it cannot be finished without Apple's activation
