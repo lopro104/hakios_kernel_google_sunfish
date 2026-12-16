@@ -15,6 +15,7 @@
  *                               files removed while "open" (orphans) and purged later; the contents and attributes
  *                               read back through the writer's own reading at the end, then IMAGE.census and
  *                               IMAGE.xattrs as for ops
+ *   apfs-wtest spread IMAGE     blocks of every chunk freed at once: given back over as many commits as it takes
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
@@ -1324,6 +1325,64 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 	return 0;
 }
 
+/*
+ * Blocks in every chunk of the container allocated, then all of them freed in one transaction: giving them back changes
+ * every chunk's bitmap, more than one commit can move in a container of many chunks (fq_chunk_budget). In the end as many
+ * blocks must be free as before.
+ */
+static int
+cmd_spread(const char *path)
+{
+	static struct apfs_w w;
+	uint64_t *at, before, bpc = 32768;
+	int err = 0, commits = 0;
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	apfs_w_set_deferred(&w, getenv("APFS_WTEST_DEFER") != NULL);
+	before = apfs_w_space(&w);
+	at = calloc(w.chunk_count, sizeof(*at));
+#define SPREAD_COMMIT() do { \
+		if ((err = apfs_w_commit(&w)) != 0) { goto bad; } \
+		commits++; \
+		if (w.defer) { \
+			struct apfs_wiolist *l = apfs_w_take_io(&w); \
+			err = apfs_w_io_write(&w.dev, w.bs, l); \
+			apfs_w_io_done(&w, l, err); \
+			if (err != 0) { goto bad; } \
+		} \
+	} while (0)
+	for (uint64_t c = 0; c < w.chunk_count; c++) {
+		if (apfs_w_queues_full(&w)) {
+			SPREAD_COMMIT();
+		}
+		w.hint = c * bpc + 20000 % (c + 1 == w.chunk_count ? 1000 : bpc);
+		if ((err = apfs_w_alloc_run(&w, 8, &at[c])) != 0) {
+			goto bad;
+		}
+	}
+	SPREAD_COMMIT();
+	for (uint64_t c = 0; c < w.chunk_count; c++) {
+		if ((err = apfs_w_free(&w, at[c], 8)) != 0) {
+			goto bad;
+		}
+	}
+	SPREAD_COMMIT();
+	for (int i = 0; i < 400 && apfs_w_space(&w) < before; i++) {
+		SPREAD_COMMIT();
+	}
+	printf("spread: %llu chunks, %d commits, free %llu, before %llu: %s\n", (unsigned long long)w.chunk_count, commits,
+	    (unsigned long long)apfs_w_space(&w), (unsigned long long)before, apfs_w_space(&w) == before ? "all back" : "LOST");
+	err = apfs_w_space(&w) != before;
+	apfs_w_close(&w);
+	close(fd_dev);
+	return err;
+bad:
+	fprintf(stderr, "spread: %d (%s) after %d commits\n", err, w.why ? w.why : "", commits);
+	return 1;
+}
+
 static struct apfs_wvol purge_v;
 
 static int
@@ -1362,6 +1421,9 @@ main(int argc, char **argv)
 {
 	if (argc >= 3 && strcmp(argv[1], "purge") == 0) {
 		return cmd_purge(argv[2]);
+	}
+	if (argc >= 3 && strcmp(argv[1], "spread") == 0) {
+		return cmd_spread(argv[2]);
 	}
 	if (argc >= 5 && strcmp(argv[1], "ops2") == 0) {
 		return cmd_ops2(argv[2], atoi(argv[3]), (uint32_t)atoi(argv[4]), argc > 5 ? atoi(argv[5]) : 10);

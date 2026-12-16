@@ -491,7 +491,10 @@ mark_main(struct apfs_w *w, uint64_t addr, uint64_t count, bool on)
 			return fail(w, EIO, on ? "a block allocated twice" : "a block freed twice");
 		}
 		bit_set(bm->data, a % bpc, on);
-		bm->dirty = true;
+		if (!bm->dirty) {
+			bm->dirty = true;
+			w->nbmdirty++;
+		}
 		ci->ci_free_count += on ? -1 : 1;
 		ci->ci_xid = w->xid;
 		cib->dirty = true;
@@ -538,12 +541,53 @@ sm64(struct apfs_w *w, uint32_t off)
 	return off + 8 <= w->sm_size ? (uint64_t *)(void *)(w->sm + off) : NULL;
 }
 
+/* The records a free queue's node holds: 16-byte keys, 8-byte values; a root's, which has the least room */
+#define FQ_PER_NODE(w)  (((w)->bs - 56 - 40) / 28)
+/* Chunk bitmaps and chunk-info blocks a commit may move beyond those changed so far (its own trees' new blocks) */
+#define FQ_IP_MARGIN    16
+/* Bitmaps the blocks given back at a transaction's start may change, with space to spare (fq_chunk_budget) */
+#define FQ_CHUNKS       24
+
+/*
+ * How many chunk bitmaps the transaction may have changed once the main queue's blocks are given back. Each one, and its
+ * chunk-info block, is a record of the internal pool's queue at the commit, and that queue's tree may have a single
+ * node, 142 records, in every container under 376 chunks (47 GB): blocks freed all over a container of more chunks than
+ * that, given back at once, made a commit that could not be written. What is over waits in the queue for the next one.
+ */
+static uint32_t
+fq_chunk_budget(struct apfs_w *w)
+{
+	uint64_t room = (uint64_t)SM(w)->sm_fq[APFS_SFQ_IP].sfq_tree_node_limit * FQ_PER_NODE(w);
+	uint64_t used = (uint64_t)w->fq[APFS_SFQ_IP].count + w->cib_count + FQ_IP_MARGIN;
+
+	if (room == 0) {
+		return UINT32_MAX;      /* (no limit given) */
+	}
+	room = room > used ? (room - used) / 2 : 1;
+	/* (little space left: as much of it back as can be) */
+	return (uint32_t)(MAIN(w)->sm_free_count > 65536 && room > FQ_CHUNKS ? FQ_CHUNKS : room);
+}
+
+/* Whether giving back ADDR..+COUNT changes a chunk bitmap that the transaction has not changed yet */
+static bool
+fq_new_chunk(struct apfs_w *w, uint64_t addr, uint64_t count)
+{
+	uint32_t bpc = SM(w)->sm_blocks_per_chunk;
+
+	for (uint64_t c = addr / bpc; c <= (addr + count - 1) / bpc && c < w->chunk_count; c++) {
+		if (w->chunk_bm[c] == NULL || !w->chunk_bm[c]->dirty) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* The blocks the queue Q holds that the transaction about to begin may have again: back to their bitmap */
 static int
 fq_flush(struct apfs_w *w, int which)
 {
 	struct apfs_wfq *q = &w->fq[which];
-	uint32_t kept = 0;
+	uint32_t kept = 0, budget = which == APFS_SFQ_MAIN ? fq_chunk_budget(w) : 0;
 	int err;
 
 	for (uint32_t i = 0; i < q->count; i++) {
@@ -551,6 +595,10 @@ fq_flush(struct apfs_w *w, int which)
 
 		/* (a block freed in transaction N is one N-1 used: free again once N is on the medium) */
 		if (e->xid > w->durable) {
+			q->ent[kept++] = *e;
+			continue;
+		}
+		if (which == APFS_SFQ_MAIN && w->nbmdirty >= budget && fq_new_chunk(w, e->paddr, e->count)) {
 			q->ent[kept++] = *e;
 			continue;
 		}
@@ -1233,8 +1281,7 @@ out:
 bool
 apfs_w_queues_full(struct apfs_w *w)
 {
-	/* (the records a node of 16-byte keys and 8-byte values holds, a root's, which has the least room) */
-	const uint64_t per = (w->bs - 56 - 40) / 28;
+	const uint64_t per = FQ_PER_NODE(w);
 
 	for (int q = 0; q < 2; q++) {
 		uint64_t limit = SM(w)->sm_fq[q].sfq_tree_node_limit, extra, need;
@@ -1244,10 +1291,11 @@ apfs_w_queues_full(struct apfs_w *w)
 		}
 		/*
 		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves; the main queue the old blocks of what is written anew (a margin). The main queue's tree
-		 * is kept to half its limit.
+		 * block it moves -- those changed so far and a margin, not all there are: with the 160 chunks of 20 GB that
+		 * was over the limit before anything had changed, and every operation waited for a commit --; the main queue
+		 * the old blocks of what is written anew (a margin). The main queue's tree is kept to half its limit.
 		 */
-		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + 8 : 512;
+		extra = q == APFS_SFQ_IP ? w->nbmdirty + w->cib_count + FQ_IP_MARGIN : 512;
 		need = (w->fq[q].count + extra + per - 1) / per;
 		if (need > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
 			return true;
@@ -1446,6 +1494,7 @@ apfs_w_commit(struct apfs_w *w)
 			return err;
 		}
 		bm->dirty = false;
+		w->nbmdirty--;
 	}
 	/* 2. the chunk-info blocks changed: each to a new block of the pool */
 	for (uint32_t c = 0; c < w->cib_count; c++) {
