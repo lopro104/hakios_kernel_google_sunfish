@@ -43,6 +43,8 @@ void coachz_baseband_new_server(uint32_t service, uint32_t version_instance, uin
 void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port);
 int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size);
 void coachz_baseband_poll(void);
+void coachz_baseband_data_poll(void);   /* only the pdp_ip queues: at every wake of the service thread */
+void sm7150_mpss_wake(void);            /* the board's service thread looks now */
 void coachz_baseband_report(unsigned second);
 /* Implemented by the board data adapter; called on the QRTR/IPA owner thread. */
 int coachz_modem_data_send(uint32_t mux, const uint8_t *ip, uint32_t length);

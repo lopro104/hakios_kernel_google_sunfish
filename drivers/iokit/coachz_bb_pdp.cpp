@@ -117,6 +117,7 @@ static errno_t bb_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
     }
   }
 }
+static constexpr uint32_t BB_PDP_QUEUE = 256;   // as many as the IPA's ring takes
 static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m)
 {
   auto *p = static_cast<bb_pdp_if *>(ifnet_softc(ifp));
@@ -126,13 +127,16 @@ static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m)
   if (!len || len > ifnet_mtu(ifp) || mbuf_copydata(m, 0, 1, &first)) { mbuf_freem(m); return EMSGSIZE; }
   const uint32_t bit = cbp_family_bit(first >> 4);
   IOLockLock(bb_pdp_lock);
-  if (!bit || !(p->families & bit) || p->blocked || p->queued == 64u) {
-    p->dropped++; IOLockUnlock(bb_pdp_lock); mbuf_freem(m); return ENETDOWN;
+  const bool down = !bit || !(p->families & bit) || p->blocked;
+  if (down || p->queued >= BB_PDP_QUEUE) {   // full is ENOBUFS: TCP slows down; ENETDOWN would be the interface gone
+    p->dropped++; IOLockUnlock(bb_pdp_lock); mbuf_freem(m); return down ? ENETDOWN : ENOBUFS;
   }
   mbuf_setnextpkt(m, nullptr);
   if (p->tail) mbuf_setnextpkt(p->tail, m); else p->head = m;
   p->tail = m; p->queued++;
+  const bool first_in = p->queued == 1;
   IOLockUnlock(bb_pdp_lock);
+  if (first_in) sm7150_mpss_wake();   // the rest go along with it
   return 0;
 }
 static void bb_pdp_receive(uint32_t mux, const uint8_t *ip, uint32_t n, uint32_t version)
@@ -218,7 +222,7 @@ static void bb_pdp_poll()
       ifnet_set_flags(p->ifp, active[i] ? IFF_RUNNING : 0, IFF_RUNNING);
       printf("COACHZ pdp: pdp_ip%u active families %u\n", i, active[i]);
     }
-    for (unsigned batch = 0; batch < 16; batch++) {
+    for (unsigned batch = 0; batch < BB_PDP_QUEUE; batch++) {
       IOLockLock(bb_pdp_lock);
       mbuf_t m = p->head;
       if (m) { p->head = mbuf_nextpkt(m); if (!p->head) p->tail = nullptr; p->queued--; mbuf_setnextpkt(m, nullptr); }
@@ -232,7 +236,7 @@ static void bb_pdp_poll()
           (active[i] & cbp_family_bit(ip[0] >> 4))) error = coachz_modem_data_send(i + 1u, ip, n);
       if (error == EBUSY) {
         IOLockLock(bb_pdp_lock);
-        if (p->queued >= 64u) { p->dropped++; IOLockUnlock(bb_pdp_lock); mbuf_freem(m); break; }
+        if (p->queued >= BB_PDP_QUEUE) { p->dropped++; IOLockUnlock(bb_pdp_lock); mbuf_freem(m); break; }
         mbuf_setnextpkt(m, p->head); p->head = m; if (!p->tail) p->tail = m; p->queued++; p->busy++;
         IOLockUnlock(bb_pdp_lock);
         break;

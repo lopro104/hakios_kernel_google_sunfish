@@ -1012,6 +1012,13 @@ glink_ring(void *context __unused, uint32_t intid __unused)
 	thread_wakeup(&glink_ring_chan);
 }
 
+/* the data path's work (sm7150_ipa.c's interrupt, a packet queued on pdp_ip) is done by the same thread */
+void
+sm7150_mpss_wake(void)
+{
+	glink_ring(NULL, 0);
+}
+
 /* until the modem rings or DEADLINE, whichever comes first */
 static void
 glink_ring_wait(uint64_t deadline)
@@ -2247,6 +2254,7 @@ extern void coachz_baseband_new_server(uint32_t service, uint32_t version_instan
 extern void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port);
 extern int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size);
 extern void coachz_baseband_poll(void);
+extern void coachz_baseband_data_poll(void);
 extern void coachz_baseband_report(unsigned second);
 
 /*
@@ -10001,6 +10009,8 @@ mpss_run(void)
 							MPSS_AT();
 							sweet_tftp_pump();
 							sm7150_ipa_poll();
+							coachz_baseband_data_poll();
+							sm7150_ipa_wait();
 						}
 					} while (mach_absolute_time() < tick_end);
 				}

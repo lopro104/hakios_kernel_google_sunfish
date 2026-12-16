@@ -202,6 +202,43 @@ events(uint32_t channel)
 	return (g_gsi.ieob_pending & (1u << c->evt_ring)) != 0 || at != g_gsi.evt_index[c->evt_ring] % c->event_count;
 }
 
+/*
+ * The GSI's interrupt (sdmmagpie.dtsi gsi-irq: GIC_SPI 432, level): completions of either direction. The handler only masks it and
+ * wakes the service thread, which clears the causes in sm7150_ipa_poll() and unmasks it in sm7150_ipa_wait(). Not attached, the
+ * 50 ms tick looks, as it did before.
+ */
+#define GSI_INTID       (32 + 432)
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+static int g_gsi_irq;                   /* 0 not tried, 1 attached, -1 could not be */
+static volatile uint32_t g_gsi_rung;    /* masked by the handler, not unmasked since */
+static uint64_t g_gsi_rings;
+
+static void
+gsi_ring(void *context __unused, uint32_t intid)
+{
+	gic_v3_spi_mask(intid);
+	g_gsi_rung = 1;
+	g_gsi_rings++;
+	sm7150_mpss_wake();
+}
+
+void
+sm7150_ipa_wait(void)
+{
+	if (g_data != DATA_SET_UP && g_data != DATA_OPEN) {
+		return;
+	}
+	if (g_gsi_irq == 0) {
+		g_gsi_irq = gic_v3_spi_attach(GSI_INTID, false, gsi_ring, NULL) == KERN_SUCCESS ? 1 : -1;
+		printf("ipa data: the GSI's interrupt %u %s\n", GSI_INTID, g_gsi_irq > 0 ? "attached" : "NOT attached: looked at every 50 ms");
+	} else if (g_gsi_irq > 0 && g_gsi_rung) {
+		g_gsi_rung = 0;
+		gic_v3_spi_unmask(GSI_INTID);
+	}
+}
+
 void
 sm7150_ipa_poll(void)
 {
@@ -232,8 +269,8 @@ sm7150_ipa_report(unsigned second)
 		return;
 	}
 	printf("ipa data: %u s: state %d, LAN rx %llu dropped %llu; modem rx %llu packets %llu dropped %llu, tx %llu dropped %llu busy %llu "
-	    "outstanding %u, buffers posted %u\n", second, g_data, g_lan_rx.packets, g_lan_rx.dropped, g_modem_rx.packets, g_modem.rx_packets,
-	    g_modem.rx_dropped, g_modem.tx_packets, g_modem.tx_dropped, g_modem.tx_busy, g_modem.tx_outstanding, g_modem_rx.outstanding);
+	    "outstanding %u, buffers posted %u, %llu interrupts\n", second, g_data, g_lan_rx.packets, g_lan_rx.dropped, g_modem_rx.packets, g_modem.rx_packets,
+	    g_modem.rx_dropped, g_modem.tx_packets, g_modem.tx_dropped, g_modem.tx_busy, g_modem.tx_outstanding, g_modem_rx.outstanding, g_gsi_rings);
 }
 
 int
