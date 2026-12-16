@@ -7504,6 +7504,77 @@ sysctl_wlan_event SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_event, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_event, "I", "post an Apple80211 event");
 
+/*
+ * kern.sweet_wlan_ps: the station's power save on the running link, for tests. 0 off, 1 on, 2 on with qcacld's whole
+ * sequence (wma_enable_sta_ps_mode), 3 / 4: a Null frame of our own that tells the AP that we sleep / are awake, and
+ * 0x80000000 | (id << 24) | value: one STA_POWERSAVE_PARAM.
+ */
+static volatile uint32_t g_ps_req;
+static volatile bool g_ps_req_set;
+
+static int
+sysctl_wlan_ps SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)g_ps_req, err = sysctl_handle_int(oidp, &v, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		g_ps_req = (uint32_t)v;
+		g_ps_req_set = true;
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_ps, "I", "set the Wi-Fi station's power save");
+
+static void
+jn_ps_param(uint32_t id, uint32_t value)
+{
+	uint8_t c[32];
+	uint32_t pp[3] = { 0, id, value };
+
+	ev("EW: sta ps param %u = %u: %s", id, value, wp_wmi("sta ps param", c, wp_cmd(c, 0x9002, 109, pp, 12)) ? "sent" : "failed");
+}
+
+static void
+jn_ps_request(uint32_t r)
+{
+	uint8_t c[32];
+	uint32_t v[2] = { 0, r != 0 };
+
+	if (r & 0x80000000u) {
+		jn_ps_param((r >> 24) & 0x7f, r & 0xffffff);
+		return;
+	}
+	if (r == 3 || r == 4) {
+		uint8_t f[24] = { 0x48, (uint8_t)(0x01 | (r == 3 ? 0x10 : 0)) };     /* data, Null; to the AP, power management */
+
+		memcpy(f + 4, jn.bssid, 6);
+		memcpy(f + 10, wp_mac, 6);
+		memcpy(f + 16, jn.bssid, 6);
+		if (jn_mgmt_tx(f, sizeof(f), r == 3 ? "Null, asleep" : "Null, awake")) {
+			for (unsigned t = 0; t < 200 && jn.mgmt_busy; t++) {
+				wp_poll();
+				sleep_ms(1);
+			}
+			ev("EW: our Null frame: %s, status %d", jn.mgmt_busy ? "no completion" : "completed", jn.mgmt_status);
+		}
+		return;
+	}
+	if (r == 2) {
+		jn_ps_param(4, 0);                              /* UAPSD */
+		jn_ps_param(6, 0);                              /* QPower */
+		jn_ps_param(0, 0);                              /* rx wake policy WAKE */
+		jn_ps_param(1, 1);                              /* tx wake threshold ALWAYS */
+		jn_ps_param(2, 0);                              /* ps-poll count NO_MAX */
+		jn_ps_param(3, 200);                            /* inactivity, ms */
+	}
+	ev("EW: station power save %u: %s", r, wp_wmi("power save", c, wp_cmd(c, 0x9001, 108, v, 8)) ? "sent" : "FAILED");
+	if (r == 2) {
+		(void)jn_vdev_param(0x04, 1, "listen interval");
+	}
+}
+
 /* kern.sweet_wlan_kick=1: behave as if the AP had kicked us (tests the rejoin path) */
 static int
 sysctl_wlan_kick SYSCTL_HANDLER_ARGS
@@ -8281,6 +8352,10 @@ wlan_station_loop(void)
 
 			wp_poll();
 			wlan_tx_pump();
+			if (g_ps_req_set) {
+				g_ps_req_set = false;
+				jn_ps_request(g_ps_req);
+			}
 			if (g_vparam != 0) {
 				uint32_t vp = g_vparam;
 
