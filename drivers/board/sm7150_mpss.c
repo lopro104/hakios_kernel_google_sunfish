@@ -6644,7 +6644,7 @@ ew_a80211_link_events(void)
 }
 
 
-static volatile uint32_t g_a80211_power = 1;           /* what Settings' Wi-Fi switch says (the radio itself stays on) */
+static volatile uint32_t g_a80211_power = 1;           /* what Settings' Wi-Fi switch says: 0 leaves the network and joins none (wlan_station_loop) */
 
 /* copy a reply of n bytes (as much as the caller has room for) out to the request's buffer */
 static int
@@ -6808,7 +6808,10 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 
 			err = copyin((user_addr_t)rq->req_data, in, MIN((size_t)rq->req_len, sizeof(in)));
 			if (err == 0) {
-				g_a80211_power = in[2];
+				if (g_a80211_power != in[2]) {
+					hakios_say("wifi: switched %s\n", in[2] ? "on" : "off");
+				}
+				g_a80211_power = in[2];         /* (the station loop looks at least every 100 ms) */
 			}
 		} else {
 			uint32_t out[6] = { 1, 1, g_a80211_power, 0, 0, 0 };
@@ -8140,6 +8143,16 @@ wlan_station_loop(void)
 		if (g_wlan_crashed || g_modem_crashed) {
 			return;
 		}
+		/*
+		 * Wi-Fi switched off: no network, no scans, until it is on again. Only the answer to wifid changed before: the link
+		 * stayed up as the default route, and mobile data was never asked for.
+		 */
+		if (g_a80211_power == 0) {
+			g_scan_req = 0;
+			wp_poll();
+			sleep_ms(50);
+			continue;
+		}
 		if (g_ujoin_pending) {
 			g_ujoin_pending = 0;
 			g_ujoin = g_ujoin_new;
@@ -8197,7 +8210,7 @@ wlan_station_loop(void)
 			/* (5 s while there is a network to look for; 30 s without one, or until wifid asks for a scan: the radio
 			 * left its channel for a scan every 5 s for good -- 72 in 6 minutes -- with nothing to join) */
 			for (unsigned t = 0, wait = g_no_conf && !g_ujoin_valid ? 30000 : 5000;
-			    t < wait && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending && !g_scan_req; t += 10) {
+			    t < wait && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending && !g_scan_req && g_a80211_power != 0; t += 10) {
 				wp_poll();
 				sleep_ms(10);
 			}
@@ -8242,7 +8255,7 @@ wlan_station_loop(void)
 		}
 		ev("EW: service running");
 		next_mon = nt_us() + 5000000;
-		while (!g_wlan_crashed && !g_modem_crashed && !jn.kicked) {
+		while (!g_wlan_crashed && !g_modem_crashed && !jn.kicked && g_a80211_power != 0) {
 			if (g_ujoin_pending) {
 				/*
 				 * The network we are on, asked for again (same name and key): nothing to leave. Leaving it fed a loop
@@ -8361,7 +8374,7 @@ wlan_station_loop(void)
 			ev("EW: the %s crashed: link down", g_modem_crashed ? "modem" : "WLAN domain");
 			return;
 		}
-		ev("EW: link lost (kicked by the AP or the firmware): joining again");
+		ev("EW: %s", g_a80211_power == 0 ? "Wi-Fi switched off: network left" : "link lost (kicked by the AP or the firmware): joining again");
 		jn_cleanup();
 		memset(&nt, 0, sizeof(nt));
 		{
