@@ -2161,6 +2161,7 @@ HM_REFUSES_OUT_LOUD
 	hakios_metal_cb *_sub;                      /* a parallel encoder's sub-encoder: its own core command buffer, which
 	                                             * the parallel encoder appends in creation order; NULL otherwise */
 	HakiosMetalTexture *_colorTexture;          /* colour attachment 0, retained until the encoder goes */
+	HakiosMetalTexture *_otherTargets[9];       /* colour attachments 1 to 7, depth and stencil, the same way: _pass has bare pointers */
 	HakiosMetalTexture *_resolveFrom[8], *_resolveTo[8];   /* each colour attachment's samples and its resolveTexture, retained */
 	unsigned _resolveLevel[8];
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
@@ -2192,6 +2193,7 @@ HM_REFUSES_OUT_LOUD
 			       colorTexture:(HakiosMetalTexture *)texture;
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture sub:(hakios_metal_cb *)sub;
+- (void)hakiosKeepTargets:(MTLRenderPassDescriptor *)descriptor;
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
 @end
 
@@ -7832,6 +7834,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 
 		hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
 
+		[encoder hakiosKeepTargets:descriptor];
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
 		return encoder;
 	}
@@ -10945,6 +10948,17 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	return self;
 }
 
+/* Metal's encoder keeps every attachment of its pass; the caller may let go of them as soon as it has the encoder (the Unity
+ * 2025 poster does, of its memoryless ones, iOS 27.3: the next draw read a freed texture) */
+- (void)hakiosKeepTargets:(MTLRenderPassDescriptor *)descriptor
+{
+	for (NSUInteger i = 1; i < 8; i++) {
+		_otherTargets[i - 1] = [(HakiosMetalTexture *)[[[descriptor colorAttachments] objectAtIndexedSubscript:i] texture] retain];
+	}
+	_otherTargets[7] = [(HakiosMetalTexture *)[[descriptor depthAttachment] texture] retain];
+	_otherTargets[8] = [(HakiosMetalTexture *)[[descriptor stencilAttachment] texture] retain];
+}
+
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor
 {
 	for (NSUInteger i = 0; i < 8; i++) {
@@ -10969,6 +10983,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 		[_resolveFrom[i] release];
 		[_resolveTo[i] release];
 	}
+	for (unsigned i = 0; i < 9; i++) [_otherTargets[i] release];
 	[_colorTexture release];
 	[_pipeline release];
 	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
