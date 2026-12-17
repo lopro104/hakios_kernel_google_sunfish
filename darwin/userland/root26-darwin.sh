@@ -292,7 +292,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard backboardd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-scanage.dylib wifid
-/hakios/lib/libhakios-board.dylib CommCenter CommCenterRootHelper CommCenterMobileHelper abm-helper abmlite WirelessRadioManagerd gpsd locationd nfcd CallAudioService CTParserService NetworkUplinkClock safetyalertsd seserviced vmd threadradiod CoreThreadCommissionerServiced wirelessinsightsd WISDeveloperSettings
+/hakios/lib/libhakios-board.dylib CommCenter CommCenterRootHelper CommCenterMobileHelper abm-helper abmlite WirelessRadioManagerd gpsd
 CONF
 if [ "${THROWS:-0}" = 1 ]; then echo "/hakios/lib/libhakios-throws.dylib audiomxd" >> "$T/etc/inject.conf"; fi
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's

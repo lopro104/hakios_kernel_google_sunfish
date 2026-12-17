@@ -8,10 +8,12 @@
  * audio server looked for its tunings in /Library/Audio/Tunings/D53g, which an iPhone 11's system has not got: every
  * equaliser bypassed, and the route of Camera's microphone failed (std::bad_variant_access in VirtualAudio).
  *
- * Every program that links libTelephonyUtil gets it (root26-darwin.sh): they all choose the radio's interface by it.
- * locationd, left out at first, took the Intel one: it registered with ARI (ice::Client::start) and waited for
- * ever, so its main thread and every client's synchronous question waited behind it (no Location Services row in
- * Settings, Camera's "Open Settings" doing nothing).
+ * The product's identity is asked for apart from the board's name: MGGetProductType and MGIsDeviceOfType look the
+ * phone up by the 20 bytes of IODeviceTree:/product's product-id (MobileGestalt's ProductHash), which say iPhone 11.
+ * WirelessRadioManagerd chose the Intel modem's coexistence driver by it and waited for ever for an answer from ARI
+ * (com.apple.commcenter.ari.rt.xpc), which CommCenter, running as the iPhone 12's, never gives -- as on an iPhone 12,
+ * where nobody asks. So these two answer as the iPhone 12 as well, where this library is (D53gAP's product-id from its
+ * device tree, 24B119; its entry in MobileGestalt's table, 27.3: product type 0x45aec720).
  *
  * So what the library has kept is made again here, by its own function, from the other name; and CommCenter's own
  * question for HWModelStr (the folder of its BCAM settings) gets it too. Nothing is done without
@@ -20,6 +22,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +35,30 @@
 #endif
 
 extern CFTypeRef MGCopyAnswer(CFStringRef question, CFDictionaryRef options);
+extern bool MGIsDeviceOfType(const void *product_id);
+extern uint64_t MGGetProductType(void);
 static int given;
+
+/* D53gAP's /product product-id (DeviceTree.d53gap, 24B119) and its product type in libMobileGestalt's table (27.3) */
+static const uint8_t board_product_id[20] = {
+	0x12, 0x97, 0x87, 0x0a, 0xe4, 0x30, 0x05, 0x07, 0x65, 0xcd, 0xaf, 0xf7, 0x6c, 0x19, 0x98, 0x21, 0x1f, 0x07, 0x22, 0x1a,
+};
+#define BOARD_PRODUCT_TYPE      0x45aec720ULL
+
+static bool
+hakios_is_device_of_type(const void *product_id)
+{
+	if (given) {
+		return product_id != NULL && memcmp(product_id, board_product_id, sizeof(board_product_id)) == 0;
+	}
+	return MGIsDeviceOfType(product_id);
+}
+
+static uint64_t
+hakios_get_product_type(void)
+{
+	return given ? BOARD_PRODUCT_TYPE : MGGetProductType();
+}
 
 static CFTypeRef
 hakios_copy_answer(CFStringRef question, CFDictionaryRef options)
@@ -45,6 +71,8 @@ hakios_copy_answer(CFStringRef question, CFDictionaryRef options)
 
 __attribute__((used, section("__DATA,__interpose"))) static const struct { const void *ours, *theirs; } interpose[] = {
 	{ (const void *)hakios_copy_answer, (const void *)MGCopyAnswer },
+	{ (const void *)hakios_is_device_of_type, (const void *)MGIsDeviceOfType },
+	{ (const void *)hakios_get_product_type, (const void *)MGGetProductType },
 };
 
 __attribute__((constructor)) static void

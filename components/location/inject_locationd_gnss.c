@@ -157,6 +157,14 @@ static const struct patch patches[] = {
 	{ "gyroonly2",   0x10120998cULL, 1, { 0x37500480 },             { 0xd503201f } },
 	{ "gyroonly3",   0x101208358ULL, 1, { 0x37500280 },             { 0xd503201f } },
 	{ "fitnessactivated", 0x1003cbfb8ULL, 1, { 0x3941e677 },        { 0x52800037 } },
+	/*
+	 * CLGnssInterference's choice of controller: an iPhone 11 (MGIsDeviceOfType on /product's product-id) has an Intel
+	 * modem, so locationd starts an ICE client and registers it with ARI, com.apple.commcenter.ari.rt.xpc -- which CommCenter,
+	 * running as the iPhone 12's here (libhakios-board), never answers: locationd's main thread and every client's
+	 * synchronous question waited for good (no Location Services in Settings). This phone has no Intel modem: the test is
+	 * skipped (tbnz to the CLEurekaModemController test, which an iPhone 11 does not pass either: no controller).
+	 */
+	{ "noicecontroller", 0x101758510ULL, 1, { 0x37000080 },        { 0x14000047 } },
 	{ "orientationconfig", 0x1004acca0ULL, 10,
 	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
 	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
