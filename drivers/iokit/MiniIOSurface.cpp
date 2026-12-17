@@ -32,6 +32,8 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 
+#include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (surface creation) */
+extern "C" unsigned int vm_page_free_count, vm_page_wire_count, memorystatus_available_pages;
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
@@ -990,8 +992,23 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
 	}
 	if (s->memory == NULL) {
-		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
-		    gSurfaceBytes >> 20);
+		static uint32_t asked;
+
+		/* why, the first times: the kernel's own answer for the same size, as BoardGPU.cpp asks (a caller may go on asking
+		 * for ever: iconservicesagent did, 4900 times, as the system went down on 2026-12-17) */
+		if (asked < 6) {
+			vm_offset_t probe = 0;
+			kern_return_t kr = kmem_alloc(kernel_map, &probe, round_page((vm_size_t) PAGE_SIZE + alloc),
+			    (kma_flags_t) (KMA_DATA_SHARED | KMA_ZERO), VM_KERN_MEMORY_IOKIT);
+
+			asked++;
+			IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use); kmem_alloc of the same: %d; free pages "
+			    "%u, wired %u, available %u\n", alloc, gSurfaceCount, gSurfaceBytes >> 20, kr, vm_page_free_count,
+			    vm_page_wire_count, memorystatus_available_pages);
+			if (kr == KERN_SUCCESS) {
+				kmem_free(kernel_map, probe, round_page((vm_size_t) PAGE_SIZE + alloc));
+			}
+		}
 		s->release();
 		*error = kIOReturnNoMemory;
 		return NULL;
