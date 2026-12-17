@@ -108,6 +108,10 @@ $DYN -DHAKIOS_BLUETOOL_LIBRARY -fblocks -dynamiclib -install_name /hakios/lib/li
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
 # the audio and haptics libraries' 24 MHz clock made the real one (components/audio/inject_timebase.c: haptics came ~45 s late)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-timebase.dylib -o "$O/libhakios-timebase.dylib" "$RN/../components/audio/inject_timebase.c"
+# the radio's programs: the iPhone 12's board for them alone (components/telephony/inject_board.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-board.dylib -framework CoreFoundation -framework IOKit -lMobileGestalt -o "$O/libhakios-board.dylib" "$RN/../components/telephony/inject_board.c"
+# a diagnostic, inserted only with THROWS=1 (root26-darwin.sh): where the audio server throws std::bad_variant_access
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-throws.dylib -lc++abi -o "$O/libhakios-throws.dylib" "$RN/../components/audio/inject_throws.c"
 # wifid: scan results given the timestamp the ioctl path leaves out (components/wifi/inject_scan_timestamp.m: auto-join
 # dropped every result as too old)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-scanage.dylib -lobjc -o "$O/libhakios-scanage.dylib" "$RN/../components/wifi/inject_scan_timestamp.m"

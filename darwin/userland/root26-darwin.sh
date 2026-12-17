@@ -292,7 +292,9 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard backboardd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-scanage.dylib wifid
+/hakios/lib/libhakios-board.dylib CommCenter CommCenterRootHelper CommCenterMobileHelper abm-helper abmlite WirelessRadioManagerd gpsd
 CONF
+if [ "${THROWS:-0}" = 1 ]; then echo "/hakios/lib/libhakios-throws.dylib audiomxd" >> "$T/etc/inject.conf"; fi
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)

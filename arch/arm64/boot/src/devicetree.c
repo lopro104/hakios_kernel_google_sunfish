@@ -112,12 +112,13 @@ static uint32_t artwork_subtype;
  * iPhone 12's (iPhone13,2, the same iOS build) is: /product's "baseband-chipset" mav20 instead of the iPhone 11's
  * Intel ice19, and a /baseband node (run.c). ABM chooses its QMI baseband manager by the chipset; MobileGestalt's
  * HasBaseband is whether a node named "baseband" is there, and without it CommCenter runs as on a Wi-Fi-only device.
- * And the board's name, the root's first "compatible" (MobileGestalt's HardwareModel): libTelephonyUtil's
- * TelephonyCapabilitiesGetHardwareModel picks the radio's driver stack by it, and N104AP (the iPhone 11) is an Intel
- * one (CommCenter's IBI drivers, ABM's libBasebandManagerICE). D53gAP is the iPhone 12's. The product (iPhone12,1)
- * and everything about the screen stay the iPhone 11's; QcomBaseband's iPad port did the same (J121AP).
+ * The board's name, the root's first "compatible" (MobileGestalt's HWModelStr), stays the iPhone 11's: the audio
+ * server's tunings and more are found by it. The radio's software, which picks its driver stack by it (N104AP is an
+ * Intel modem's), gets the iPhone 12's, D53gAP, from a library inside it (components/telephony/inject_board.c).
+ * boot-arg baseband_board=1 gives that name to everybody, as it was until 2026-12-17.
  */
 static int baseband_qcom;
+static int baseband_board;
 
 static void
 dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
@@ -127,7 +128,7 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 			dt_prop(w, props[i].name, "sRGB", 5);
 			continue;
 		}
-		if (str_eq(props[i].name, "compatible") && baseband_qcom && w->depth == 1) {
+		if (str_eq(props[i].name, "compatible") && baseband_qcom && baseband_board && w->depth == 1) {
 			/* the root's: its first string replaced, the rest ("iPhone12,1", "AppleARM") kept */
 			static const char board[] = "D53gAP";
 			const char *old = (const char *)data + props[i].offset;

@@ -164,8 +164,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
 	hc_requested = 0;
 	baseband_qcom = 0;
+	baseband_board = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		baseband_qcom |= starts_with(c, "baseband=") && (c == pi.cmdline || c[-1] == ' ') && c[9] >= '1' && c[9] <= '9';
+		baseband_board |= starts_with(c, "baseband_board=1") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
 		}
