@@ -706,8 +706,8 @@ for base in ('Applications', 'private/var/staged_system_apps'):
         with info.open('rb') as f:
             info = plistlib.load(f)
             name = info.get('CFBundleExecutable') if 'hidden' not in info.get('SBAppTags', []) else None
-        if name and ' ' not in name:        # (names are separated by blanks in kern.exec_inject)
-            names.add(name)
+        if name and not any(c in name for c in '%;\t\n'):
+            names.add(name.replace(' ', '%20'))     # (a blank ends a name in kern.exec_inject: %20 stands for it)
 # (none found is a root file system that is not there: an image without the status bar in any application)
 if not names:
     raise SystemExit(f'root26-darwin.sh: no applications in {root}/Applications: @apps would name none')
