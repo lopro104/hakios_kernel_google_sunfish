@@ -45,10 +45,14 @@ static const uint8_t board_product_id[20] = {
 };
 #define BOARD_PRODUCT_TYPE      0x45aec720ULL
 
+/* (not in gpsd: it chooses its GNSS chip's settings by the product, and with the iPhone 12's it crashed at start, every
+ * boot, 12-17 -- its board name it keeps, as before) */
+static int product_given;
+
 static bool
 hakios_is_device_of_type(const void *product_id)
 {
-	if (given) {
+	if (product_given) {
 		return product_id != NULL && memcmp(product_id, board_product_id, sizeof(board_product_id)) == 0;
 	}
 	return MGIsDeviceOfType(product_id);
@@ -57,7 +61,7 @@ hakios_is_device_of_type(const void *product_id)
 static uint64_t
 hakios_get_product_type(void)
 {
-	return given ? BOARD_PRODUCT_TYPE : MGGetProductType();
+	return product_given ? BOARD_PRODUCT_TYPE : MGGetProductType();
 }
 
 static CFTypeRef
@@ -99,6 +103,7 @@ start(void)
 		memcpy(was, kept, sizeof(was));
 		memcpy(kept, now, sizeof(now));
 		given = 1;
+		product_given = strcmp(getprogname(), "gpsd") != 0;
 		n = snprintf(line, sizeof(line), "hakios: %s: the modem's board " BOARD ": %u.%u.%u, was %u.%u.%u\n", getprogname(),
 		    now[0], now[1], now[2], was[0], was[1], was[2]);
 	}
