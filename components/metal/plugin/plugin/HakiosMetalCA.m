@@ -6439,10 +6439,15 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	return view;
 }
 
+/* the whole texture in another format, as Metal has it: every level and every slice -- all of an array's layers, a
+ * cube's six faces (one slice only made every cube's view nil: MetalANGLE's incomplete cube texture failed, and the
+ * draws of an OpenGL ES game, DDLC, were skipped for good) */
 - (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
 {
+	const NSUInteger slices = hm_layered(hakios_metal_texture_type(_texture)) ? hakios_metal_texture_depth(_texture) : 1;
+
 	return [self hakiosViewWithPixelFormat:pixelFormat textureType:[self textureType]
-					levels:NSMakeRange(0, [self mipmapLevelCount]) slices:NSMakeRange(0, 1) asked:_cmd];
+					levels:NSMakeRange(0, [self mipmapLevelCount]) slices:NSMakeRange(0, slices) asked:_cmd];
 }
 
 - (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices
