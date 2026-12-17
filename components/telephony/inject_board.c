@@ -8,6 +8,11 @@
  * audio server looked for its tunings in /Library/Audio/Tunings/D53g, which an iPhone 11's system has not got: every
  * equaliser bypassed, and the route of Camera's microphone failed (std::bad_variant_access in VirtualAudio).
  *
+ * Every program that links libTelephonyUtil gets it (root26-darwin.sh): they all choose the radio's interface by it.
+ * locationd, left out at first, took the Intel one: it registered with ARI (ice::Client::start) and waited for
+ * ever, so its main thread and every client's synchronous question waited behind it (no Location Services row in
+ * Settings, Camera's "Open Settings" doing nothing).
+ *
  * So what the library has kept is made again here, by its own function, from the other name; and CommCenter's own
  * question for HWModelStr (the folder of its BCAM settings) gets it too. Nothing is done without
  * a modem (no /baseband in the device tree).
