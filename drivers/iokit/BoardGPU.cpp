@@ -1392,7 +1392,24 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return clientSurfaceBuffer(s, request, began);
 	}
 	size = round_page_64(s->info.allocSize);
-	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	/*
+	 * The pixels as a descriptor of their own, which is what the program maps (clientMemoryForType), and not a
+	 * sub-range of s->memory: a sub-range's mappings are its parent's, and the parent is mapped into every
+	 * program that holds the surface (MiniIOSurface's addRef). Mapped, the buffer was handed that mapping (a
+	 * part of it, the same address); given back, IOConnectUnmapMemory64 found the surface's mapping again,
+	 * not the part this connection keeps, and the part stayed on the connection with the whole surface's
+	 * mapping under it, after the surface was gone: the window server kept every application's frames it had
+	 * drawn with, a full screen each, 2.4 GB of them when jetsam took it down (snap2 G: 20 freed surfaces,
+	 * 116 MB left). The loader's memory for a frame below 4 GB has no pages of the VM's: its physical range,
+	 * write-combined as the surface's own mapping of it is.
+	 */
+	if (s->scanoutLow) {
+		memory = IOMemoryDescriptor::withAddressRange(s->scanoutPhys + PAGE_SIZE, size,
+		    kIODirectionInOut | kIOMemoryMapperNone | (kIOWriteCombineCache << kIOMemoryBufferCacheShift), TASK_NULL);
+	} else {
+		memory = IOMemoryDescriptor::withAddressRange((mach_vm_address_t) (uintptr_t) (s->kbase + PAGE_SIZE), size,
+		    kIODirectionInOut, kernel_task);
+	}
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
