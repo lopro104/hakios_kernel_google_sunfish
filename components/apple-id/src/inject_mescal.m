@@ -197,10 +197,20 @@ bare_error(void)
 	    userInfo:@{ NSLocalizedDescriptionKey: @"sapd gave no signature, and this device has no FairPlay to fall back on" }];
 }
 
-static id (*old_fp_initType)(id, SEL, id, id, NSError **);
+/*
+ * An init takes over the caller's reference to self and returns one the caller owns. ARC only does that for a C
+ * function that is declared so: without it the bare signer went back autoreleased, its caller released it all the same,
+ * and -exchangeData:error: was sent to whatever took its memory (iOS 27.3: Weather, Stocks and their widgets ended on
+ * "-[CABackdropLayer exchangeData:error:]: unrecognized selector").
+ */
+typedef id (*fp_init_fn)(id __attribute__((ns_consumed)), SEL, id, id, NSError **) __attribute__((ns_returns_retained));
+static fp_init_fn old_fp_initType;
+
+static id new_fp_initType(id __attribute__((ns_consumed)) self, SEL _cmd, id type, id logKey, NSError **error)
+    __attribute__((ns_returns_retained));
 
 static id
-new_fp_initType(id self, SEL _cmd, id type, id logKey, NSError **error)
+new_fp_initType(id __attribute__((ns_consumed)) self, SEL _cmd, id type, id logKey, NSError **error)
 {
 	NSError *e = nil;
 	id result = old_fp_initType(self, _cmd, type, logKey, &e);
@@ -453,7 +463,7 @@ hakios_mescal_init(void)
 			Method cm2 = class_getInstanceMethod(fp, sel_registerName("isComplete"));
 
 			if (im != NULL) {
-				old_fp_initType = (id (*)(id, SEL, id, id, NSError **))method_getImplementation(im);
+				old_fp_initType = (fp_init_fn)method_getImplementation(im);
 				method_setImplementation(im, (IMP)new_fp_initType);
 				say("hakios: mescal: -[AMSMescalFairPlay initWithMescalType:logKey:error:] survives SAPInit failure\n");
 			}
