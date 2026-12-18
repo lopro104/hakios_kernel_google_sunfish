@@ -131,6 +131,10 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN "${BUILD_DEFS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# CoreMotion in every client of it: no sensor processor, so device motion on the application processor's fusion
+# (components/location/inject_coremotion.c; linked to CoreMotion so it is set up before this library's start)
+$DYN "${BUILD_DEFS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-motion.dylib -framework CoreMotion -o "$O/libhakios-motion.dylib" \
+	"$RN/../components/location/inject_coremotion.c"
 for f in "$O"/*.dylib "$O/HakiosAudio" "$O/HakiosVideo"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

@@ -618,6 +618,9 @@ echo "/hakios/lib/libhakios-gnss.dylib gpsd" >> $T/etc/inject.conf
 # their registration, talks to gpsd in a protocol gpsd does not serve, and blocks every client behind its
 # harvest controller's send to fairplayd, which exits as soon as it starts here.
 echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
+# CoreMotion where it runs -- the applications, SpringBoard and the posters (the wallpaper's tilt), locationd: no
+# sensor processor, so device motion on the application processor's fusion (src: components/location/inject_coremotion.c)
+echo "/hakios/lib/libhakios-motion.dylib @apps @installed SpringBoard PosterBoard CollectionsPoster locationd" >> $T/etc/inject.conf
 # Weather and the programs of its bundle that link WeatherCore (and the two others that do): the state Weather
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)
