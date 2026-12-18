@@ -51,6 +51,7 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
+#include <sys/filio.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <sys/kauth.h>
@@ -1115,9 +1116,25 @@ rpc_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 	return uiomove((caddr_t)m.b, (int)MIN(m.len, (uint32_t)uio_resid(uio)), uio);
 }
 
+/*
+ * fcntl(F_SETFL) passes O_NONBLOCK and O_ASYNC on as FIONBIO and FIOASYNC, and XNU keeps the new flag even when the
+ * device refuses them -- so a refusal only made the call say it failed: hakios-sensors, clearing O_NONBLOCK for its
+ * wait, took that for "nothing changed", never set it back, and its every read blocked from then on (its stream loop
+ * never came back to what iOS asked for: no gyroscope, 12-08 to 12-18). The reads here go by IO_NDELAY, the flag
+ * itself: there is nothing for the device to do but say yes.
+ */
+static bool
+dev_flag_ioctl(u_long cmd)
+{
+	return cmd == FIONBIO || cmd == FIOASYNC;
+}
+
 static int
 rpc_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
 {
+	if (dev_flag_ioctl(cmd)) {
+		return 0;
+	}
 	if (cmd == HAKIOS_FASTRPC_INFO) {
 		struct hakios_fastrpc_info *info = (struct hakios_fastrpc_info *)data;
 		uint32_t intents = 0;
@@ -1361,6 +1378,9 @@ qr_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __
 {
 	struct hakios_qrtr_lookup *l = (struct hakios_qrtr_lookup *)data;
 
+	if (dev_flag_ioctl(cmd)) {
+		return 0;
+	}
 	if (cmd != HAKIOS_QRTR_LOOKUP) {
 		return ENOTTY;
 	}
@@ -1493,7 +1513,7 @@ mo_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 	} else if (cmd == HK_MOTION_SET_WANT) {
 		mo_want = *(struct hk_motion_want *)data;
 		mo_want.version = 1;
-	} else {
+	} else if (!dev_flag_ioctl(cmd)) {
 		error = ENOTTY;
 	}
 	lck_mtx_unlock(&mo_lock);

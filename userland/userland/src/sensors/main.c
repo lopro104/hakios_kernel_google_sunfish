@@ -78,6 +78,8 @@ static int q_pump_wait(void)
 	int r;
 
 	if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+		if (flags >= 0)
+			(void)fcntl(fd, F_SETFL, flags);	/* XNU keeps a refused flag: put it back, or every read blocks */
 		usleep(2000);
 		return 0;
 	}
