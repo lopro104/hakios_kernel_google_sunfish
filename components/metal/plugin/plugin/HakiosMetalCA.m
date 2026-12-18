@@ -2175,6 +2175,8 @@ HM_REFUSES_OUT_LOUD
 	struct hakios_metal_viewport _viewport;
 	struct hakios_metal_scissor _scissor;
 	BOOL _hasViewport, _hasScissor;             /* unset: hakios-metal takes the whole attachment (NULL) */
+	BOOL _glMode;                               /* the pass's openGLModeEnabled: viewport and scissor y count from the bottom */
+	NSUInteger _glHeight;                       /* ... of a target this many rows high */
 	id _indirectArgs;                           /* the next draw is indirect: its words at _indirectOffset of this buffer */
 	NSUInteger _indirectOffset;
 	HakiosMetalBuffer *_vsBuffers[HM_MAX_BUFFERS];
@@ -2200,6 +2202,7 @@ HM_REFUSES_OUT_LOUD
 			       colorTexture:(HakiosMetalTexture *)texture sub:(hakios_metal_cb *)sub;
 - (void)hakiosKeepTargets:(MTLRenderPassDescriptor *)descriptor;
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
+- (void)hakiosTakeGLMode:(MTLRenderPassDescriptor *)descriptor;
 @end
 
 /* ============================================================================================================
@@ -7846,6 +7849,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 
 		[encoder hakiosKeepTargets:descriptor];
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
+		[encoder hakiosTakeGLMode:descriptor];
 		return encoder;
 	}
 }
@@ -11037,8 +11041,32 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 
 /* --- viewport and scissor: stored, handed to the draw; unset means the whole attachment (znear 0, zfar 1) --- */
 
+/*
+ * Metal's private -[MTLRenderPassDescriptor openGLModeEnabled], which AppleMetalGLRenderer sets on every pass (and on
+ * every pipeline): the viewport's and the scissor's y are GL's, counted up from the target's bottom row, while the
+ * picture keeps Metal's rows (its glReadPixels reads GL row y from row height - 1 - y). Unread, a scissored glClear
+ * landed in the other half. The height is the pass's (renderTargetHeight) or its first attachment's at its level.
+ */
+- (void)hakiosTakeGLMode:(MTLRenderPassDescriptor *)descriptor
+{
+	static SEL glMode;
+	if (glMode == NULL) glMode = sel_registerName("openGLModeEnabled");
+	_glMode = [descriptor respondsToSelector:glMode] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glMode);
+	if (!_glMode) return;
+	_glHeight = [descriptor renderTargetHeight];
+	if (_glHeight == 0) {
+		MTLRenderPassAttachmentDescriptor *a = descriptor.colorAttachments[0];
+		if (a.texture == nil) a = descriptor.depthAttachment;
+		if (a.texture == nil) a = descriptor.stencilAttachment;
+		if (a.texture != nil) _glHeight = MAX((NSUInteger)1, [a.texture height] >> a.level);
+	}
+}
+
 - (void)setViewport:(MTLViewport)viewport
 {
+	if (_glMode && _glHeight != 0) {
+		viewport.originY = (double)_glHeight - viewport.originY - viewport.height;
+	}
 	_viewport.x = viewport.originX;
 	_viewport.y = viewport.originY;
 	_viewport.width = viewport.width;
@@ -11061,6 +11089,9 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 
 - (void)setScissorRect:(MTLScissorRect)rect
 {
+	if (_glMode && _glHeight != 0) {
+		rect.y = rect.y + rect.height <= _glHeight ? _glHeight - rect.y - rect.height : 0;
+	}
 	_scissor.x = (unsigned)rect.x;
 	_scissor.y = (unsigned)rect.y;
 	_scissor.width = (unsigned)rect.width;
@@ -12338,8 +12369,10 @@ HM_REFUSES_OUT_LOUD
 	pass.depth_store_action = MTLStoreActionStore;
 	pass.stencil_store_action = MTLStoreActionStore;
 	for (unsigned i = 0; i < 7; i++) pass.more[i].store_action = MTLStoreActionStore;
-	return [[[HakiosMetalRenderCommandEncoder alloc] initWithHakiosCommandBuffer:_commandBuffer pass:&pass colorTexture:_colorTexture
-										  sub:sub] autorelease];
+	HakiosMetalRenderCommandEncoder *encoder = [[[HakiosMetalRenderCommandEncoder alloc] initWithHakiosCommandBuffer:_commandBuffer pass:&pass
+										  colorTexture:_colorTexture sub:sub] autorelease];
+	[encoder hakiosTakeGLMode:_descriptor];
+	return encoder;
 }
 
 /* every sub-encoder stores (above); a resolve asked for here is read from the descriptor's store action at the end */
