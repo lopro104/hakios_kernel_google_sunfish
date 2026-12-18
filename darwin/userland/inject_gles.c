@@ -5,8 +5,7 @@
  * Metal compiler of ours reads (NOTES: GLIR is a dead end). Mesa can (darwin/userland/eagl_app.m, eagl26.sh), but it is
  * 15 MB and too big for the boot image, so it lives on the data volume (/private/var/hakios/eagl, put there by the
  * device's install step), and loading it into every application would slow every launch for the many that never draw
- * with OpenGL ES. This small library, in the image, waits instead: once the program has OpenGLES (EAGLContext; also when
- * a framework brings it in later), EAGLContext's inits are pointed here, and the first context made loads the real
+ * with OpenGL ES. This small library, in the image, waits instead: when the program has OpenGLES (EAGLContext), EAGLContext's inits are pointed here, and the first context made loads the real
  * library, whose constructor puts Mesa's methods in their place; the init is then sent again and reaches Mesa.
  *
  * Where the real library is missing (a wiped data volume) or the program is named in /private/var/hakios/eagl/off (one
@@ -15,7 +14,6 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <mach-o/loader.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -99,18 +97,21 @@ first_init(id self, SEL cmd, uintptr_t a, uintptr_t b)
 	return ((id (*)(id, SEL, uintptr_t, uintptr_t))objc_msgSend)(self, cmd, a, b);
 }
 
-/* (objc_addLoadImageFunc's: called for every image with Objective-C, those loaded already included) */
+__attribute__((constructor))
 static void
-image_loaded(const struct mach_header *header)
+gles_start(void)
 {
-	static bool done;
-	Class c;
+	/*
+	 * Every image the program starts with is known to the Objective-C runtime before any initializer runs, so
+	 * EAGLContext is there now when the program links OpenGLES (GLKit, game engines): the usual case. A program that
+	 * loads OpenGLES later is not served. (objc_addLoadImageFunc's callback cannot do this: it runs with the runtime's
+	 * lock held, and the lookup takes it again -- os_unfair_lock_recursive_abort, the program killed, 12-18.)
+	 */
+	Class c = objc_getClass("EAGLContext");
 
-	(void)header;
-	if (done || (c = objc_getClass("EAGLContext")) == Nil) {
+	if (c == Nil) {
 		return;
 	}
-	done = true;
 	context_class = c;
 	for (size_t i = 0; i < sizeof(inits) / sizeof(inits[0]); i++) {
 		Method m = class_getInstanceMethod(c, sel_registerName(inits[i]));
@@ -119,11 +120,4 @@ image_loaded(const struct mach_header *header)
 			apple[i] = method_setImplementation(m, (IMP)first_init);
 		}
 	}
-}
-
-__attribute__((constructor))
-static void
-gles_start(void)
-{
-	objc_addLoadImageFunc(image_loaded);
 }
