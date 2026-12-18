@@ -29,6 +29,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <mach/mach_time.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 typedef int GLclampx;              /* OpenGL ES 1 (gl.xml), not in the desktop headers */
@@ -312,12 +313,52 @@ my_renderbufferStorage(__unsafe_unretained id self, SEL _cmd, NSUInteger target,
 	return YES;
 }
 
+static BOOL present(__unsafe_unretained id self);
+
+/*
+ * A frame-rate summary, for measuring: only where the file FPS_FLAG exists when the library loads (looked at once),
+ * then one line every two seconds -- presents per second, and the share of the time inside -presentRenderbuffer:
+ * (mostly glFinish: waiting for the GPU). Nothing per frame.
+ */
+#define FPS_FLAG "/private/var/hakios/eagl/fps"
+static bool gFps;
+
 static BOOL
 my_presentRenderbuffer(__unsafe_unretained id self, SEL _cmd, NSUInteger target)
 {
-	struct eagl_private *p = *private_of(self);
 	(void)_cmd;
 	(void)target;
+	if (!gFps) {
+		return present(self);
+	}
+	static uint64_t since, inside;
+	static unsigned frames;
+	static mach_timebase_info_data_t tb;
+	const uint64_t t0 = mach_absolute_time();
+	const BOOL shown = present(self);
+	const uint64_t t1 = mach_absolute_time();
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+		since = t0;
+	}
+	frames++;
+	inside += t1 - t0;
+	const double span = (double)(t1 - since) * tb.numer / tb.denom / 1e9;
+	if (span >= 2.0) {
+		say("%.1f frames a second, %.1f ms a present (%.0f%% of the time in present)\n", frames / span,
+		    (double)inside * tb.numer / tb.denom / 1e6 / frames, 100.0 * (double)inside / (double)(t1 - since));
+		since = t1;
+		inside = 0;
+		frames = 0;
+	}
+	return shown;
+}
+
+static BOOL
+present(__unsafe_unretained id self)
+{
+	struct eagl_private *p = *private_of(self);
 	if (p->layer == nil || p->width <= 0 || p->height <= 0) {
 		return NO;
 	}
@@ -487,6 +528,10 @@ eagl_start(void)
 
 	if (context == Nil) {
 		return;                         /* a program without OpenGLES */
+	}
+	gFps = access(FPS_FLAG, F_OK) == 0;
+	if (gFps) {
+		say("frame-rate summary on (%s)\n", FPS_FLAG);
 	}
 	replace(context, "initWithAPI:", (IMP)my_initWithAPI, NULL);
 	replace(context, "initWithAPI:sharegroup:", (IMP)my_initWithAPI_sharegroup, NULL);
