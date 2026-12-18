@@ -39,6 +39,8 @@ static int starts_with(const char *s, const char *prefix);
  */
 static int cores_left_on;
 
+static int kernel_failed;   /* the kernel panicked or faulted early (run_kernel): what loader.c holds on the screen */
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -915,6 +917,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 #undef KERNEL_WORDS
 #undef IN_RAM
+	/* a panic's text (panic_spin_forever's "== PANIC ==") or an early exception: one-shot mode holds it on the screen */
+	if (reason == 1) {
+		kernel_failed = 1;
+	}
+	for (uint64_t i = 0; klog != NULL && i + 11 <= klog_len && !kernel_failed; i++) {
+		kernel_failed = memcmp(klog + i, "== PANIC ==", 11) == 0;
+	}
 	write_logs(klog, klog_len);
 	return 1;
 }

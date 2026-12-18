@@ -1005,6 +1005,25 @@ hv_wdt_feed(void)
 }
 
 /*
+ * panic_hold=N (boot-arg, off by default): a panic's text stays on the screen N seconds, the watchdog fed, before the
+ * way back to the loader. Where that way does not come back -- OpenDuet on the Pixel 4a, ended by the watchdog every
+ * time -- the screen is the only place the panic is seen, and it was there for a moment.
+ */
+void
+loader_panic_hold(void)
+{
+	uint32_t secs = 0;
+
+	if (!PE_parse_boot_argn("panic_hold", &secs, sizeof(secs)) || secs == 0) {
+		return;
+	}
+	for (uint64_t i = 0; i < (uint64_t)secs * 10; i++) {
+		hv_wdt_feed();
+		delay(100000);
+	}
+}
+
+/*
  * For the boot processor while the system sleeps (psci_smp_sleep_boot_cpu()), when no thread call runs: the watchdog fed
  * and the heartbeat raised (FEED), as hv_wdt_pet() does, so that neither the hypervisor nor a watching loader takes a
  * sleeping kernel for a hung one. Says whether the host has asked for the run to end: the system wakes for that.

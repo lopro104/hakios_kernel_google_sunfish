@@ -141,6 +141,20 @@ efi_main(efi_handle image, efi_system_table *st)
 	if (have_payload) {
 		run_kernel(0, 0);
 	}
+	/*
+	 * A panic with nowhere to keep it (no USB, no logdump: OpenDuet on the Pixel 4a) was on the screen for a moment
+	 * before the reset: held there for a minute, long enough to photograph. A kernel that returned in order resets now.
+	 */
+	if (kernel_failed) {
+		print("\nTHE KERNEL PANICKED: the log above stays for 60 s, then the phone restarts\n");
+		flush_log();
+		for (int i = 0; i < 600; i++) {
+			if (wdt_armed) {
+				smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+			}
+			BS->stall(100000);
+		}
+	}
 	reboot();
 	return 0;
 }
