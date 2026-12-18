@@ -1548,6 +1548,10 @@ hm_refl_descriptor(MTLDataType type)
 - (NSArray *)vertexArguments { return @[]; }
 - (NSArray *)fragmentArguments { return @[]; }
 - (NSArray *)tileArguments { return @[]; }
+/* What Metal's own reflection carries here is the device's -pipelineFlagsWith...Variant: (_MTLDevice: 0, which this
+ * plug-in keeps). AppleMetalGLRenderer reads it for every pipeline it makes (-[GLRRenderPipelineStateES
+ * initWithPipelineState:reflection:]); without it a scissored glClear threw "unrecognized selector". */
+- (uint64_t)usageFlags { return 0; }
 @end
 
 @interface HakiosReflCompute : MTLComputePipelineReflection {
@@ -1560,6 +1564,7 @@ hm_refl_descriptor(MTLDataType type)
 - (void)dealloc { [_bindings release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
 - (NSArray *)arguments { return @[]; }
+- (uint64_t)usageFlags { return 0; }   /* (as the render pipeline's: _MTLDevice -pipelineFlagsWithComputeVariant: is 0) */
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
@@ -11317,6 +11322,16 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 {
 	_frontFacingWinding = winding;
 	_pass.winding = (unsigned)winding;
+}
+
+/* A later Metal's (no protocol here declares it; AppleMetalGLRenderer sets 1 on every encoder, GL's last-vertex rule):
+ * the pass struct's PROVOKING_LAST, PC_PRIMITIVE_CNTL_0's bit in each draw after */
+- (void)setProvokingVertexMode:(NSUInteger)mode
+{
+	_pass.provoking_last = mode == 1;
+	if (mode > 1) {
+		snprintf(_refused, sizeof(_refused), "provoking vertex mode %lu is not served", (unsigned long)mode);
+	}
 }
 
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode

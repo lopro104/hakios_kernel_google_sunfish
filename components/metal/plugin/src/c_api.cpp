@@ -1749,6 +1749,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         if (pass->depth_state_set) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
         d.cullMode = pass->cull_mode;
         d.winding = pass->winding;
+        d.provokingLast = pass->provoking_last != 0;
         if (pass->stencil_state_set) {
             auto face = [](const hakios_metal_render_pass::hakios_metal_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};

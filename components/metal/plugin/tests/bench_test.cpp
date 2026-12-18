@@ -34,7 +34,7 @@ TEST(bench_draws_through_c) {
     CHECK(rt != nullptr && p != nullptr);
     if (rt == nullptr || p == nullptr) return;
     hakios_metal_queue* q = hakios_metal_queue_new(d);
-    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     double encoding = 0;
     long draws = 0;
     for (int b = 0; b < buffers; b++) {

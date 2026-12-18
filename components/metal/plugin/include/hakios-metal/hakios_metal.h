@@ -490,6 +490,9 @@ struct hakios_metal_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	hakios_metal_texture *resolve[8];
 	unsigned resolve_level[8];
+	/* -setProvokingVertexMode: (a later Metal's, which AppleMetalGLRenderer sets to 1 for GL's rule): 1 a flat
+	 * varying takes the primitive's LAST vertex's value, 0 (Metal's default) its first */
+	unsigned provoking_last;
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,

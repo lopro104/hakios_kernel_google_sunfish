@@ -2103,8 +2103,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             : orderedSysmem ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                             : grasScCntlSysmem());
         // primitive restart on for an indexed draw (Metal restarts at the all-ones index; tu6_draw_common's primitive_restart,
-        // :5851-5862, which is off for a draw without indices, where the index register would be stale)
-        reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0, draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u);
+        // :5851-5862, which is off for a draw without indices, where the index register would be stale), and the provoking
+        // vertex the last one when asked (fd6_rasterizer.cc: PROVOKING_VTX_LAST for GL's rule; one bit on a6xx)
+        reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0,
+            (draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u) |
+                (draw.provokingLast ? A6XX_PC_PRIMITIVE_CNTL_0_PROVOKING_VTX_LAST : 0u));
     }
     // 16. the viewport and the scissors (tu6_emit_viewport, tu_pipeline.cc:2432-2540; tu6_emit_scissor :2657-2688):
     // GRAS_CL_VPORT[0]'s six floats with Metal's NEGATIVE y scale (viewportWords: NDC y up, row 0 at the top -- reasoning
