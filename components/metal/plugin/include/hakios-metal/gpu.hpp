@@ -32,6 +32,7 @@ enum Request : uint32_t {
     kGemCpuFini = 0x45,
     kGemSubmit = 0x46,
     kWaitFence = 0x47,
+    kGemMadvise = 0x48,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
     kHakiosUserMemory = 0x7b,   // hakios's own (BoardGPU.cpp userBuffer): whole pages of this process as a buffer
@@ -44,6 +45,7 @@ struct MsmGemNew { uint64_t size; uint32_t flags, handle; };
 struct MsmGemInfo { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
 struct MsmGemCpuPrep { uint32_t handle, op; MsmTimespec timeout; };
 struct MsmGemCpuFini { uint32_t handle; };
+struct MsmGemMadvise { uint32_t handle, madv, retained; };   // madv: WILLNEED 0, DONTNEED 1
 struct MsmSubmitCmd { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; };
 struct MsmSubmitBo { uint32_t flags, handle; uint64_t presumed; };
 struct MsmGemSubmit {
@@ -139,6 +141,7 @@ public:
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    Gpu& gpu() const { return gpu_; }
 
 private:
     friend class Gpu;
@@ -235,6 +238,10 @@ public:
     // until the GPU is done with the buffer (as Metal's -waitUntilCompleted needs for a buffer the CPU reads next)
     int cpuPrep(const Bo& bo, uint32_t op, int64_t timeoutNs);
     void cpuFini(const Bo& bo);
+
+    // Metal's purgeable states (-setPurgeableState:): NEEDED false lets the kernel take the buffer's memory back (msm's
+    // madvise DONTNEED), true asks for it again; *RETAINED whether its contents survived. 0 or an errno.
+    int madvise(const Bo& bo, bool needed, bool* retained);
 
     Transport& transport() { return *t_; }
 

@@ -556,6 +556,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	MTLPurgeableState _purgeable;               /* -setPurgeableState:'s last (0 until asked: NonVolatile) */
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device length:(NSUInteger)length;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
@@ -5927,13 +5928,31 @@ HM_REFUSES_OUT_LOUD
 	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
 }
 
-/* the kernel holds the pages from allocation to release, so a buffer here is never volatile, whatever was asked */
+/*
+ * Metal's purgeable states, which Core Animation sets on its caches (Volatile while unused, NonVolatile before it draws
+ * with them again): the kernel is told (msm's madvise, BoardGPU.cpp) and may take a volatile buffer's memory back. The
+ * answer is the state BEFORE the call, Empty when the contents were taken meanwhile -- what tells the caller to make
+ * them again. KeepCurrent asks without changing. (The kernel counts volatile buffers and purges none yet.)
+ */
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
-	if (state == MTLPurgeableStateVolatile || state == MTLPurgeableStateEmpty) {
-		HM_ONCE("a buffer was asked to become purgeable; the kernel does not purge GPU memory here, so it stays non-volatile\n");
+	MTLPurgeableState was = _purgeable != 0 ? _purgeable : MTLPurgeableStateNonVolatile;
+
+	if (state == MTLPurgeableStateKeepCurrent || _buffer == NULL || _callerBytes != NULL) {
+		return was;                             /* (a no-copy buffer's pages are its caller's: never given up) */
 	}
-	return MTLPurgeableStateNonVolatile;
+	if (state == MTLPurgeableStateEmpty) {
+		state = MTLPurgeableStateVolatile;      /* (dropped now or later: either way made again before use) */
+	}
+	const int kept = hakios_metal_buffer_set_needed(_buffer, state == MTLPurgeableStateNonVolatile);
+	if (kept < 0) {
+		return was;                             /* refused: as it was */
+	}
+	if (was == MTLPurgeableStateVolatile && kept == 0) {
+		was = MTLPurgeableStateEmpty;
+	}
+	_purgeable = state;
+	return was;
 }
 
 /* A texture over the buffer's own bytes (hakios-metal: Texture::overBuffer), when the rows are ones the TP takes from

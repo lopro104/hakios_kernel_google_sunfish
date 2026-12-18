@@ -255,4 +255,11 @@ void Gpu::cpuFini(const Bo& bo) {
     t_->call(kGemCpuFini, &f, sizeof(f));
 }
 
+int Gpu::madvise(const Bo& bo, bool needed, bool* retained) {
+    MsmGemMadvise m{bo.handle(), needed ? 0u : 1u, 1};
+    int e = t_->call(kGemMadvise, &m, sizeof(m));
+    if (retained != nullptr) *retained = e != 0 || m.retained != 0;   // (refused: nothing was taken either)
+    return e;
+}
+
 }  // namespace hakios::metal

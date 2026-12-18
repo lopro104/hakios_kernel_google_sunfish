@@ -67,6 +67,19 @@ TEST(c_api_copy_and_callbacks) {
     CHECK(strlen(hakios_metal_error()) > 0);
 }
 
+// Metal's purgeable states reach the kernel (madvise) and come back as "retained" while it purges nothing
+TEST(c_api_a_buffer_marked_volatile_keeps_its_contents) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    CHECK(d != nullptr);
+    hakios_metal_buffer* b = hakios_metal_buffer_new(d, 4096);
+    memset(hakios_metal_buffer_contents(b), 0x5a, 4096);
+    CHECK_EQ(hakios_metal_buffer_set_needed(b, 0), 1);
+    CHECK_EQ(hakios_metal_buffer_set_needed(b, 1), 1);
+    CHECK_EQ(static_cast<uint8_t*>(hakios_metal_buffer_contents(b))[4095], 0x5a);
+    hakios_metal_buffer_free(b);
+    hakios_metal_close(d);
+}
+
 namespace {
 void freeItself(hakios_metal_cb* cb, void* context) {
     hakios_metal_cb_free(cb);   // the last reference, let go inside its own callback

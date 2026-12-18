@@ -3003,6 +3003,10 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
     case kGemCpuPrep:
     case kGemCpuFini:
         return 0;
+    case kGemMadvise:   // (the kernel's: kept and counted, never purged yet)
+        if (size < sizeof(MsmGemMadvise)) return EINVAL;
+        static_cast<MsmGemMadvise*>(data)->retained = 1;
+        return 0;
     default:
         return ENOSYS;
     }

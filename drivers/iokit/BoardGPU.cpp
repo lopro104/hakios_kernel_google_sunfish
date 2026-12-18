@@ -147,6 +147,8 @@ struct msm_wait_fence {
 struct msm_gem_madvise {
 	uint32_t handle, madv, retained;
 };
+#define MSM_MADV_WILLNEED       0
+#define MSM_MADV_DONTNEED       1
 struct msm_submitqueue {
 	uint32_t flags, prio, id;
 };
@@ -486,6 +488,7 @@ struct gpu_buffer {
 	uint64_t                        flushSize;      /* what of it is pushed out of the cache, when not all (0: all) */
 	IOMemoryMap *                   map;            /* a kHakiosHost buffer's pages in the kernel (for the cache pushes) */
 	uint32_t                        flushed;        /* the submission (fFlushes) that last looked at it for the cache: once a submission */
+	bool                            dontNeed;       /* madvise DONTNEED: Metal's setPurgeableState: volatile (counted, not yet purged) */
 };
 
 /*
@@ -580,6 +583,7 @@ class HakiosGPUUserClient : public IOUserClient
 public:
 	bool says(uint64_t address, const char * which);
 	void memoryUse(uint64_t * own, uint64_t * surfaces, uint32_t * buffers, uint64_t * kept) const;
+	uint64_t dontNeedBytes(void) const;
 	const char * line(uint64_t own, uint64_t surfaces, uint32_t buffers, uint64_t kept)
 	{
 		static char text[96];   /* (with gGPULock held: one caller at a time) */
@@ -621,6 +625,20 @@ HakiosGPUUserClient::memoryUse(uint64_t * own, uint64_t * surfaces, uint32_t * b
 		}
 	}
 	*kept = fKeptBytes;
+}
+
+/* With the lock held: the bytes of its own buffers the client said it does not need (madvise DONTNEED) */
+uint64_t
+HakiosGPUUserClient::dontNeedBytes(void) const
+{
+	uint64_t bytes = 0;
+
+	for (uint32_t i = 0; fBuffers != NULL && i < GPU_BUFFERS; i++) {
+		if (fBuffers[i].memory != NULL && fBuffers[i].surface == NULL && fBuffers[i].dontNeed) {
+			bytes += fBuffers[i].size;
+		}
+	}
+	return bytes;
 }
 
 /* With the lock held: the kept buffers given back longer than AGE ago let go (AGE 0: all of them); the bytes let go */
@@ -723,12 +741,14 @@ hakios_gpu_memory_report(char * out, size_t room)
 			continue;
 		}
 		c->memoryUse(&own, &surfaces, &buffers, &kept);
+		uint64_t dontNeed = c->dontNeedBytes();
 		clients++;
 		allOwn += own;
 		allSurfaces += surfaces;
 		allKept += kept;
 		if (at < room) {
-			at += (size_t) snprintf(out + at, room - at, "%s\n", c->line(own, surfaces, buffers, kept));
+			at += (size_t) snprintf(out + at, room - at, "%s, volatile %4llu MB\n", c->line(own, surfaces, buffers, kept),
+			    dontNeed >> 20);
 		}
 	}
 	if (at < room) {
@@ -856,6 +876,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	slot->surface = NULL;
 	slot->map = NULL;
 	slot->client = false;
+	slot->dontNeed = false;
 	fBufferCount--;
 	fBufferBytes -= b->size;
 
@@ -2180,7 +2201,19 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		slowWait("fence", waitBegan);
 		break;
 	case kMsmGemMadvise:
-		r.madvise.retained = 1;
+		/*
+		 * Metal's -setPurgeableState: (HakiosMetal; Core Animation marks its caches volatile, 12-18): the buffer's wish
+		 * is kept and counted (kern.hakios.gpu_memory's "volatile"). Nothing is purged yet -- a purge must first take
+		 * the pages out of the GPU's tables, after its last submission -- so the contents are always retained.
+		 */
+		IOLockLock(gGPULock);
+		if ((b = buffer(r.madvise.handle)) == NULL || r.madvise.madv > MSM_MADV_DONTNEED) {
+			ret = kIOReturnBadArgument;
+		} else {
+			b->dontNeed = r.madvise.madv == MSM_MADV_DONTNEED;
+			r.madvise.retained = 1;
+		}
+		IOLockUnlock(gGPULock);
 		break;
 	case kMsmSubmitQueueNew:
 		r.queue.id = ++fNextQueue;

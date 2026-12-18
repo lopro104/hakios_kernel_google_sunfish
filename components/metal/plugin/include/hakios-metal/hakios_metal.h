@@ -108,6 +108,9 @@ void hakios_metal_buffer_free(hakios_metal_buffer *buffer);
 void *hakios_metal_buffer_contents(hakios_metal_buffer *buffer);
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer *buffer);
 uint64_t hakios_metal_buffer_gpu_address(hakios_metal_buffer *buffer);
+/* Metal's purgeable states: NEEDED 0 lets the kernel take the buffer's memory back (volatile), 1 asks for it again
+ * (non-volatile). 1: its contents are still there; 0: they were taken (Metal's Empty); -1: the kernel refused */
+int hakios_metal_buffer_set_needed(hakios_metal_buffer *buffer, int needed);
 
 /* a .metallib's bytes (thin or universal), copied; NULL when the file does not hold together, with the reason */
 hakios_metal_library *hakios_metal_library_open(const void *data, size_t size);

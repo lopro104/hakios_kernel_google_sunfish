@@ -463,6 +463,11 @@ void hakios_metal_buffer_free(hakios_metal_buffer* b) { delete b; }
 void* hakios_metal_buffer_contents(hakios_metal_buffer* b) { return b->buffer->contents(); }
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer* b) { return b->buffer->length(); }
 uint64_t hakios_metal_buffer_gpu_address(hakios_metal_buffer* b) { return b->buffer->gpuAddress(); }
+int hakios_metal_buffer_set_needed(hakios_metal_buffer* b, int needed) {
+    bool retained = true;
+    const Bo& bo = b->buffer->bo();
+    return bo.gpu().madvise(bo, needed != 0, &retained) != 0 ? -1 : retained ? 1 : 0;
+}
 
 // --- textures and samplers ---------------------------------------------------------------------------------------------
 
