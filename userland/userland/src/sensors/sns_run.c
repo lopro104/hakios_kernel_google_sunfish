@@ -152,6 +152,23 @@ static void mdump_sample(const struct motion_sample *m, uint64_t ts)
 		mdump_close("30 MB");
 }
 
+/*
+ * The DSP's sample times are its QTimer's ticks, 19.2 MHz, and stay so in here (the orientation's filter, the fusion);
+ * Darwin's mach time counts the same timer at hw.tbfrequency (24 MHz on this kernel). A time leaving for Darwin
+ * (/dev/hakios-motion) is made mach time here: taken as it was, backboardd's events ran at 0.8 of real time,
+ * a fifth of the uptime behind (12-18).
+ */
+static uint64_t qtimer_to_mach(uint64_t ticks)
+{
+	static uint64_t per_s;	/* mach ticks a second */
+	if (!per_s) {
+		mach_timebase_info_data_t b;
+		mach_timebase_info(&b);
+		per_s = b.numer ? 1000000000ull * b.denom / b.numer : 19200000ull;
+	}
+	return (uint64_t)((unsigned __int128)ticks * per_s / 19200000ull);
+}
+
 /* B46: feed the fusion; after a gyro sample, a report once >= 10 ms since the last one. */
 static void dm_feed(const struct motion_sample *m)
 {
@@ -223,7 +240,7 @@ static void dm_feed(const struct motion_sample *m)
 		memcpy(d.bytes, &r, sizeof(r));
 	}
 	d.type = MOTION_TYPE_DEVMOTION;
-	d.ts_mach = ts;
+	d.ts_mach = qtimer_to_mach(ts);
 	if (write(motion_fd, &d, sizeof(d)) == (ssize_t)sizeof(d))
 		dm_written++;
 	else if (write_errors++ < 5)
@@ -327,6 +344,10 @@ static void out(void *ctx, struct sensor *s, const struct motion_sample *m)
 		 * back in time either. */
 		t = *m;
 		t.ts_mach = mach_absolute_time();
+		m = &t;
+	} else if (m->ts_mach) {
+		t = *m;
+		t.ts_mach = qtimer_to_mach(m->ts_mach);
 		m = &t;
 	}
 	if (write(motion_fd, m, sizeof(*m)) == (ssize_t)sizeof(*m))

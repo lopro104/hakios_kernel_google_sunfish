@@ -11,6 +11,11 @@
  * SPU services do not exist, the fusion fails to open ("[FastPath] Failed to open because of null service ref"), and
  * CMDeviceMotion never comes -- no Level, no compass, no tilting wallpaper.
  *
+ * CoreMotion's own asserts name the two: bit 5 is motionCaps().deviceMotion6Service, bit 6 deviceMotionService. Of
+ * the getter's 98 callers, those that test either bit within 40 instructions of the call (12-18) are those asserts,
+ * in the SPU-only CLCompass7 and 6-axis service, and showDeviceMovementDisplay; none is for hardware we have. A test
+ * further on (as the fusion's own, 77 instructions after its call) is not ruled out by that.
+ *
  * So both bits are cleared in the value the getter (0x1a8d3b5bc) keeps after its first call, once, at load. Bit 5
  * alone is not enough: bit 6's path needs a service we do not have either (measured 12-18: with bit 5 alone, 0
  * device-motion updates; with both, 85 in 6 s and gravity right). locationd's own copy of the choice is changed in
@@ -19,6 +24,7 @@
  * The getter is called first, so the value is CoreMotion's own; then its code and its value are checked against what
  * 24C65 has, and on any other build nothing is touched (one line says so).
  */
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,9 +44,13 @@ say(const char *what)
 {
 	char line[256];
 	int n = snprintf(line, sizeof(line), "hakios-motion[%d]: %s\n", getpid(), what);
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);   /* (an app's or daemon's stderr is /dev/null) */
 
-	if (n > 0) {
-		(void)write(STDERR_FILENO, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+	if (n > 0 && fd >= 0) {
+		(void)write(fd, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+	}
+	if (fd >= 0) {
+		close(fd);
 	}
 }
 

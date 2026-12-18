@@ -22,7 +22,7 @@ const struct sensor_kind sensor_kinds[] = {
 };
 const int sensor_nkinds = sizeof(sensor_kinds) / sizeof(sensor_kinds[0]);
 
-#define TICKS_PER_S 19200000ull		/* SEE timestamps: the 19.2 MHz QTimer (= mach_absolute_time here) */
+#define TICKS_PER_S 19200000ull		/* SEE timestamps: the 19.2 MHz QTimer (mach time counts it at hw.tbfrequency: sns_run.c qtimer_to_mach) */
 
 const struct sensor_kind *sensor_kind_find(const char *name)
 {
