@@ -13,8 +13,16 @@
  * (its keys), then the kernel's reset vector, resume_idle_cpu, arm_init_idle_cpu (timer, event stream), our
  * resumed half (GIC CPU interface, the frame disarmed) and cpu_idle_exit(TRUE) -- back into machine_idle's caller.
  *
+ * The next timer alone is not enough: a core is woken for much else (another core's IPI for a thread made runnable,
+ * a device), and powered down then it pays the exit (about 1 ms) for nothing. Measured 12-18: cpu2 powered down
+ * 10488 times for 0.71 ms each, against 3.2 ms to be worth it, and a mach message round trip between two threads
+ * took 143 us (41 us with the other cores kept busy). So, as Linux's menu governor does, each core keeps how long its
+ * last IDLE_HISTORY idles really lasted (WFI ones too) and powers down only while fewer than half of them were too
+ * short to be worth it.
+ *
  * kern.hakios.cpuidle: per core, the idles seen, those powered down (and for how long), those the firmware ended
- * early or refused, and those too short to be worth it. Nothing is logged per idle.
+ * early or refused, those too short to be worth it by the next timer, and those kept in WFI by the core's recent
+ * idles. Nothing is logged per idle.
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -60,13 +68,17 @@ extern void hakios_cpu_wakes(int cpu, uint64_t *irq, uint64_t *timer, uint64_t s
 #define BIG_EXIT_US             1244
 
 struct idle_core {
-	uint64_t idles, downs, early, refused, short_ones;
+	uint64_t idles, downs, early, refused, short_ones, recent_short;
 	uint64_t down_ns, down_at;
+	uint64_t recent[8];                     /* the last IDLE_HISTORY idles' lengths, mach time */
+	unsigned recent_at;
 	int64_t last_rc;
 	uint64_t gap[8];                        /* idles by the time to the next timer (HIST_US) */
 	vm_offset_t frame;
 	bool ready;
 } __attribute__((aligned(64)));
+
+#define IDLE_HISTORY            8
 
 static struct idle_core idle_cores[IDLE_CORES];
 static uint32_t idle_mask;
@@ -86,6 +98,24 @@ static void
 frame_interrupt(void *context, uint32_t intid __unused)
 {
 	frame_disarm(context);
+}
+
+static inline void
+recent_note(struct idle_core *c, uint64_t length)
+{
+	c->recent[c->recent_at++ % IDLE_HISTORY] = length;
+}
+
+/* whether at least half of the core's last idles were shorter than WORTH */
+static inline bool
+recent_short(const struct idle_core *c, uint64_t worth)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < IDLE_HISTORY; i++) {
+		n += c->recent[i] < worth;
+	}
+	return n >= IDLE_HISTORY / 2;
 }
 
 static void
@@ -114,6 +144,13 @@ idle_enter(int cpu, uint64_t deadline, bool big)
 	if (deadline <= now || deadline - now < (big ? big_worth_abs : little_worth_abs)) {
 		c->short_ones++;
 		__builtin_arm_wfi();
+		recent_note(c, mach_absolute_time() - now);
+		return;
+	}
+	if (recent_short(c, big ? big_worth_abs : little_worth_abs)) {
+		c->recent_short++;
+		__builtin_arm_wfi();
+		recent_note(c, mach_absolute_time() - now);
 		return;
 	}
 	absolutetime_to_nanoseconds(deadline - now, &ns);
@@ -129,6 +166,7 @@ idle_enter(int cpu, uint64_t deadline, bool big)
 	rc = psci_smp_cpu_suspend(POWER_COLLAPSE);
 	/* here only when the core did not power down: ended early (0) or refused (< 0) */
 	frame_disarm(c);
+	recent_note(c, mach_absolute_time() - now);
 	if (rc == 0) {
 		c->early++;
 	} else {
@@ -150,6 +188,7 @@ idle_resumed(int cpu)
 	c = &idle_cores[cpu];
 	frame_disarm(c);
 	c->downs++;
+	recent_note(c, mach_absolute_time() - c->down_at);
 	absolutetime_to_nanoseconds(mach_absolute_time() - c->down_at, &ns);
 	c->down_ns += ns;
 }
@@ -234,8 +273,9 @@ sysctl_cpuidle SYSCTL_HANDLER_ARGS
 		if (!c->ready) {
 			continue;
 		}
-		at += (size_t)snprintf(out + at, sizeof(out) - at, "cpu%d idles %llu down %llu (%llu ms) early %llu refused %llu (%lld) short %llu\n",
-		    cpu, c->idles, c->downs, c->down_ns / 1000000, c->early, c->refused, c->last_rc, c->short_ones);
+		at += (size_t)snprintf(out + at, sizeof(out) - at, "cpu%d idles %llu down %llu (%llu ms) early %llu refused %llu (%lld) short %llu recent %llu\n",
+		    cpu, c->idles, c->downs, c->down_ns / 1000000, c->early, c->refused, c->last_rc, c->short_ones,
+		    c->recent_short);
 		if (at < sizeof(out)) {
 			at += (size_t)snprintf(out + at, sizeof(out) - at,
 			    "  next timer <0.25 %llu <0.5 %llu <1 %llu <2 %llu <4 %llu <10 %llu <50 %llu more %llu (ms)\n",
