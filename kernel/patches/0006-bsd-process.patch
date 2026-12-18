@@ -797,8 +797,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	 */
 +	if (!may_manage) {
 +		posix_cred_t pcred = posix_cred_get(mycred);
- 
--	persona_put(persona);
++
 +		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
 +		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
 +			error = EPERM;
@@ -818,7 +817,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
-+
+ 
+-	persona_put(persona);
 +	if (persona) {
 +		persona_put(persona);
 +	}
@@ -1021,7 +1021,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,167 @@ bad:
+@@ -6724,16 +7016,194 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1037,6 +1037,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * file was refused whole (EINVAL), no library went into any program, and without the backlight one
 + * SpringBoard died over and over. A NAME writes a blank in the program's name as %20: applications are
 + * often named with blanks ("Doki Doki Literature Club!", "GeometryJump copy"), and a blank ends a NAME.
++ * The NAME @installed stands for every installed application -- any program under
++ * .../containers/Bundle/Application/, where installd puts them (apps and their extensions): their names
++ * are not known when the image is built, and new ones come at any time.
 + */
 +static char exec_inject_conf[4096];
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
@@ -1064,12 +1067,27 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	return w == len && n == namelen;
 +}
 +
++#define EXEC_INJECT_INSTALLED   "@installed"
++
++/* Whether the program is an installed application's (exec_inject's @installed): by the path it was started by */
++static bool
++exec_inject_installed(struct image_params *imgp)
++{
++	static const char where[] = "/containers/Bundle/Application/";
++
++	if (imgp->ip_strings == NULL || strncmp(imgp->ip_strings, EXECUTABLE_KEY, strlen(EXECUTABLE_KEY)) != 0) {
++		return false;
++	}
++	return strnstr(imgp->ip_strings + strlen(EXECUTABLE_KEY), where, MAXPATHLEN) != NULL;
++}
++
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
 +{
 +	const char *name, *p = exec_inject_conf;
 +	size_t namelen, used;
 +	bool any = false;
++	int installed = -1;                     /* (looked up once, when a group names @installed) */
 +
 +	if (*p == 0 || imgp->ip_ndp == NULL) {
 +		return false;
@@ -1096,7 +1114,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			while (*p != 0 && *p != ' ' && *p != ';') {
 +				p++;
 +			}
-+			if (!matched && namelen != 0 && liblen != 0 && exec_inject_name_is(word, (size_t)(p - word), name, namelen)) {
++			const size_t wordlen = (size_t)(p - word);
++
++			if (!matched && liblen != 0 && wordlen == strlen(EXEC_INJECT_INSTALLED) &&
++			    strncmp(word, EXEC_INJECT_INSTALLED, wordlen) == 0) {
++				if (installed < 0) {
++					installed = exec_inject_installed(imgp);
++				}
++				matched = installed != 0;
++			}
++			if (!matched && namelen != 0 && liblen != 0 && exec_inject_name_is(word, wordlen, name, namelen)) {
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
 +		}
@@ -1189,7 +1216,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7340,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7367,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1304,7 +1331,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8340,33 @@ handle_mac_transition:
+@@ -7789,11 +8367,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1343,7 +1370,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9340,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9367,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

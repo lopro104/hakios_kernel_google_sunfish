@@ -110,6 +110,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-timebase.dylib -o "$O/libhakios-timebase.dylib" "$RN/../components/audio/inject_timebase.c"
 # the radio's programs: the iPhone 12's board for them alone (components/telephony/inject_board.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-board.dylib -framework CoreFoundation -framework IOKit -lMobileGestalt -o "$O/libhakios-board.dylib" "$RN/../components/telephony/inject_board.c"
+# OpenGL ES on Mesa for every installed application, loaded at its first context (darwin/userland/inject_gles.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-gles.dylib -lobjc -o "$O/libhakios-gles.dylib" "$RN/userland/inject_gles.c"
 # a diagnostic, inserted only with THROWS=1 (root26-darwin.sh): where the audio server throws std::bad_variant_access
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-throws.dylib -lc++abi -o "$O/libhakios-throws.dylib" "$RN/../components/audio/inject_throws.c"
 # wifid: scan results given the timestamp the ioctl path leaves out (components/wifi/inject_scan_timestamp.m: auto-join

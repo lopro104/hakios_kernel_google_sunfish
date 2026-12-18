@@ -105,6 +105,7 @@ struct eagl_private {
 	IOSurfaceRef surfaces[2];
 	unsigned next;
 	uint8_t *readback;
+	CFTypeRef debugLabel;                   /* -setDebugLabel:'s, retained */
 };
 _Static_assert(__builtin_offsetof(struct eagl_private, table) == 0x20, "the table is at P + 0x20");
 
@@ -173,6 +174,47 @@ eagl_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSUInteger api, id sha
 
 static id __attribute__((ns_returns_retained)) my_initWithAPI(__attribute__((ns_consumed)) id self, SEL _cmd, NSUInteger api) { return eagl_init(self, _cmd, api, nil); }
 static id __attribute__((ns_returns_retained)) my_initWithAPI_sharegroup(__attribute__((ns_consumed)) id self, SEL _cmd, NSUInteger api, id group) { return eagl_init(self, _cmd, api, group); }
+static id __attribute__((ns_returns_retained)) my_init(__attribute__((ns_consumed)) id self, SEL _cmd) { return eagl_init(self, _cmd, 2, nil); }
+static id __attribute__((ns_returns_retained)) my_initWithAPI_properties(__attribute__((ns_consumed)) id self, SEL _cmd, NSUInteger api, id properties) { (void)properties; return eagl_init(self, _cmd, api, nil); }
+static id __attribute__((ns_returns_retained)) my_initWithAPI_sharedWithCompute(__attribute__((ns_consumed)) id self, SEL _cmd, NSUInteger api, BOOL compute) { (void)compute; return eagl_init(self, _cmd, api, nil); }
+static id my_debugLabel(__unsafe_unretained id self, SEL _cmd) { (void)_cmd; return (__bridge id)(*private_of(self))->debugLabel; }
+static void
+my_setDebugLabel(__unsafe_unretained id self, SEL _cmd, id label)
+{
+	struct eagl_private *p = *private_of(self);
+	CFTypeRef old = p->debugLabel;
+
+	(void)_cmd;
+	p->debugLabel = label != nil ? CFBridgingRetain([label copy]) : NULL;
+	if (old != NULL) {
+		CFRelease(old);
+	}
+}
+
+/*
+ * Darwin's methods that read its own context (our P is not one) and that Mesa does not do here yet: answered NO / nil,
+ * said once per method -- -texImageIOSurface:... (CVOpenGLESTextureCache: video into a texture), -getParameter:to: and
+ * -setParameter:to:, -attachImage:toCoreSurface:invertedRender:, -setBlockFence:onQueue:, -getMacroContextPrivate.
+ */
+static long
+my_refused(__unsafe_unretained id self, SEL _cmd)
+{
+	static SEL said[16];
+	static unsigned count;
+
+	(void)self;
+	for (unsigned i = 0; i < count; i++) {
+		if (said[i] == _cmd) {
+			return 0;
+		}
+	}
+	if (count < sizeof(said) / sizeof(said[0])) {
+		said[count++] = _cmd;
+	}
+	say("-%s is not done on Mesa: answered NO\n", sel_getName(_cmd));
+	return 0;
+}
+
 static NSUInteger my_API(__unsafe_unretained id self, SEL _cmd) { (void)_cmd; return (*private_of(self))->api; }
 static void my_setMultiThreaded(__unsafe_unretained id self, SEL _cmd, BOOL on) { (void)self; (void)_cmd; (void)on; }
 static BOOL my_isMultiThreaded(__unsafe_unretained id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
@@ -484,6 +526,7 @@ present(__unsafe_unretained id self)
 }
 
 static BOOL my_presentRenderbuffer_atTime(__unsafe_unretained id self, SEL _cmd, NSUInteger target, double t) { (void)t; return my_presentRenderbuffer(self, _cmd, target); }
+static BOOL my_presentRenderbuffer_afterMinimumDuration(__unsafe_unretained id self, SEL _cmd, NSUInteger target, double d) { (void)d; return my_presentRenderbuffer(self, _cmd, target); }
 
 static void
 my_dealloc(__unsafe_unretained id self, SEL _cmd)
@@ -497,6 +540,9 @@ my_dealloc(__unsafe_unretained id self, SEL _cmd)
 		p->layer = nil;
 		OSMesaDestroyContext(p->mesa);
 		CFRelease(p->sharegroup);
+		if (p->debugLabel != NULL) {
+			CFRelease(p->debugLabel);
+		}
 		free(p);
 		*private_of(self) = NULL;
 	}
@@ -541,6 +587,21 @@ eagl_start(void)
 	replace(context, "renderbufferStorage:fromDrawable:", (IMP)my_renderbufferStorage, NULL);
 	replace(context, "presentRenderbuffer:", (IMP)my_presentRenderbuffer, NULL);
 	replace(context, "presentRenderbuffer:atTime:", (IMP)my_presentRenderbuffer_atTime, NULL);
+	replace(context, "presentRenderbuffer:afterMinimumDuration:", (IMP)my_presentRenderbuffer_afterMinimumDuration, NULL);
+	replace(context, "init", (IMP)my_init, NULL);
+	replace(context, "initWithAPI:properties:", (IMP)my_initWithAPI_properties, NULL);
+	replace(context, "initWithAPI:sharedWithCompute:", (IMP)my_initWithAPI_sharedWithCompute, NULL);
+	replace(context, "debugLabel", (IMP)my_debugLabel, NULL);
+	replace(context, "setDebugLabel:", (IMP)my_setDebugLabel, NULL);
+	static const char *const refused[] = {
+		"texImageIOSurface:target:internalFormat:width:height:format:type:plane:",
+		"texImageIOSurface:target:internalFormat:width:height:format:type:plane:invert:",
+		"getParameter:to:", "setParameter:to:", "attachImage:toCoreSurface:invertedRender:", "setBlockFence:onQueue:",
+		"getMacroContextPrivate", "GetMacroContextPrivate",
+	};
+	for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+		replace(context, refused[i], (IMP)my_refused, NULL);
+	}
 	replace(context, "dealloc", (IMP)my_dealloc, NULL);
 	replace(object_getClass(context), "setCurrentContext:", (IMP)my_setCurrentContext, NULL);
 	say("OpenGL ES through Mesa\n");
