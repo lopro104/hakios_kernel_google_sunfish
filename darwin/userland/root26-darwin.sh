@@ -293,8 +293,13 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-scanage.dylib wifid
 /hakios/lib/libhakios-board.dylib CommCenter CommCenterRootHelper CommCenterMobileHelper abm-helper abmlite WirelessRadioManagerd gpsd
+/private/var/hakios/eagl/libhakios-eagl.dylib GeometryJump%20copy
 CONF
 if [ "${THROWS:-0}" = 1 ]; then echo "/hakios/lib/libhakios-throws.dylib audiomxd" >> "$T/etc/inject.conf"; fi
+# (libhakios-eagl: OpenGL ES on Mesa for the applications named, eagl26.sh. On the data volume, which the image has no
+# room for: the device's install step puts it there, and an application installed later finds it; where it is missing
+# -- a wiped data volume -- dyld goes on without it, and the application starts without OpenGL ES, as before it.
+# %20: a space in the name.)
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
