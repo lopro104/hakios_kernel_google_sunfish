@@ -584,6 +584,8 @@ public:
 	bool says(uint64_t address, const char * which);
 	void memoryUse(uint64_t * own, uint64_t * surfaces, uint32_t * buffers, uint64_t * kept) const;
 	uint64_t dontNeedBytes(void) const;
+	void sizeSpread(uint32_t counts[6], uint64_t bytes[6]) const;
+	size_t bigSizes(char * out, size_t room) const;
 	const char * line(uint64_t own, uint64_t surfaces, uint32_t buffers, uint64_t kept)
 	{
 		static char text[96];   /* (with gGPULock held: one caller at a time) */
@@ -639,6 +641,45 @@ HakiosGPUUserClient::dontNeedBytes(void) const
 		}
 	}
 	return bytes;
+}
+
+/* With the lock held: its own buffers by size -- under 64 KB, 256 KB, 1 MB, 4 MB, 16 MB, and larger -- counted and summed */
+void
+HakiosGPUUserClient::sizeSpread(uint32_t counts[6], uint64_t bytes[6]) const
+{
+	for (uint32_t i = 0; fBuffers != NULL && i < GPU_BUFFERS; i++) {
+		if (fBuffers[i].memory != NULL && fBuffers[i].surface == NULL) {
+			uint64_t size = fBuffers[i].size;
+			unsigned b = size < (64u << 10) ? 0 : size < (256u << 10) ? 1 : size < (1u << 20) ? 2 :
+			    size < (4u << 20) ? 3 : size < (16u << 20) ? 4 : 5;
+
+			counts[b]++;
+			bytes[b] += size;
+		}
+	}
+}
+
+/* With the lock held: the sizes (KB) of its own buffers of 4 MB and more, at most 16, on a line; its length */
+size_t
+HakiosGPUUserClient::bigSizes(char * out, size_t room) const
+{
+	size_t at = 0;
+	unsigned said = 0;
+
+	if (room == 0) {
+		return 0;
+	}
+	at += (size_t) snprintf(out, room, "        4 MB and more (KB, volatile *):");
+	for (uint32_t i = 0; fBuffers != NULL && i < GPU_BUFFERS && said < 16 && at < room; i++) {
+		if (fBuffers[i].memory != NULL && fBuffers[i].surface == NULL && fBuffers[i].size >= (4u << 20)) {
+			at += (size_t) snprintf(out + at, room - at, " %llu%s", fBuffers[i].size >> 10, fBuffers[i].dontNeed ? "*" : "");
+			said++;
+		}
+	}
+	if (at < room) {
+		at += (size_t) snprintf(out + at, room - at, "\n");
+	}
+	return at < room ? at : room - 1;
 }
 
 /* With the lock held: the kept buffers given back longer than AGE ago let go (AGE 0: all of them); the bytes let go */
@@ -749,6 +790,16 @@ hakios_gpu_memory_report(char * out, size_t room)
 		if (at < room) {
 			at += (size_t) snprintf(out + at, room - at, "%s, volatile %4llu MB\n", c->line(own, surfaces, buffers, kept),
 			    dontNeed >> 20);
+		}
+		if (own >= (16u << 20) && at < room) {     /* (a big one: what sizes its own memory is in) */
+			uint32_t n[6] = { 0 };
+			uint64_t b[6] = { 0 };
+
+			c->sizeSpread(n, b);
+			at += (size_t) snprintf(out + at, room - at, "        by size: <64K %u (%llu MB), <256K %u (%llu), <1M %u (%llu), "
+			    "<4M %u (%llu), <16M %u (%llu), more %u (%llu)\n", n[0], b[0] >> 20, n[1], b[1] >> 20, n[2], b[2] >> 20,
+			    n[3], b[3] >> 20, n[4], b[4] >> 20, n[5], b[5] >> 20);
+			at += c->bigSizes(out + at, room - at);
 		}
 	}
 	if (at < room) {
