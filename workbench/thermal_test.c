@@ -60,6 +60,18 @@ main(void)
 	/* rows */
 	CHECK(th_row(20, 8, 0) == 20 && th_row(20, 8, 5) == 15 && th_row(20, 8, 12) == 8 && th_row(20, 8, 99) == 8, "rows");
 	CHECK(th_row(5, 9, 3) == 5, "a floor above the top: the top, untouched");
+	/* a group's own sensors */
+	{
+		int32_t r[20];
+
+		for (int i = 0; i < 20; i++) r[i] = 500;
+		r[1] = 610; r[9] = 640; r[19] = 780; r[3] = TH_NONE;
+		CHECK(th_group_hottest(r, 20, 0x7e, 780, 950) == 610, "its own, not the memory's");
+		CHECK(th_group_hottest(r, 20, 0x1e00, 780, 950) == 640, "the other group's");
+		CHECK(th_group_hottest(r, 20, 0, 780, 950) == 780, "none named: the hottest of all");
+		CHECK(th_group_hottest(r, 20, 0x8, 780, 950) == 780, "its own silent: the hottest of all");
+		CHECK(th_group_hottest(r, 20, 0x7e, 950, 950) == 950, "any sensor at critical: every group");
+	}
 	/* the panel */
 	CHECK(th_backlight_cap(0, 6, 600) == 1000 && th_backlight_cap(6, 6, 600) == 600 && th_backlight_cap(3, 6, 600) == 800,
 	    "%u %u %u", th_backlight_cap(0, 6, 600), th_backlight_cap(6, 6, 600), th_backlight_cap(3, 6, 600));

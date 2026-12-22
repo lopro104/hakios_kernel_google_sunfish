@@ -12,6 +12,8 @@
  *     to the group's floor at once at th_critical. Never above the row the group was at when this started
  *     (cpufreq=1 raises them first; without it nothing is ever raised here), never below its floor (the
  *     first row at the profile's floor_mhz: the interface must stay usable);
+ *     A board that names each group's own sensors (thermal { cpu-sensors }) has each group follow the hottest of those,
+ *     not of the whole SoC: the memory's or the modem's sensor then slows no core, unless any sensor is at th_critical;
  *   - the panel's light: hakios_backlight_set_cap(), from full when nothing is held back down to 60%
  *     when everything is (an AMOLED at full white is heat as well), as an iPhone dims when hot.
  *
@@ -29,7 +31,7 @@
  *   thermal=1          (the default) looking only: a "tl: h" line a look, the hottest reading logged every
  *                      ten seconds, nothing written
  *   thermal=2          held back as above
- *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 700, 620, 950)
+ *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default the board's trip and clear, or 700, 620; 950)
  *   th_period_ms=N     how often it looks (default 1000)
  *
  * sysctl hw.thermal: hottest (tenths of a degree), step and most (how far held back, of how far it can
@@ -134,6 +136,7 @@ tenths_text(int32_t t, char *text, size_t size)
  * the phone was held back for. Its silence is no reason to give anything back (th_thread).
  */
 static bool answered[TH_CONTROLLERS * TH_SENSORS];
+static int32_t readings[TH_CONTROLLERS * TH_SENSORS];           /* the last look's (the thread's own) */
 
 /*
  * the hottest reading of every sensor of every controller, and which it is (controller * 16 + sensor); `*silent`: how many
@@ -142,7 +145,7 @@ static bool answered[TH_CONTROLLERS * TH_SENSORS];
 static int32_t
 read_hottest(unsigned *which, unsigned *silent)
 {
-	int32_t readings[TH_CONTROLLERS * TH_SENSORS], hot;
+	int32_t hot;
 	unsigned n = 0;
 
 	*silent = 0;
@@ -238,10 +241,10 @@ read_table(unsigned d)
 }
 
 static void
-apply(uint32_t s)
+apply(uint32_t s, const uint32_t *group_step)
 {
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
-		uint32_t row = th_row(top_row[d], floor_row[d], s);
+		uint32_t row = th_row(top_row[d], floor_row[d], group_step[d]);
 
 		if (governed[d] && row != row_now[d]) {
 			hakios_cpufreq_cap(d, row);
@@ -268,6 +271,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t looks = 0, said_step = 0;
 	bool held_for_silence = false;          /* (said once each time it begins) */
+	uint32_t group_step[TH_DOMAINS] = { 0 };
 
 	for (;;) {
 		unsigned which = 0, silent = 0;
@@ -306,7 +310,22 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				held_for_silence = false;
 			}
 			step = next;
-			apply(step);
+			for (unsigned d = 0; d < TH_DOMAINS; d++) {
+				uint32_t mask = this_board->thermal.cpu_sensors[d];
+				int32_t own = th_group_hottest(readings, TH_CONTROLLERS * TH_SENSORS, mask, t, in_force.critical);
+				uint32_t s = th_next_step(group_step[d], most, own, &in_force);
+
+				if (silent != 0 && s < group_step[d]) {
+					s = group_step[d];
+				}
+				if (mask != 0 && s != group_step[d]) {
+					char degrees[16];
+
+					say("thermal: group %u: %s C: held back %u of %u\n", d, tenths_text(own, degrees, sizeof(degrees)), s, most);
+				}
+				group_step[d] = s;
+			}
+			apply(step, group_step);
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
@@ -403,6 +422,8 @@ hakios_thermal_init(void)
 			mode = 1;
 		}
 	}
+	policy.trip = this_board->thermal.trip != 0 ? this_board->thermal.trip : 700;
+	policy.clear = this_board->thermal.clear != 0 ? this_board->thermal.clear : 620;
 	if (PE_parse_boot_argn("th_trip", &value, sizeof(value))) {
 		policy.trip = value;
 	}

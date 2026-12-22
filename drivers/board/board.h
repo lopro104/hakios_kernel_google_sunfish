@@ -434,6 +434,9 @@ struct hakios_board {
 	struct {
 		uint32_t tsens[HAKIOS_TSENS_MAX];       /* the TSENS controllers' readings, 0: none */
 		uint32_t floor_mhz[HAKIOS_CPU_GROUPS];  /* the slowest each group of cores is held back to */
+		/* (optional) each group's own sensors, bit N: sensor N % 16 of controller N / 16; 0: the hottest of all */
+		uint32_t cpu_sensors[HAKIOS_CPU_GROUPS];
+		int32_t trip, clear;                    /* (optional) tenths of a degree; 0: thermal.c's defaults */
 	} thermal;
 };
 

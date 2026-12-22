@@ -310,6 +310,32 @@ osm_chip(void)
 	CHECK(foreign == 0, "no other register: %u", foreign);
 }
 
+/* each group by its own sensors (phone-keys: group 0 sensor 3, group 1 sensors 3 and 4), all of them by any at critical */
+static void
+groups_by_their_own(void)
+{
+	phone(500);
+	board = "phone-keys";
+	osm = true;
+	boot_args = "thermal=2 th_period_ms=100";
+	hakios_thermal_init();
+	temperature(0, 9, 800);                 /* nobody's */
+	WAIT_FOR(get("step") == 5, 3000);
+	usleep(300000);
+	CHECK(perf[0] == ROWS - 1 && perf[1] == ROWS - 1 && cap == 600, "another block's heat slows no core: %u %u, the panel %u", perf[0], perf[1], cap);
+	temperature(0, 4, 720);
+	WAIT_FOR(perf[1] == 4, 3000);
+	CHECK(perf[0] == ROWS - 1 && perf[1] == 4, "group 1 alone: %u %u", perf[0], perf[1]);
+	CHECK(logged("thermal: group 1: 72.0 C: held back 1 of 5") && !logged("thermal: group 0:"), "said: %s", log_text);
+	temperature(0, 4, 500);
+	WAIT_FOR(perf[1] == ROWS - 1, 3000);
+	CHECK(perf[1] == ROWS - 1, "given back while the other block is still hot: %u", perf[1]);
+	temperature(0, 9, 950);
+	WAIT_FOR(perf[0] == 3 && perf[1] == 4, 3000);
+	CHECK(perf[0] == 3 && perf[1] == 4, "any at critical: every group at its floor: %u %u", perf[0], perf[1]);
+	CHECK(foreign == 0, "no other register: %u", foreign);
+}
+
 /* a group whose hardware is not in charge of its clock is looked at and never written, as board/cpufreq.c leaves it */
 static void
 group_not_in_charge(void)
@@ -773,7 +799,7 @@ main(int argc, char **argv)
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
-		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
+		{ "scmi_without_levels", scmi_without_levels }, { "groups_by_their_own", groups_by_their_own }, { "quiesce_when_cool", quiesce_when_cool },
 	};
 
 	if (argc < 2) {

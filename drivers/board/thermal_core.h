@@ -49,6 +49,26 @@ th_hottest(const int32_t *tenths, unsigned n)
 }
 
 /*
+ * the hottest a group of cores goes by: of the sensors in `mask` (bit N: reading N), or of all (`all`) when it names
+ * none, when none of its own answers, or when any sensor of the phone is at `critical`
+ */
+static inline int32_t
+th_group_hottest(const int32_t *tenths, unsigned n, uint32_t mask, int32_t all, int32_t critical)
+{
+	int32_t hottest = TH_NONE;
+
+	if (mask == 0 || all >= critical) {
+		return all;
+	}
+	for (unsigned i = 0; i < n && i < 32; i++) {
+		if ((mask >> i & 1) && tenths[i] != TH_NONE && tenths[i] > hottest) {
+			hottest = tenths[i];
+		}
+	}
+	return hottest == TH_NONE ? all : hottest;
+}
+
+/*
  * How far the processors are held back: 0 not at all, each step one row of every group's frequency
  * table lower, up to `most`. Above `trip` a step more each look; at or below `clear` a step less; in
  * between it stays (so it does not go up and down around one temperature); at `critical` all the way at
