@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cassert>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -71,7 +72,22 @@ Header decode(uint32_t word);
 // A stream of packets being written. Addresses are the GPU's (the IOVA of a buffer plus an offset).
 class Stream {
 public:
-    void registers(uint32_t reg, const uint32_t* values, uint32_t count);
+    // (inline, the words written in place: a draw's state is some hundred short register packets built and taken apart
+    // again by appendGrouped, and a range insert for each -- a call, and in it another to memmove for a word or two --
+    // was a fifth of what a draw cost on the phone; after davinci's Stream)
+    void registers(uint32_t reg, const uint32_t* values, uint32_t count) {
+        // more than a header can count goes as several packets, each starting where the one before stopped
+        ready();
+        while (count > 0) {
+            const uint32_t n = count < kMaxType4Count ? count : kMaxType4Count;
+            uint32_t* at = grow(1 + n);
+            at[0] = type4(reg, n);
+            for (uint32_t i = 0; i < n; i++) at[1 + i] = values[i];
+            reg += n;
+            values += n;
+            count -= n;
+        }
+    }
     void nop(uint32_t words = 0);
     void waitForIdle();
     void waitMemWrites();
@@ -80,7 +96,13 @@ public:
     void memcpy(uint64_t destination, uint64_t source, uint32_t words);
     void indirect(uint64_t address, uint32_t words);
     // any type-7 packet: OPCODE with WORDS after its header (the compute dispatch's packets, compute.cpp)
-    void packet(uint32_t opcode, const uint32_t* words, uint32_t count);
+    void packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
+        assert(count <= kMaxType7Count);
+        ready();
+        uint32_t* at = grow(1 + count);
+        at[0] = type7(opcode, count);
+        for (uint32_t i = 0; i < count; i++) at[1 + i] = words[i];
+    }
 
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
@@ -102,6 +124,12 @@ public:
 
 private:
     void command(uint32_t opcode, uint32_t count);
+    // room for N more words, which the caller writes: where they start (VALUES must not lie in this stream: it may move)
+    uint32_t* grow(size_t n) {
+        const size_t at = words_.size();
+        words_.resize(at + n);
+        return words_.data() + at;
+    }
     // a stream's first words: room for a draw's at once (most streams are a draw's or a pass's head), not a word at a time
     void ready() {
         if (words_.capacity() == 0) words_.reserve(512);

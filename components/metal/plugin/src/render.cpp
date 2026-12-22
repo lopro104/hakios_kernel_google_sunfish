@@ -3257,6 +3257,9 @@ std::mutex staticMismatchLock;
 std::string staticMismatchFirst;
 uint32_t changed[0x10000];   // (how often each register's packet was kept: a value it did not hold; races are of no matter here)
 uint32_t loads[256];         // (and the loads by opcode, state block and type: CP_LOAD_STATE6's word 0 bits 18-21 and 14-15)
+// (one more: a load and a store, not a read-modify-write -- the counts are for a report, a race that loses one is of no
+// matter, and an atomic add for every register a draw keeps showed as the hottest instructions of appendGrouped on the phone)
+inline void add(std::atomic<uint64_t>& c, uint64_t n) { c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
 }  // namespace drawstats
 
 namespace {
@@ -3340,7 +3343,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
     auto hold = [&](uint32_t g, uint32_t reg, uint32_t value) {
         OpenPass::DrawGroup& G = p.groups[g];
         size_t i = G.hint;
-        drawstats::regsHeld.fetch_add(1, std::memory_order_relaxed);
+        drawstats::add(drawstats::regsHeld, 1);
         // (a few places on first: a draw writes its registers in order, but leaves out some the group holds -- 36 of a
         // CoreAnimation draw's 64 missed the place right after the last, and each then searched the whole group)
         size_t near = i;
@@ -3349,7 +3352,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
         if (i < G.regs.size() && G.regs[i] == reg) {
             G.values[i] = value;
         } else {
-            drawstats::hintMisses.fetch_add(1, std::memory_order_relaxed);
+            drawstats::add(drawstats::hintMisses, 1);
             auto it = std::lower_bound(G.regs.begin(), G.regs.end(), reg);
             i = size_t(it - G.regs.begin());
             if (it == G.regs.end() || *it != reg) {
@@ -3448,7 +3451,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
             p.statics.push_back(OpenPass::StaticGroup{su->hash, *su->key, staticGpu, staticCount,
                                                       (gmemOff_ & kGmemVerifyStatics) ? su->words->words() : std::vector<uint32_t>{},
                                                       reinterpret_cast<uintptr_t>(staticCpu)});
-            drawstats::wordsToGpu.fetch_add(staticCount, std::memory_order_relaxed);
+            drawstats::add(drawstats::wordsToGpu, staticCount);
         }
     }
     // the groups the draw changes set, before it
@@ -3476,7 +3479,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
                     p.groups[g].lastSeg.clear();
                 }
             }
-            drawstats::builtBy[7].fetch_add(1, std::memory_order_relaxed);
+            drawstats::add(drawstats::builtBy[7], 1);
         }
         for (uint32_t g = 0; g < OpenPass::kDrawGroups; g++) {
             OpenPass::DrawGroup& G = p.groups[g];
@@ -3491,9 +3494,9 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
              * every group for each of them was a fifth of backboardd's time while Control Center opened (27.11).
              */
             const std::vector<uint32_t>& segWords = seg[g].words();
-            drawstats::groupsSeen.fetch_add(1, std::memory_order_relaxed);
+            drawstats::add(drawstats::groupsSeen, 1);
             if (!G.last.empty() && segWords == G.lastSeg) {
-                drawstats::groupsSameSeg.fetch_add(1, std::memory_order_relaxed);
+                drawstats::add(drawstats::groupsSameSeg, 1);
                 continue;
             }
             G.lastSeg = segWords;
@@ -3521,16 +3524,16 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
             }
             reemit(content, seg[g].words());
             const std::vector<uint32_t>& c = content.words();
-            drawstats::contentWords.fetch_add(c.size(), std::memory_order_relaxed);
+            drawstats::add(drawstats::contentWords, c.size());
             if (c.empty() || c == G.last) {
-                drawstats::groupsSameContent.fetch_add(1, std::memory_order_relaxed);
+                drawstats::add(drawstats::groupsSameContent, 1);
                 continue;
             }
-            drawstats::groupsBuilt.fetch_add(1, std::memory_order_relaxed);
-            drawstats::wordsToGpu.fetch_add(c.size(), std::memory_order_relaxed);
-            drawstats::builtBy[g].fetch_add(1, std::memory_order_relaxed);
-            drawstats::wordsBy[g].fetch_add(c.size(), std::memory_order_relaxed);
-            drawstats::segWordsBy[g].fetch_add(G.lastSeg.size(), std::memory_order_relaxed);
+            drawstats::add(drawstats::groupsBuilt, 1);
+            drawstats::add(drawstats::wordsToGpu, c.size());
+            drawstats::add(drawstats::builtBy[g], 1);
+            drawstats::add(drawstats::wordsBy[g], c.size());
+            drawstats::add(drawstats::segWordsBy[g], G.lastSeg.size());
             /*
              * Where the group's words go: the rest of the group slab, as groupPiece takes it, without a Piece -- its
              * shared_ptr's release, an acquire-release atomic, came right after the copy into write-combined memory and
@@ -3555,12 +3558,12 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
         return true;
     };
     const std::vector<uint32_t>& w = from.words();
-    drawstats::draws.fetch_add(1, std::memory_order_relaxed);
-    drawstats::wordsIn.fetch_add(w.size(), std::memory_order_relaxed);
+    drawstats::add(drawstats::draws, 1);
+    drawstats::add(drawstats::wordsIn, w.size());
     to.packet(pm4::kNop, nullptr, 0);
     for (size_t i = 0; i < w.size();) {
         const pm4::Header h = render::ownHeader(w[i]);
-        if (h.kind == pm4::Header::kRegisters) drawstats::regPackets.fetch_add(1, std::memory_order_relaxed);
+        if (h.kind == pm4::Header::kRegisters) drawstats::add(drawstats::regPackets, 1);
         if (h.kind == pm4::Header::kRegisters && h.count != 0 && h.reg + h.count <= kMirrored) {
             uint32_t k = 0;
             const Slot* m = &mirror.slot[h.reg];
@@ -3569,7 +3572,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
                 i += 1 + h.count;
                 continue;
             }
-            drawstats::regPacketsKept.fetch_add(1, std::memory_order_relaxed);
+            drawstats::add(drawstats::regPacketsKept, 1);
             for (uint32_t q = k; q < h.count; q++) {
                 if (!(m[q].gen == gen && m[q].value == w[i + 1 + q])) drawstats::changed[h.reg + q]++;
             }
@@ -3577,7 +3580,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
         if (h.kind == pm4::Header::kRegisters) {
             if (staticMark != nullptr) {
                 for (uint32_t k = 0; k < h.count; k++) {
-                    if (h.reg + k < kMirrored && (*staticMark)[h.reg + k] == gen) drawstats::staticOverlap.fetch_add(1, std::memory_order_relaxed);
+                    if (h.reg + k < kMirrored && (*staticMark)[h.reg + k] == gen) drawstats::add(drawstats::staticOverlap, 1);
                 }
             }
             for (uint32_t k = 0; k < h.count;) {
@@ -3920,9 +3923,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 }
             }
         }
-        if (staticFound >= 0) drawstats::joined.fetch_add(1, std::memory_order_relaxed);
+        if (staticFound >= 0) drawstats::add(drawstats::joined, 1);
     } else if (options.dedupRegs && joins && !open_->staticKey.empty() && open_->staticKey == staticKey) {
-        drawstats::joined.fetch_add(1, std::memory_order_relaxed);
+        drawstats::add(drawstats::joined, 1);
         encodeOptions.zsNone = encodeOptions.mrt = encodeOptions.msaaOff = encodeOptions.renderCntl = encodeOptions.lrzOff = false;
         encodeOptions.vpc = encodeOptions.fsInputs = encodeOptions.fsOutputs = false;
     }
@@ -3941,12 +3944,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         vBody.clear();
         vStatic.clear();
         std::string vWhy;
-        drawstats::staticChecked.fetch_add(1, std::memory_order_relaxed);
+        drawstats::add(drawstats::staticChecked, 1);
         const std::vector<uint32_t>& was = open_->statics[size_t(staticFound)].copy;
         if (render::encodeInPass(vBody, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &vWhy, encodeOptions,
                                  gmem ? &plan : nullptr, afterFetch, &vStatic, false) &&
             vStatic.words() != was) {
-            drawstats::staticMismatch.fetch_add(1, std::memory_order_relaxed);
+            drawstats::add(drawstats::staticMismatch, 1);
             std::lock_guard<std::mutex> l(drawstats::staticMismatchLock);
             if (drawstats::staticMismatchFirst.empty()) {
                 const std::vector<uint32_t>& now = vStatic.words();
@@ -4386,7 +4389,7 @@ void CommandBuffer::closePass() {
                                                                                                 : drawstats::binnedPasses)
                 .fetch_add(1, std::memory_order_relaxed);
         } else {
-            drawstats::unbinnedOff.fetch_add(1, std::memory_order_relaxed);
+            drawstats::add(drawstats::unbinnedOff, 1);
         }
         if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
