@@ -13,6 +13,7 @@
 #include <sys/time.h>
 #include <mach/mach_time.h>
 #include <notify.h>
+#include <signal.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -616,8 +617,8 @@ static int follow(void)
 {
 	struct motion_want w;
 	int have = motion_fd >= 0 && ioctl(motion_fd, MOTION_GET_WANT, &w) == 0;
-	int orient_want = (have && (w.present & (1u << MOTION_ORIENT)) && w.clients[MOTION_ORIENT] > 0) || (sns_rot && !dark) ||
-	    hakios_orient;	/* o12: not while blanked; u10f: --sns-rot needs orientation without an iOS client (sweetmotion=0x37) */
+	int orient_want = (have && (w.present & (1u << MOTION_ORIENT)) && w.clients[MOTION_ORIENT] > 0) || ((sns_rot || hakios_orient) && !dark);
+	/* (HakiOS, not while blanked either: 27 samples a second woke the phone for an orientation nobody looks at) o12: not while blanked; u10f: --sns-rot needs orientation without an iOS client (sweetmotion=0x37) */
 	if (orient_want != orient_clients_seen) {
 		if (orient_want)
 			env.orient_cur = env.orient_cand = 0;	/* a new client: post the current orientation again */
@@ -684,8 +685,12 @@ static int follow(void)
 			on = orient_only = 1;
 			hz = ORIENT_HZ;
 		}
-		if (hakios_orient && idx == MOTION_ALS) {	/* HakiOS: the light always (auto-brightness); the rest as iOS asks */
-			on = 1;
+		/*
+		 * HakiOS: the light whenever the screen is on (auto-brightness); the rest as iOS asks. It reports 55 times a
+		 * second whatever "on change" says, and says its value anew when it is switched on.
+		 */
+		if (hakios_orient && idx == MOTION_ALS) {
+			on = !dark;
 			orient_only = 0;
 			hz = s->k->default_hz;
 		}
@@ -750,6 +755,11 @@ static void first_word_check(long now)
 	}
 }
 
+static void dark_changed(int number)
+{
+	(void)number;
+}
+
 /* o12: poll the blanked state (a shared-memory check); 1 on a change. */
 static int dark_check(void)
 {
@@ -765,6 +775,13 @@ static int dark_check(void)
 			return 0;
 		}
 		changed = 1;
+		if (hakios_orient) {	/* nothing may come from the DSP in the dark: the main loop's read is to end when it changes */
+			struct sigaction act = { .sa_handler = dark_changed };	/* (no SA_RESTART) */
+			int token;
+
+			sigaction(SIGUSR1, &act, NULL);
+			(void)notify_register_signal("com.apple.springboard.hasBlankedScreen", SIGUSR1, &token);
+		}
 	} else if (notify_check(dark_token, &changed) != NOTIFY_STATUS_OK)
 		return 0;
 	if (!changed || notify_get_state(dark_token, &st) != NOTIFY_STATUS_OK || (st != 0) == dark)
@@ -818,7 +835,7 @@ void sns_tick(const struct sns_link_ops *ops)
 	if (mode == M_MOTION && orient_clients_seen)
 		orient_repost(now);
 	static long last_acc;	/* u10: raw accel once a second, to check the 4a's axes against the orientation posted */
-	if (mode == M_MOTION && now - last_acc >= 1000) {
+	if (mode == M_MOTION && dump && now - last_acc >= 1000) {	/* HakiOS: only with --sns-dump, it went to the log all day */
 		last_acc = now;
 		for (int i = 0; i < nss; i++)
 			if (ss[i].active && ss[i].k->motion_type == MOTION_TYPE_ACCEL)

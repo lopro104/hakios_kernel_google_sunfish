@@ -57,7 +57,7 @@ static int q_pump(void)
 	struct hakios_qrtr_hdr h;
 
 	if (n < (ssize_t)sizeof(h))
-		return n < 0 && errno != EAGAIN ? -1 : 0;
+		return n < 0 && errno != EAGAIN && errno != EINTR ? -1 : 0;
 	memcpy(&h, buf, sizeof(h));
 	sns_link_push(h.lport, h.node, h.port, buf + sizeof(h), h.length);
 	return 1;
