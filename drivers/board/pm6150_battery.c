@@ -434,8 +434,9 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_limit_mv, CTLFLAG_RD | CTLFLAG_LOCKED
     "the voltage the battery is charged to (boot-arg battery_limit_mv; 0: as the bootloader set the charger)");
 
 /*
- * One reading is not enough to end it: voltage and current are not sampled at one moment, and with the load jumping one said
- * 3916 mV at rest and the next, 10 s later, 4074 (2026-12-22). Six in a row do.
+ * One reading is not enough to begin or to end it: voltage and current are not sampled at one moment, and with the load
+ * jumping one said 3916 mV at rest and the next, 10 s later, 4074 (2026-12-22); and the cell comes up some 60 mV in the
+ * seconds after a drain. Six in a row do.
  */
 static void
 limit_keep(unsigned mv, int ma, bool external)
@@ -443,7 +444,7 @@ limit_keep(unsigned mv, int ma, bool external)
 	const uint8_t want = (uint8_t)((limit_mv - 3600) / 10);
 	const int rest = (int)mv - ma * (ma > 0 ? RESISTANCE_CHARGE_MOHM : RESISTANCE_MOHM) / 1000; /* without the load's sag */
 	static bool told;
-	static unsigned below;
+	static unsigned row;            /* readings in a row that ask for the other state */
 	uint8_t now;
 	bool ok;
 
@@ -459,20 +460,22 @@ limit_keep(unsigned mv, int ma, bool external)
 	if (measure_runs) {
 		return;
 	}
-	if (!limit_drains) {
-		if (external && rest > (int)limit_mv + 50 && usb_suspend(true)) {
+	if (limit_drains) {
+		row = rest <= (int)limit_mv ? row + 1 : 0;
+		if (row < 6) {
+			(void)usb_suspend(true);        /* (it stays off, whatever else turned it on) */
+		} else if (usb_suspend(false)) {
+			limit_drains = false;
+			row = 0;
+			hakios_say("pm6150_battery: down to %d mV at rest: USB input on again\n", rest);
+		}
+	} else {
+		row = external && rest > (int)limit_mv + 50 ? row + 1 : 0;
+		if (row >= 6 && usb_suspend(true)) {
 			limit_drains = true;
-			below = 0;
+			row = 0;
 			hakios_say("pm6150_battery: %d mV at rest: USB input off until it is down to %u\n", rest, limit_mv);
 		}
-		return;
-	}
-	below = rest <= (int)limit_mv ? below + 1 : 0;
-	if (below >= 6 && usb_suspend(false)) {
-		limit_drains = false;
-		hakios_say("pm6150_battery: down to %d mV at rest: USB input on again\n", rest);
-	} else if (below < 6) {
-		(void)usb_suspend(true);        /* (it stays off, whatever else turned it on) */
 	}
 }
 
