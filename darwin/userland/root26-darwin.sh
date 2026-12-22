@@ -108,6 +108,10 @@ pac_strip "$OBJ/hakios-oslog"
 $DYN -framework Foundation -lobjc -o "$OBJ/hakios-lsapps" "$RN/../components/files/lsapps.m"
 pac_strip "$OBJ/hakios-lsapps"
 "$LDID" -S"$RN/../components/files/lsapps.entitlements" "$OBJ/hakios-lsapps"
+# the root half of the Boot Switch app: restarts into the bootloader, Android or its recovery (components/bootswitch)
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/hakios-bootd" "$RN/../components/bootswitch/bootd.m"
+pac_strip "$OBJ/hakios-bootd"
+"$LDID" -S"$RN/../components/bootswitch/bootd.entitlements" "$OBJ/hakios-bootd"
 # applications installed through installd, as user applications LaunchServices keeps (components/files/install.m;
 # the device repository's ios27/install-ipa.sh prepares an IPA and calls it)
 $DYN -framework Foundation -lobjc -o "$OBJ/hakios-install" "$RN/../components/files/install.m"
@@ -173,6 +177,7 @@ cp "$OBJ/hakios-bluetool" "$T/bin/hakios-bluetool"
 cp "$OBJ/hakios-drop" "$T/bin/hakios-drop"
 cp "$OBJ/hakios-vttest" "$T/bin/hakios-vttest"
 cp "$OBJ/hakios-lsapps" "$T/bin/hakios-lsapps"
+cp "$OBJ/hakios-bootd" "$T/bin/hakios-bootd"
 cp "$OBJ/hakios-install" "$T/bin/hakios-install"
 cp "$OBJ/hakios-oslog" "$T/bin/hakios-oslog"
 cp "$OBJ/keychain_test" "$T/bin/keychain_test"

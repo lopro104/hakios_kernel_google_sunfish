@@ -7,6 +7,11 @@
 #ifndef PAYLOAD_BASE
 #define PAYLOAD_BASE        0xF0000000ULL
 #endif
+/*
+ * Left in the payload's first word when Darwin asked for Android: U-Boot ("hakios next") looks at it once the loader has
+ * returned, and has ABL start the other slot. (Nothing in IMEM or the PMIC lasts through a reset for U-Boot to read.)
+ */
+#define NEXT_BOOT_ANDROID   0x41444E52U
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };

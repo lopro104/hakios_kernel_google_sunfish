@@ -159,9 +159,27 @@ efi_main(efi_handle image, efi_system_table *st)
 			BS->stall(100000);
 		}
 	}
-	/* Darwin was asked to switch off (the kernel's code 1; 2 is a restart, 0 a timed return): so does the phone */
-	if (!kernel_failed && loader_ctx[CTX_REASON] == 0 && loader_ctx[CTX_ESR] == 1) {
-		power_off();
+	/*
+	 * What Darwin was asked for: the kernel's code (arch/arm64/kernel/loader_return.c). 1: the phone switched off. 2, or 0
+	 * (a timed return): the reset below. 3 Android, 5 its recovery: back to U-Boot, with the marker. 4: the bootloader. The
+	 * last two leave the reason where ABL looks, as the stock kernel's `reboot recovery' and `reboot bootloader' do.
+	 */
+	if (!kernel_failed && loader_ctx[CTX_REASON] == 0) {
+		switch (loader_ctx[CTX_ESR]) {
+		case 1:
+			power_off();
+			break;
+		case 4:
+			reboot_reason(PLAT->reboot.value, PLAT->reboot.cookie);
+			break;
+		case 5:
+			reboot_reason(1 << 1, 0x77665502);
+			/* fall through */
+		case 3:
+			flush_log();
+			*(volatile uint32_t *)(uintptr_t)PAYLOAD_BASE = NEXT_BOOT_ANDROID;
+			return 0;
+		}
 	}
 	reboot();
 	return 0;

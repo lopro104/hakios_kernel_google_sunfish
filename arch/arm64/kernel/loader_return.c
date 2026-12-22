@@ -590,11 +590,13 @@ loader_log_append_msgbuf(void)
 
 /*
  * What Darwin asked for when it shut down (halt_all_cpus() -> PEHaltRestart()): 1 switched off, 2 a restart, 0 nothing (a
- * timed return, a panic). It goes to the loader as the return's "code": one that runs without a computer switches the
+ * timed return, a panic); a restart with sysctl kern.hakios.next_start set (board/input.c) goes elsewhere: 3 Android, 4 the
+ * bootloader, 5 Android's recovery. It goes to the loader as the return's "code": one that runs without a computer switches the
  * phone off for 1. No platform driver does either, so the hook answers -1 and halt_all_cpus() goes on to loader_return().
  * (After the 16.5 port's.)
  */
 static uint64_t halt_kind;
+int hakios_next_start;
 
 static int
 halt_note(unsigned int type)
@@ -602,7 +604,7 @@ halt_note(unsigned int type)
 	if (type == kPEHaltCPU) {
 		halt_kind = 1;
 	} else if (type == kPERestartCPU) {
-		halt_kind = 2;
+		halt_kind = hakios_next_start != 0 ? (uint64_t)hakios_next_start : 2;
 	}
 	return -1;
 }

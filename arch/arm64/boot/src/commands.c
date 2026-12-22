@@ -9,7 +9,7 @@
  * written. After the 16.5 loader's reset_to_bootloader().
  */
 static void
-reboot_reason(void)
+reboot_reason(uint32_t value, uint32_t cookie)
 {
 	const typeof(PLAT->reboot) *r = &PLAT->reboot;
 	uint32_t ppid = (r->pmic >> 16) << 8 | ((r->pmic & 0xffff) >> 8);
@@ -29,7 +29,7 @@ reboot_reason(void)
 		volatile uint32_t *ch = (volatile uint32_t *)(uintptr_t)(r->channels + 0x10000ULL * (uint32_t)apid);
 		uint32_t n;
 
-		ch[0x10 / 4] = r->value;
+		ch[0x10 / 4] = value;
 		ch[0] = (r->pmic & 0xff) << 4;  /* EXT_WRITEL, one byte */
 		for (n = 0; n < 100000 && !(ch[0x08 / 4] & 1); n++) {
 			BS->stall(1);
@@ -39,7 +39,7 @@ reboot_reason(void)
 		print("reboot: no APID of this environment for PPID %x: the reason not written\n", ppid);
 	}
 	if (r->cookie_pa != 0) {
-		*(volatile uint32_t *)(uintptr_t)r->cookie_pa = r->cookie;
+		*(volatile uint32_t *)(uintptr_t)r->cookie_pa = cookie;
 	}
 	BS->stall(100000);
 }
@@ -418,7 +418,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
 			fb_reply("OKAY", "");
 			BS->stall(200000);
-			reboot_reason();
+			reboot_reason(PLAT->reboot.value, PLAT->reboot.cookie);
 			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 		} else {
 			fb_reply("FAIL", "unknown command");

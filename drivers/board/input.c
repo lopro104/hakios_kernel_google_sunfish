@@ -137,6 +137,32 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, restart_phone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_restart_phone, "I", "1: restart the whole phone (PSCI SYSTEM_RESET), into Android");
 
+/*
+ * Where the next restart goes (Boot Switch, components/bootswitch): 0 here again, 3 Android, 4 the bootloader, 5 Android's
+ * recovery. The kernel hands it to the loader (loader_return.c), which knows how. Root's to set.
+ */
+extern int hakios_next_start;
+
+static int
+sysctl_next_start SYSCTL_HANDLER_ARGS
+{
+	int value = hakios_next_start, error;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && (value < 3 || value > 5)) {
+		return EINVAL;
+	}
+	hakios_next_start = value;
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, next_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_next_start, "I", "where the next restart goes: 0 here, 3 Android, 4 the bootloader, 5 Android's recovery");
+
 /* With touch_lock held. */
 static void
 count_fingers(uint32_t type, uint32_t finger)
