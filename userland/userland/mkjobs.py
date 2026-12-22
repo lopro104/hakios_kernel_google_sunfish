@@ -386,8 +386,14 @@ if rest:
         # 2026-12-10 -- the "39 crashes in four minutes" that had it denied. 130 Apple jobs carry criteria.
         activities = (job.get('LaunchEvents') or {}).get('com.apple.xpc.activity')
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
-                    'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave', '_LimitLoadToDeviceTree'):
+                    'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave'):
             job.pop(key, None)
+        # Apple's rule for a job that is there for a piece of hardware (a node of the device tree) stays, but for what
+        # is here without its node: taken away from every job, IOMFB_bics_daemon (an Apple display controller's) ran
+        # and died of a NULL at every start, and threadradiod (a Thread radio's) ran for nothing.
+        nodes = job.get('_LimitLoadToDeviceTree', [])
+        if {'baseband', 'wlan', 'filesystems:e-apfs'} & set([nodes] if isinstance(nodes, str) else nodes):
+            job.pop('_LimitLoadToDeviceTree')
         if activities:
             job['LaunchEvents'] = {'com.apple.xpc.activity': activities}
         job['StandardErrorPath'] = '/dev/console'

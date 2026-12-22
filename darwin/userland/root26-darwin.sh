@@ -461,9 +461,11 @@ with open(src, 'rb') as f:
 have = {job.get('Label') for job in cache['LaunchDaemons'].values()}
 added = []
 # (and each cached job's XPC activity criteria as $J has them now: the image's cache was made when mkjobs.py --rest
-# still stripped them, and a check-in activity without criteria is a libxpc trap in its daemon)
+# still stripped them, and a check-in activity without criteria is a libxpc trap in its daemon; the same for Apple's
+# rule for a job that is there for a piece of hardware, _LimitLoadToDeviceTree)
 by_label = {job.get('Label'): job for job in cache['LaunchDaemons'].values()}
 criteria = 0
+ruled = []
 for name in sorted(os.listdir(jobs)):
     if not name.endswith('.plist'):
         continue
@@ -475,6 +477,9 @@ for name in sorted(os.listdir(jobs)):
             (by_label[label].get('LaunchEvents') or {}).get('com.apple.xpc.activity') != activities:
         by_label[label].setdefault('LaunchEvents', {})['com.apple.xpc.activity'] = activities
         criteria += 1
+    if label in by_label and '_LimitLoadToDeviceTree' in job:
+        by_label[label]['_LimitLoadToDeviceTree'] = job['_LimitLoadToDeviceTree']
+        ruled.append(label)
     if label in have or (only and label not in only) or label in ('demo', 'varsave') or not label.startswith('com.apple.'):
         continue
     cache['LaunchDaemons']['/System/Library/LaunchDaemons/' + name] = job
@@ -483,6 +488,7 @@ with open(out, 'wb') as f:
     plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
 print('  job cache:', len(cache['LaunchDaemons']), 'jobs;', len(added), 'from $J:', ' '.join(l[10:] for l in added))
 print('  job cache:', criteria, 'jobs given their XPC activity criteria')
+print('  job cache: only with their hardware:', ' '.join(ruled) or 'none')
 PY
 # BlueTool: Apple's drives Apple's and Broadcom's chips and never answers bluetoothd's "boot" here ("BlueTool timed out
 # running boot script!", the stack never started); the kernel has started the controller already (bt=2), and
