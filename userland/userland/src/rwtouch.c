@@ -19,6 +19,9 @@
  *                                swipe and drag give them):
  *                                for measuring how far behind the finger the screen is (tools/latency.py)
  *   button NAME [MS]             press a button: home, lock, volup, voldown
+ *   wake                         press the lock button if the screen is dark (sysctl hw.backlight.power), else nothing
+ *   state NAME                   print the state of a Darwin notification (com.apple.springboard.lockstate: 1 locked)
+ *   ifstate NAME VALUE           go on with the steps after this one only if that state is VALUE, else end here
  *   read                         print the samples that arrive, forever (to watch the queue)
  *   notify NAME                  post a Darwin notification (com.hakios.unlock: see inject_sb.c)
  *   clock                        how long short sleeps really take (a check of the kernel's timers)
@@ -31,6 +34,7 @@
 #include <notify.h>
 #include <pthread.h>
 #include <sys/qos.h>
+#include <sys/sysctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +263,34 @@ main(int argc, char **argv)
 
 			printf("rwtouch: notification %s: %s\n", argv[i + 1], status == NOTIFY_STATUS_OK ? "posted" : "FAILED");
 			i += 1;
+		} else if (strcmp(step, "wake") == 0) {
+			int on = 1;
+			size_t size = sizeof(on);
+
+			if (sysctlbyname("hw.backlight.power", &on, &size, NULL, 0) == 0 && on == 0) {
+				button(HAKIOS_BUTTON_LOCK, 80);
+				usleep(1500000);
+			}
+		} else if (strcmp(step, "state") == 0 && left >= 1) {
+			uint64_t state = 0;
+			int token;
+
+			if (notify_register_check(argv[i + 1], &token) == NOTIFY_STATUS_OK &&
+			    notify_get_state(token, &state) == NOTIFY_STATUS_OK) {
+				printf("rwtouch: state of %s: %llu\n", argv[i + 1], (unsigned long long)state);
+			} else {
+				printf("rwtouch: state of %s: not known\n", argv[i + 1]);
+			}
+			i += 1;
+		} else if (strcmp(step, "ifstate") == 0 && left >= 2) {
+			uint64_t state = 0;
+			int token;
+
+			if (notify_register_check(argv[i + 1], &token) != NOTIFY_STATUS_OK ||
+			    notify_get_state(token, &state) != NOTIFY_STATUS_OK || state != strtoull(argv[i + 2], NULL, 0)) {
+				return 0;
+			}
+			i += 2;
 		} else if (strcmp(step, "clock") == 0) {
 			static const useconds_t lengths[] = { 1000, 16000, 100000 };
 			mach_timebase_info_data_t timebase;

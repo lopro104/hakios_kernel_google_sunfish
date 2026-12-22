@@ -1,6 +1,7 @@
 # iOS 26/27 (RC_JOBS=darwin/userland/rc.jobs.ssh root26-darwin.sh, after darwin/userland/ssh.sh; wifi=1 and a long BENCH_SECS):
 # a shell over the network. The SSH server starts as soon as Wi-Fi is asked for (it listens before there is an
-# address), the lock screen is swiped away as rc.jobs.unlock does, and the address goes to the log ("net_test:
+# address), the lock screen is swiped away
+# (only while the phone is locked, and the screen is woken first: it goes dark some 50 s after the start), and the address goes to the log ("net_test:
 # en0 ..."). Then, from this machine, with the key whose public half is in ../ssh/authorized_keys:
 #   ssh -i ../ssh/id_phone root@ADDRESS            a shell (mksh); /hakios/bin first in PATH
 #   scp -O -i ../ssh/id_phone FILE root@ADDRESS:/var/tmp/
@@ -20,7 +21,7 @@
 /hakios/bin/net_test wifi
 /hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &
 /hakios/bin/net_test announce en0 5 &
-/hakios/bin/rwtouch wait 100 swipe 0.5 0.985 0.5 0.3 200
+/hakios/bin/rwtouch wait 60 ifstate com.apple.springboard.lockstate 1 wake swipe 0.5 0.985 0.5 0.3 200
 /hakios/bin/net_test waitaddr en0 120
 /hakios/bin/net_test show
 /bin/ps -A
