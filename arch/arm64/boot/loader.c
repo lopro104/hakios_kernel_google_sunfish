@@ -161,8 +161,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	/*
 	 * What Darwin was asked for: the kernel's code (arch/arm64/kernel/loader_return.c). 1: the phone switched off. 2, or 0
-	 * (a timed return): the reset below. 3 Android, 5 its recovery: back to U-Boot, with the marker. 4: the bootloader. The
-	 * last two leave the reason where ABL looks, as the stock kernel's `reboot recovery' and `reboot bootloader' do.
+	 * (a timed return): the reset below. 3 Android, 5 its recovery: back to U-Boot, with the marker (a reason left in the
+	 * PMIC does not outlast ABL's change of the slot). 4: the bootloader, its reason left where ABL looks, as the stock
+	 * kernel's `reboot bootloader' does.
 	 */
 	if (!kernel_failed && loader_ctx[CTX_REASON] == 0) {
 		switch (loader_ctx[CTX_ESR]) {
@@ -172,12 +173,11 @@ efi_main(efi_handle image, efi_system_table *st)
 		case 4:
 			reboot_reason(PLAT->reboot.value, PLAT->reboot.cookie);
 			break;
-		case 5:
-			reboot_reason(1 << 1, 0x77665502);
-			/* fall through */
 		case 3:
+		case 5:
 			flush_log();
-			*(volatile uint32_t *)(uintptr_t)PAYLOAD_BASE = NEXT_BOOT_ANDROID;
+			*(volatile uint32_t *)(uintptr_t)PAYLOAD_BASE =
+			    loader_ctx[CTX_ESR] == 5 ? NEXT_BOOT_RECOVERY : NEXT_BOOT_ANDROID;
 			return 0;
 		}
 	}

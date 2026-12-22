@@ -12,6 +12,7 @@
  * returned, and has ABL start the other slot. (Nothing in IMEM or the PMIC lasts through a reset for U-Boot to read.)
  */
 #define NEXT_BOOT_ANDROID   0x41444E52U
+#define NEXT_BOOT_RECOVERY  0x52454356U     /* the same, and Android's recovery there */
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
