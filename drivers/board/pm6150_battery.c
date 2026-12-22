@@ -5,7 +5,8 @@
  * The Pixel 4a's battery, read off the PM6150: SunFish has no DSP battery service and no firmware charger page to ask, so
  * this gives drivers/power/hakios.battery.c what those give on the reference phone. Only with boot-arg pm6150_battery=1.
  *
- * THIS DRIVER ONLY READS (but with bat_measure=, below: USB input suspended for a minute). The one thing it writes is the command word that asks the arbiter for a read (as
+ * THIS DRIVER ONLY READS (but with bat_measure=, below: USB input suspended for a minute; and with battery_limit_mv=,
+ * below: the charger's end voltage lowered). The one thing it writes is the command word that asks the arbiter for a read (as
  * drivers/power/hakios.pmic.c), and it writes nothing to a PMIC. It does not control charging: whether the phone charges
  * is up to the PMIC's hardware and what was set before it. It says what it sees.
  *
@@ -26,6 +27,7 @@
  * showed 100%. Not yet seen: on battery, discharging, or charging from low.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread_call.h>
 #include <kern/thread.h>
@@ -193,7 +195,7 @@ read16(unsigned address, uint16_t *value)
 /*
  * ---- bat_measure=T [bat_measure_s=N]: the phone's own draw, measured with the cable in ----
  * T seconds after boot the charger is told to take nothing from USB (USBIN_SUSPEND, bit 0 of USBIN_CMD_IL 0x1340, as
- * Linux's qcom smb5 driver does it): the phone then runs from its battery, and the gauge's current is what the phone
+ * Linux's qcom smb5 driver does it) (or at any time: kern.hakios.bat_measure): the phone then runs from its battery, and the gauge's current is what the phone
  * draws. Logged every second for N s (default 60, at most 120), then the bit is cleared again -- always; and at the
  * driver's start it is cleared if a run before left it set. The only write to the charger, only with bat_measure.
  */
@@ -203,12 +205,16 @@ read16(unsigned address, uint16_t *value)
 
 static uint32_t measure_at, measure_for = 60;
 static bool measure_done;
+static int measure_mean;                /* mA: the last run's */
+
+static LCK_GRP_DECLARE(mapped_group, "hakios-pm6150-battery");
+static LCK_MTX_DECLARE(mapped_lock, &mapped_group);
 
 static bool
 write_once(unsigned address, uint8_t value, uint32_t *said)
 {
-	static unsigned last_channel = NO_CHANNEL;      /* (mapped once: the blocks written to are two) */
-	static vm_offset_t last_mapped;
+	static struct { unsigned channel; vm_offset_t at; } mapped[4];  /* (mapped once: the blocks written to are three) */
+	unsigned slot = 0;
 	unsigned channel = channel_of(address >> 8);
 	vm_offset_t ch;
 	uint64_t start, interval;
@@ -220,15 +226,19 @@ write_once(unsigned address, uint8_t value, uint32_t *said)
 		hakios_say("pm6150_battery: %#x: no channel this system may write through\n", address);
 		return false;
 	}
-	if (channel != last_channel) {
-		ch = ml_io_map(ARB_CHNLS_PA + 0x10000UL * channel, 0x1000);
-		if (ch == 0) {
-			return false;
-		}
-		last_mapped = ch;
-		last_channel = channel;
+	lck_mtx_lock(&mapped_lock);
+	while (slot < 4 && mapped[slot].at != 0 && mapped[slot].channel != channel) {
+		slot++;
 	}
-	ch = last_mapped;
+	if (slot < 4 && mapped[slot].at == 0) {
+		mapped[slot].channel = channel;
+		mapped[slot].at = ml_io_map(ARB_CHNLS_PA + 0x10000UL * channel, 0x1000);
+	}
+	ch = slot < 4 ? mapped[slot].at : 0;
+	lck_mtx_unlock(&mapped_lock);
+	if (ch == 0) {
+		return false;
+	}
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	start = mach_absolute_time();
 	hakios_spmi_lock();
@@ -338,6 +348,42 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, quiet_therm_tenths, CTLFLAG_RD | CTLFLAG_LOCKED, &quiet_tenths, 0,
     "the phone's own temperature (quiet_therm), tenths of a degree; -2730: not known");
 
+/*
+ * Which battery it is: the pack's own chip (an M24C08 at 0x50 on the amplifiers' I2C bus) has Google's part number at
+ * byte 3, ten digits (msm-4.14 drivers/misc/eeprom/at24.c, GBMS_TAG_BGPN; its batterydata-qcom-s5-SWD-*.dtsi are named by
+ * it). It matters: Lishen's (LSN) is the one that can overheat, which Google's update of January 2025 charges to 3.95 V
+ * instead of 4.45. Only read, and only this: the pack's serial number is there too.
+ */
+extern bool hakios_sunfish_i2c(uint8_t address, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr);
+static char battery_type[32] = "not read";
+SYSCTL_STRING(_kern_hakios, OID_AUTO, battery_type, CTLFLAG_RD | CTLFLAG_LOCKED, battery_type, 0,
+    "the battery's part number and maker");
+
+static void
+type_look(void)
+{
+	static unsigned tries;
+	const uint8_t at = 3;
+	uint8_t text[11] = { 0 };
+
+	if (tries >= 6 || !hakios_board_has(HAKIOS_HAS_HAPTIC_DRV2624)) {      /* (its bus: the Pixel 4a's) */
+		return;
+	}
+	tries++;
+	if (!hakios_sunfish_i2c(0x50, &at, 1, text, 10)) {
+		return;
+	}
+	for (int i = 0; i < 10; i++) {
+		if (text[i] < 0x20 || text[i] > 0x7e) {
+			text[i] = '?';
+		}
+	}
+	snprintf(battery_type, sizeof(battery_type), "%s %s", (const char *)text,
+	    memcmp(text, "8230015901", 10) == 0 ? "ATL" : memcmp(text, "8230020501", 10) == 0 ? "LSN" : "unknown");
+	hakios_say("pm6150_battery: the battery is %s\n", battery_type);
+	tries = 6;
+}
+
 /* the last one read, for up to a minute of failed readings; then not known */
 static int
 temperature_kept(uint8_t channel, int *kept, unsigned *missed)
@@ -372,6 +418,49 @@ usb_suspend(bool on)
 	return write8(USBIN_CMD_IL, on ? (uint8_t)(now | USBIN_SUSPEND) : (uint8_t)(now & ~USBIN_SUSPEND));
 }
 
+/*
+ * ---- battery_limit_mv=N (3600 to 4450): the battery charged to N mV and no further ----
+ * For the Pixel 4a's Lishen battery (kern.hakios.battery_type says LSN), which Google charges to 3950 since January 2025
+ * because it can overheat; it holds a bit more than half then. The PM6150's float voltage (0x1070: 3.6 V + 10 mV a step,
+ * Linux's qpnp-smb5.c) is only ever lowered, and looked at again at each reading. A battery fuller than that is first let
+ * down to it with the cable in: USB input suspended while it stands 50 mV above, on again at the limit. The percentage
+ * is then of what the limit leaves: 100 at the limit.
+ */
+#define FLOAT_VOLTAGE   0x1070u
+static uint32_t limit_mv;
+static bool limit_drains;
+static _Atomic bool measure_runs;
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_limit_mv, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&limit_mv, 0,
+    "the voltage the battery is charged to (boot-arg battery_limit_mv; 0: as the bootloader set the charger)");
+
+static void
+limit_keep(unsigned mv, int ma, bool external)
+{
+	const int rest = (int)mv - ma * RESISTANCE_MOHM / 1000; /* (without the load's sag, or it stopped too early) */
+
+	static bool told;
+	uint8_t now, want = (uint8_t)((limit_mv - 3600) / 10);
+	bool ok;
+
+	if (limit_mv == 0 || !read8(FLOAT_VOLTAGE, &now)) {
+		return;
+	}
+	ok = now <= want || write8(FLOAT_VOLTAGE, want);
+	if (!told) {
+		told = true;
+		hakios_say("pm6150_battery: charged to %u mV at most: %s (the charger was set to %u mV)\n", limit_mv,
+		    ok ? "set" : "COULD NOT BE SET", 3600u + 10u * now);
+	}
+	if (measure_runs) {
+		return;
+	}
+	if (!limit_drains && external && mv > limit_mv + 50) {
+		limit_drains = usb_suspend(true);
+	} else if (limit_drains && rest <= (int)limit_mv) {
+		limit_drains = !usb_suspend(false);
+	}
+}
+
 static int
 current_ma(bool *ok)
 {
@@ -396,6 +485,7 @@ measure_run(__unused void *parameter, __unused wait_result_t result)
 
 	if (!usb_suspend(true)) {
 		hakios_say("pm6150_battery: measure: USB input could not be suspended\n");
+		measure_runs = false;
 		thread_terminate(current_thread());
 		return;
 	}
@@ -417,10 +507,47 @@ measure_run(__unused void *parameter, __unused wait_result_t result)
 	for (int tries = 0; tries < 5 && !usb_suspend(false); tries++) {
 		delay_for_interval(100, NSEC_PER_MSEC);
 	}
+	limit_drains = false;                   /* (limit_keep() looks again) */
+	measure_mean = n ? (int)(sum / n) : 0;
+	measure_runs = false;
 	hakios_say("pm6150_battery: measure: MEAN %lld mA over %u readings (%d to %d); USB input back on\n",
 	    n ? (long long)(sum / n) : 0LL, n, low, high);
 	thread_terminate(current_thread());
 }
+
+/*
+ * kern.hakios.bat_measure: writing N (5 to 120) measures now, for N s, as the boot-arg does at its time; reading says
+ * the last run's mean (mA), 1 while one runs. Root only.
+ */
+static int
+measure_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	int value = measure_runs ? 1 : measure_mean, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	thread_t thread;
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 5 || value > 120) {
+		return EINVAL;
+	}
+	if (measure_runs) {
+		return EBUSY;
+	}
+	measure_runs = true;
+	measure_for = (uint32_t)value;
+	if (kernel_thread_start(measure_run, NULL, &thread) != KERN_SUCCESS) {
+		measure_runs = false;
+		return ENOMEM;
+	}
+	thread_deallocate(thread);
+	return 0;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bat_measure, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, measure_sysctl, "I",
+    "the phone's own draw, measured with the cable in: write the seconds, read mA");
 
 static void
 measure_check(void)
@@ -436,7 +563,7 @@ measure_check(void)
 		return;
 	}
 	measure_done = true;
-	if (kernel_thread_start(measure_run, NULL, &thread) == KERN_SUCCESS) {
+	if (!measure_runs && (measure_runs = true, kernel_thread_start(measure_run, NULL, &thread)) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
@@ -616,7 +743,7 @@ poll_once(void)
 	uint8_t type, present, usb, path, charger, error, temperature, subtype;
 	uint16_t raw_voltage, raw_current;
 	bool current_valid, external, capable, charging, full;
-	unsigned mv, state, percent;
+	unsigned mv, state, percent, top;      /* top: what the limit leaves, percent of the whole */
 	int ma = 0;
 
 	polls++;
@@ -636,7 +763,8 @@ poll_once(void)
 	capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
 	state = charger & 7u;
 	charging = capable && state >= 1 && state <= 4 && !(error & 2u) && !(temperature & 0x0cu);
-	full = external && state == 5 && !(error & 2u);     /* (inhibit, 0, does not by itself mean full) */
+	/* (inhibit, 0, does not by itself mean full; above the limit it does) */
+	full = external && !(error & 2u) && (state == 5 || (limit_mv != 0 && state == 0 && mv + 30 >= limit_mv));
 	current_valid = read8(0x4805, &subtype) && (subtype == 3 || subtype == 4) && read16(0x48c2, &raw_current) &&
 	    raw_current != 0x8000;
 	if (current_valid) {
@@ -645,7 +773,9 @@ poll_once(void)
 		/* The PMIC: negative is charging. Here: positive. */
 		ma = (int)(-((int64_t)signed_raw * (subtype == 3 ? 152588 : 305176)) / 1000000);
 	}
-	percent = percent_at(sunfish_mv, mv);
+	limit_keep(mv, ma, external);
+	top = limit_mv != 0 ? percent_at(sunfish_mv, limit_mv) : 100;
+	percent = MIN(100, percent_at(sunfish_mv, mv) * 100 / top);
 	if (current_valid) {
 		const int64_t full_uah = (int64_t)CAPACITY_MAH * 1000;
 		int ocv = (int)mv - ma * (ma > 0 ? RESISTANCE_CHARGE_MOHM : RESISTANCE_MOHM) / 1000;
@@ -678,12 +808,12 @@ poll_once(void)
 			}
 		}
 		if (full) {
-			charge_uah = full_uah;
+			charge_uah = MAX(charge_uah, full_uah * top / 100);
 		}
 		charge_uah = charge_uah < 0 ? 0 : (charge_uah > full_uah ? full_uah : charge_uah);
 		count_ms = now;
-		percent = smoothed((unsigned)((charge_uah * 100 + full_uah / 2) / full_uah), ma, now);
-		b.charge_uah = (int32_t)charge_uah;
+		percent = smoothed((unsigned)MIN(100, (charge_uah * 100 + full_uah / 2) / full_uah * 100 / top), ma, now);
+		b.charge_uah = (int32_t)MIN(charge_uah, full_uah * top / 100);
 	}
 	if (full) {
 		percent = 100;
@@ -702,7 +832,7 @@ poll_once(void)
 	b.present = 1;
 	b.external = external;
 	b.status = full ? 4 : charging ? 1 : external ? 3 : 2;  /* POWER_SUPPLY_STATUS_* */
-	b.full_uah = CAPACITY_MAH * 1000;
+	b.full_uah = CAPACITY_MAH * 10 * (int32_t)top;
 	b.design_uah = CAPACITY_MAH * 1000;
 	hakios_battery_report(&b);
 	if (polls % 6 == 1) {
@@ -786,6 +916,7 @@ poll_run(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		return;
 	}
 	poll_once();
+	type_look();
 	measure_check();
 	{
 		/* (at 90 s: what the kernel says before about a minute does not reach the run's log) */
@@ -811,6 +942,9 @@ hakios_pm6150_battery_init(void)
 	uint32_t enabled = 0;
 
 	PE_parse_boot_argn("bat_measure", &measure_at, sizeof(measure_at));
+	if (!PE_parse_boot_argn("battery_limit_mv", &limit_mv, sizeof(limit_mv)) || limit_mv < 3600 || limit_mv > 4450) {
+		limit_mv = 0;
+	}
 	PE_parse_boot_argn("bat_measure_s", &measure_for, sizeof(measure_for));
 	measure_for = measure_for == 0 ? 60 : (measure_for > 120 ? 120 : measure_for);
 	if (!PE_parse_boot_argn("pm6150_battery", &enabled, sizeof(enabled)) || !enabled) {

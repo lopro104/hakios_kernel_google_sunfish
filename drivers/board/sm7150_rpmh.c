@@ -519,6 +519,8 @@ out:
 #define BCM_VOTE(x, y)  (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fffu) << 14 | ((uint32_t)(y) & 0x3fffu))
 #define BCM_ACV_APPS    8u
 
+static int ddr_voted;           /* the last memory vote sent (kern.hakios.ddr_vote) */
+
 /*
  * The memory bandwidth vote: `vote` (1..16383, in the BCMs' own units; 16383 the most) as average and
  * peak on MC0 and SH0, and ACV's bit for the application processor. send=false only looks the BCMs up
@@ -565,6 +567,7 @@ hakios_rpmh_ddr_vote(uint32_t vote, bool send)
 		error = rh_lookup("ACV", RH_BCM, &acv);
 	}
 	if (!error && send) {
+		ddr_voted = (int)vote;
 		const uint32_t addresses[3] = {mc0, sh0, acv};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS)};
 		error = rh_send(addresses, values, 3, "DDR bandwidth");
@@ -726,6 +729,47 @@ rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 	printf("rpmh: rail_release: the crypto engine's path given back: %d\n", error);
 }
+
+/*
+ * The same two by hand on a running phone, to measure what they cost (kern.hakios.bat_measure): kern.hakios.ddr_vote
+ * (1 to 16383, the memory's bandwidth vote) and kern.hakios.rail_release (1: the start votes dropped now). Root only.
+ */
+#include <sys/sysctl.h>
+
+static int
+ddr_vote_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	int value = ddr_voted, changed = 0, error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	return value < 1 || value > 0x3fff ? EINVAL : hakios_rpmh_ddr_vote((uint32_t)value, true);
+}
+
+static int
+rail_release_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	static int released;
+	int value = released, changed = 0, error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 1) {
+		return EINVAL;
+	}
+	rail_release(NULL, NULL);
+	released = 1;
+	return 0;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ddr_vote, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, ddr_vote_sysctl, "I",
+    "the memory bandwidth vote (1 to 16383)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, rail_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, rail_release_sysctl, "I",
+    "1: the remote processors' start votes dropped");
 
 /*
  * Boot-arg bcm_zero=NAME,NAME,...: at 150 s our channel's vote on those BCMs set to nothing (average and peak 0), as
