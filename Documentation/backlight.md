@@ -48,6 +48,7 @@ values, and the slider follows the light when brightness is automatic.
 | `bl_bytes=1/2`, `bl_le=1` | per board | Width of the 0x51 parameter; `bl_le=1` sends the least significant byte first |
 | `bl_floor=N` | 24 | `soft` backend: share of each pixel kept at level 0, out of 256 |
 | `bl_trace=1` | 0 | The library logs every CoreBrightness key it sees (to find the keys of a newer Darwin) |
+| `screen_stays_on=1` | 0 | The screen neither dims nor locks by itself (Auto-Lock a day later): for tests and for a new phone |
 
 ## sysctl `hw.backlight`
 

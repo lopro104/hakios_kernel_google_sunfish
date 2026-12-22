@@ -15,11 +15,12 @@
  * the mode Darwin hears completed last is the one it asked for last (a short "on" after a long "off"
  * would otherwise be completed first, and the stale "off" after it).
  *
- * With display modes that complete, SpringBoard's idle timer does what it does on a phone: the lock
- * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
- * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
- * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
- * the screen stays lit until the side button turns it off.
+ * With display modes that complete, SpringBoard's idle timer does what it does on a phone: it dims and locks after the
+ * time set in Settings (Auto-Lock), and the lock screen goes dark some ten seconds after the last touch. Boot-arg
+ * screen_stays_on=1, for tests and for a phone being brought up: every timeout of
+ * -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer, and the screen stays lit until
+ * the side button turns it off. (That was so always until 2026-12-22, from when the user interface took minutes to come
+ * up; Auto-Lock then never locked.)
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
@@ -241,8 +242,16 @@ idle_timer_init(void)
 {
 	Class timer = objc_getClass("SBBacklightIdleTimer");
 	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
-	char types[32] = "?", line[160];
+	char arguments[1024], types[32] = "?", line[160];
+	size_t size = sizeof(arguments);
 
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	arguments[sizeof(arguments) - 1] = '\0';
+	if (strstr(arguments, "screen_stays_on=1") == NULL) {
+		return;
+	}
 	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
 		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
 		say(line);
