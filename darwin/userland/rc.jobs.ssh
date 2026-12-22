@@ -17,6 +17,7 @@
 /hakios/bin/hakios-vttest --boot &
 # LaunchServices drops /private/var/jb/Applications' apps at every boot (NOTES): registered again, only when missing.
 /hakios/bin/hakios-lsapps --boot &
+/hakios/bin/hakios-install --boot &
 /hakios/bin/hakios-bootd &
 /hakios/bin/hakios-usb &
 /hakios/bin/net_test wifi
