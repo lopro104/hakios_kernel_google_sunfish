@@ -638,13 +638,14 @@ event(uint32_t e)
 	}
 }
 
-static void
+/* what the controller has to tell; true when it had something */
+static bool
 events(void)
 {
 	uint32_t count = rd(GEVNTCOUNT) & 0xffff;
 
 	if (count == 0) {
-		return;
+		return false;
 	}
 	hakios_cache_flush(memory + M_EVENTS, memory + M_EVENTS + M_EVENTS_SIZE);
 	for (uint32_t done = 0; done < count; done += 4) {
@@ -652,6 +653,7 @@ events(void)
 		event_at = (event_at + 4) % M_EVENTS_SIZE;
 	}
 	wr(GEVNTCOUNT, count);
+	return true;
 }
 
 /* powered and clocked? (a register of a block that is not hangs the bus) */
@@ -804,9 +806,12 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 			say("usb: off the cable (%llu bytes in, %llu out)\n", bytes_in, bytes_out);
 		}
 		if (running) {
-			events();
+			(void)events();
 			carry();
-			events();               /* (the controller may have finished meanwhile: one interrupt fewer) */
+			/* the controller may have more meanwhile. Taken here, no interrupt comes for it: carried at once */
+			if (events()) {
+				ring = true;
+			}
 		}
 		if (!opened) {
 			failures = 0;
