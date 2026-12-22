@@ -194,6 +194,17 @@ adsp_ring_wait(uint32_t ms)
 	adsp_rung = 0;
 }
 
+/*
+ * A program left something to send: the driver's thread takes it now, not at its next 10 ms look. The sensors' DSP asks
+ * for ~700 file operations one after the other before it has a sensor: up to 10 ms on each were most of its start (12-22).
+ */
+static void
+adsp_ring_self(void)
+{
+	adsp_rung = 1;
+	thread_wakeup(&adsp_ring_chan);
+}
+
 static int32_t
 scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
 {
@@ -1083,6 +1094,9 @@ rpc_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		rpc_out_head++;
 	}
 	lck_mtx_unlock(&rpc_lock);
+	if (error == 0) {
+		adsp_ring_self();
+	}
 	return error;
 }
 
@@ -1339,6 +1353,9 @@ qr_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		qr_out_head++;
 	}
 	lck_mtx_unlock(&qr_lock);
+	if (error == 0) {
+		adsp_ring_self();
+	}
 	return error;
 }
 
@@ -2708,6 +2725,67 @@ step_mic(uint32_t seconds)
 	mic_down();
 }
 
+/*
+ * The amplifiers made ready on a thread of their own, the DSP answered meanwhile. Their firmware goes over I2C for some
+ * 10 s, and the DSP's sensors process waited all that time for the answer to its first message (12-22).
+ */
+static struct {
+	int volume;
+	bool stereo, ready;
+	volatile bool over;
+} amps;
+
+static void
+amps_ready_up(void)
+{
+	amps.ready = hakios_amp_prepare(0x41, amps.volume);
+	if (amps.stereo && hakios_amp_prepare(0x40, amps.volume)) {
+		amps.ready = true;
+		say("adsp: sound: STEREO: the earpiece's amplifier (0x40) is the left speaker, the bottom one (0x41) the right\n");
+	}
+	/*
+	 * The first power-up is slow (the firmware's core is started then, with a reset and the DSP clock cycled: some
+	 * 100 ms each), and done in the middle of a sound it cost frames (6304 lost at the first sound, logs/154212-run.log):
+	 * done once here, with the port's clock running and nothing playing, then paused; a sound later only resumes.
+	 */
+	if (amps.ready && hakios_amp_start() && hakios_amp_pause()) {
+		say("adsp: sound: the amplifiers warmed up and paused before anything plays\n");
+	}
+	amps.ready = hakios_amp_count() != 0;
+}
+
+static void
+amps_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	amps_ready_up();
+	__asm__ volatile ("dmb ish" ::: "memory");
+	amps.over = true;
+	adsp_ring_self();
+	thread_terminate(current_thread());
+}
+
+static bool
+amps_ready(int volume, bool stereo)
+{
+	thread_t thread;
+
+	amps.volume = volume;
+	amps.stereo = stereo;
+	amps.over = false;
+	if (kernel_thread_start(amps_thread, NULL, &thread) != KERN_SUCCESS) {
+		amps_ready_up();
+		return amps.ready;
+	}
+	thread_deallocate(thread);
+	while (!amps.over) {
+		adsp_ring_wait(10);
+		glink_poll();
+		qrtr_step();
+	}
+	__asm__ volatile ("dmb ish" ::: "memory");
+	return amps.ready;
+}
+
 static void
 step_tone(bool darwin)
 {
@@ -2757,24 +2835,13 @@ step_tone(bool darwin)
 	say("adsp: stream: %u bytes at pa %#llx shown to the DSP as %#llx (stream %#x)\n", PERIODS * PERIOD_STRIDE, kvtophys(memory),
 	    TONE_DSP_ADDRESS, TONE_SID);
 	/* the amplifier configured and read back before anything plays; GLOBAL_EN only once the DSP is taking samples */
-	amp_ready = hakios_amp_prepare(0x41, volume);
 	if (darwin) {
 		uint32_t stereo = 1;            /* boot-arg adsp_stereo=0: the bottom speaker alone */
 
 		PE_parse_boot_argn("adsp_stereo", &stereo, sizeof(stereo));
-		if (stereo && hakios_amp_prepare(0x40, volume)) {
-			amp_ready = true;
-			say("adsp: sound: STEREO: the earpiece's amplifier (0x40) is the left speaker, the bottom one (0x41) the right\n");
-		}
-		/*
-		 * The first power-up is slow (the firmware's core is started then, with a reset and the DSP clock cycled: some
-		 * 100 ms each), and done in the middle of a sound it cost frames (6304 lost at the first sound, logs/154212-run.log):
-		 * done once here, with the port's clock running and nothing playing, then paused; a sound later only resumes.
-		 */
-		if (amp_ready && hakios_amp_start() && hakios_amp_pause()) {
-			say("adsp: sound: the amplifiers warmed up and paused before anything plays\n");
-		}
-		amp_ready = hakios_amp_count() != 0;
+		amp_ready = amps_ready(volume, stereo != 0);
+	} else {
+		amp_ready = hakios_amp_prepare(0x41, volume);
 	}
 	if (!amp_ready) {
 		say("adsp: the amplifier is not ready: the stream is run without it (nothing will be heard)\n");

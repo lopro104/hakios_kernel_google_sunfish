@@ -105,7 +105,7 @@ static unsigned n_std[40], n_ctl, n_other, n_err, n_files;
 static char files[32][96], missing[32][96];
 int fastrpc_verbose;	/* --verbose: a line per request and reply (off: they are the hot path) */
 /* where a call's time goes: from our request to the DSP's reply, and from its reply to our next request */
-static uint64_t last_tx_ms, last_rx_ms, dsp_ms, ours_ms, now_ms;
+static uint64_t last_tx_ms, last_rx_ms, dsp_ms, ours_ms, now_ms, wait_ms;
 
 static uint64_t clock_ms(void)
 {
@@ -309,6 +309,39 @@ static void mkparents(const char *path)
 		mkdir(b, 0755);
 		*s = '/';
 	}
+}
+
+static void preload_dir(const char *dir)
+{
+	static char b[32768];
+	DIR *d = opendir(dir);
+
+	for (struct dirent *e; d && (e = readdir(d));) {
+		char path[512];
+		FILE *f;
+
+		if (e->d_type != DT_REG)
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		if (!(f = fopen(path, "r")))
+			continue;
+		while (fread(b, 1, sizeof(b), f) > 0)
+			;
+		fclose(f);
+	}
+	if (d)
+		closedir(d);
+}
+
+void fastrpc_preload(void)
+{
+	char dir[256];
+
+	preload_dir(PERSIST_DIR "/registry/registry");
+	snprintf(dir, sizeof(dir), "%s/sensors/config", fw_root());
+	preload_dir(dir);
+	snprintf(dir, sizeof(dir), "%s/soc0", fw_root());
+	preload_dir(dir);
 }
 
 static uint32_t g32(const struct rarg *a, uint32_t o)
@@ -711,13 +744,14 @@ static int apps_std(uint32_t sc, struct rarg *a)
 		r = AEE_EUNSUPPORTED;
 		snprintf(what, sizeof(what), "unsupported (in %u out %u)", nin, nout);
 	}
-	/* with --verbose, the first 60 of each method; else errors and unknown methods only (the summary has the counts) */
-	if (mid >= 40 || (r != 0 && mid != 0 && mid != 4 && mid != 5) || (fastrpc_verbose && n_std[mid] <= 60))
+	/* --verbose: every call, with the uptime and how long the DSP took to ask it after our last answer (what a slow start
+	 * waits for); else errors and unknown methods only (the summary has the counts) */
+	if (fastrpc_verbose)
+		printf("rpc: %llu ms +%llu: apps_std %s %s -> %d\n", (unsigned long long)now_ms, (unsigned long long)wait_ms,
+		       mid < sizeof(std_name) / sizeof(std_name[0]) ? std_name[mid] : "?", what, r);
+	else if (mid >= 40 || (r != 0 && mid != 0 && mid != 4 && mid != 5))
 		printf("rpc: apps_std %s %s -> %d\n", mid < sizeof(std_name) / sizeof(std_name[0]) ? std_name[mid] : "?",
 		       what, r);
-	else if (fastrpc_verbose && n_std[mid] == 61)
-		printf("rpc: apps_std %s: more calls, not logged\n",
-		       mid < sizeof(std_name) / sizeof(std_name[0]) ? std_name[mid] : "?");
 	return r;
 }
 
@@ -950,8 +984,8 @@ void fastrpc_rx(const void *p, size_t n)
 		return;
 	}
 	now_ms = clock_ms();
-	if (last_tx_ms)
-		dsp_ms += now_ms - last_tx_ms;
+	wait_ms = last_tx_ms ? now_ms - last_tx_ms : 0;
+	dsp_ms += wait_ms;
 	last_rx_ms = now_ms;
 	if (fastrpc_verbose)
 		printf("rpc: %s <- rsp ctx %llx ret %d (%zu bytes)\n", s->name, (unsigned long long)ctx, ret, n);

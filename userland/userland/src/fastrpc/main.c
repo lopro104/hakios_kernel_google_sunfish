@@ -19,6 +19,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include "fastrpc.h"
 #include "pmem.h"
 
@@ -73,6 +76,26 @@ static void stamp(const char *what)
 	printf("hakios-fastrpc: %s %s\n", b, what);
 }
 
+/*
+ * The sensors' DSP asks for some 700 file operations one after the other before it has a sensor, in the middle of iOS's
+ * start: with 100 threads wanting a processor each answer took 35 ms (12-22), 24 s in all. Each is well under a
+ * millisecond of work, so this thread runs as an audio thread does, when it is woken; it sleeps for the rest of the boot.
+ */
+static void at_once(void)
+{
+	mach_timebase_info_data_t t;
+	thread_time_constraint_policy_data_t p = { .preemptible = TRUE };
+	kern_return_t kr;
+
+	mach_timebase_info(&t);
+	p.computation = (uint32_t)(5000000ull * t.denom / t.numer);
+	p.constraint = (uint32_t)(10000000ull * t.denom / t.numer);
+	kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p,
+	    THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+	if (kr != KERN_SUCCESS)
+		printf("hakios-fastrpc: priority: %s\n", mach_error_string(kr));
+}
+
 int main(int argc, char **argv)
 {
 	int secs = 120, start_wait = 0, map_wait = 0;
@@ -96,24 +119,26 @@ int main(int argc, char **argv)
 		stamp("waiting before anything");
 		sleep((unsigned)start_wait);
 	}
-	for (int i = 0; i < 120; i++) {	/* the device is made once the DSP is up, after a boot job may start */
+	at_once();
+	fastrpc_preload();
+	for (int i = 0; i < 1200; i++) {	/* the device is made once the DSP is up, after a boot job may start */
 		fd = open("/dev/hakios-fastrpc", O_RDWR);
 		if (fd >= 0 || errno != ENOENT)
 			break;
-		sleep(1);
+		usleep(100000);
 	}
 	if (fd < 0) {
 		printf("hakios-fastrpc: /dev/hakios-fastrpc: %s (boot-arg fastrpc=1, and the DSP up?)\n", strerror(errno));
 		return errno == ENOENT ? 0 : 1;       /* 0: not on in this boot, and launchd leaves it at that */
 	}
-	for (int i = 0; i < 30; i++) {          /* the DSP opens its channel some seconds after it starts */
+	for (int i = 0; i < 300; i++) {         /* the DSP opens its channel some seconds after it starts */
 		if (ioctl(fd, HAKIOS_FASTRPC_INFO, &info)) {
 			printf("hakios-fastrpc: no buffer: %s\n", strerror(errno));
 			return 1;
 		}
 		if ((info.state & 3) == 3)
 			break;
-		sleep(1);
+		usleep(100000);
 	}
 	printf("hakios-fastrpc: DSP address %llx, %u KiB, channel state %#x (%u intents of the DSP's)\n",
 	       (unsigned long long)info.dsp_address, info.size >> 10, info.state & 0xff, info.state >> 8);

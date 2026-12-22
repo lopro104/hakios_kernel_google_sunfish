@@ -30,4 +30,5 @@ void fastrpc_status(char *buf, size_t n);
 /* Calls per method, files opened, errors. */
 void fastrpc_summary(void);
 
+void fastrpc_preload(void);	/* the files the sensors' process will ask for, read into memory (while the DSP starts) */
 #endif

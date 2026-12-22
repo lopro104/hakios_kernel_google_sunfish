@@ -93,8 +93,8 @@ static int mdump_rotated;	/* dm12: once per start: the old dump -> .prev (SNS_MD
 static int see_cal;
 
 #define ORIENT_HZ 15.0f		/* sensd: accel rate when it runs for orientation only */
-#define MAX_TRIES 30		/* lookups that found nothing: again every TRY_MS (the sensors PD may still load); then the run ends and is started again */
-#define TRY_MS 2000
+#define MAX_TRIES 120		/* lookups that found nothing: again every TRY_MS (the sensors PD may still load); then the run ends and is started again */
+#define TRY_MS 500
 
 static void mdump_close(const char *why)
 {
@@ -527,8 +527,11 @@ static int start(void)
 	dm_gate_env = !(e && !strcmp(e, "0"));
 	e = getenv("SNS_SEE_CAL");
 	see_cal = dm_env && !(e && !strcmp(e, "0"));
+	env.quiet_missing = tries > 0;	/* (said once, not at every try) */
 	nss = sensor_setup_motion(ss, (int)(sizeof(ss) / sizeof(ss[0])), see_cal, setup_cb, NULL);	/* dm5b */
-	printf("sns: motion: %d sensors, %ld s after the boot\n", nss, since_boot());
+	env.quiet_missing = 0;
+	if (nss || !tries)
+		printf("sns: motion: %d sensors, %ld s after the boot\n", nss, since_boot());
 	env.orient = 1;
 	last_want = 0;
 	dm_init(&dm, 0.04f);
@@ -571,7 +574,7 @@ static int start(void)
  * the motion mode looks again for each kind it has not found, every MISSING_LOOK_MS for MISSING_FOR_MS after it
  * started, and adds what has appeared since; follow() then runs it like the others.
  */
-#define MISSING_LOOK_MS 3000
+#define MISSING_LOOK_MS 1000
 #define MISSING_FOR_MS  300000
 static void add_missing(long now)
 {
@@ -763,8 +766,8 @@ void sns_tick(const struct sns_link_ops *ops)
 				printf("sns: nothing found after %d tries: giving up\n", tries);
 				done = 1;
 			} else {
-				if (tries == 1 || tries % 10 == 0)
-					printf("sns: nothing found (try %d): again every %d s\n", tries, TRY_MS / 1000);
+				if (tries == 1 || tries % 40 == 0)
+					printf("sns: nothing found (try %d): again every %d ms\n", tries, TRY_MS);
 				next_try = sensor_now_ms() + TRY_MS;
 			}
 			return;
