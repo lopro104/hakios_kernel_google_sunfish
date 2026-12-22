@@ -580,8 +580,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	MTLTextureUsage _usage;             /* what hakios-metal was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
-	BOOL _poolable;                     /* ... and made by hakios_metal_texture_new_levels: its memory goes to hm_memoryless_give */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
+	hakios_metal_texture *_sharedBase;  /* memoryless: the kept texture whose memory it views (hm_memoryless_view), else NULL */
 	BOOL _allowGPUOptimizedContents;    /* the descriptor's word; the layout is linear either way */
 	uint64_t _uniqueIdentifier;         /* from a counter, never 0 and never the object's address: see hm_next_resource_id */
 	IOSurfaceRef _iosurface;            /* the surface whose pixels the texture's rows are (retained), NULL for one of its own */
@@ -643,7 +643,10 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
-- (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
+- (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* memoryless, as a texture of SHAPE */
+- (void)hakiosSharesMemoryOf:(hakios_metal_texture *)base;   /* memoryless, a view of BASE's memory (hm_memoryless_view) */
+- (hakios_metal_texture *)hakiosSharedBase;
+- (void)hakiosOwnMemory;              /* memoryless, made to share with nobody: two in one pass (hm_memoryless_apart) */
 - (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
 @end
@@ -5150,6 +5153,33 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 }
 
 /*
+ * A memoryless texture as a view of one kept texture of its shape, which every memoryless texture of that shape shares.
+ * On Apple's GPUs a memoryless attachment lives in tile memory and costs no RAM; here it needs memory, but what is in it
+ * is undefined when its pass begins and gone when it ends, and passes run one after another off one ring (the reasoning
+ * the pool above already rested on), so one allocation a shape serves them all. CoreAnimation makes two such attachments
+ * (RGBA16F and R32F, 832x1792 here) anew every frame; given memory of their own from the pool, three frames of them were
+ * kept, 52 of backboardd's 80 MB of GPU memory on the home screen (kern.hakios.gpu_memory, 12-18). Two memoryless
+ * attachments of one shape in the same pass would share pixels: hm_memoryless_apart gives the second memory of its own.
+ * The kept texture lives in hm_memoryless_kept (the oldest let go for room); a view keeps its memory alive meanwhile.
+ * Returns the view and, in *BASE, the kept texture (an identity only); NULL when the core refuses.
+ */
+static hakios_metal_texture *
+hm_memoryless_view(hakios_metal_device *gpu, const unsigned shape[5], MTLTextureUsage usage, hakios_metal_texture **base)
+{
+	hakios_metal_texture *kept = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+
+	if (kept == NULL) {
+		kept = hakios_metal_texture_new_levels(gpu, shape[0], shape[1], shape[2], shape[3], shape[4], (unsigned)usage);
+		if (kept == NULL) return NULL;
+		hakios_metal_texture_set_gpu_only(kept, true);
+	}
+	hakios_metal_texture *view = hakios_metal_texture_new_view(kept, shape[1], shape[0], 0, shape[4], 0, 1);
+	*base = kept;
+	hm_memoryless_give(kept, shape[0], shape[1], shape[2], shape[3], shape[4], usage);   /* back, still kept */
+	return view;
+}
+
+/*
  * The one gate a texture descriptor passes here, by hand. Metal's own validator (-[MTLTextureDescriptorInternal
  * validateWithDevice:]) is an assert that ends in abort(), like every validation context of this Metal, so it is never
  * called; and _MTLDevice has no -newTextureWithDescriptor: of its own to fall back on. What is served is what hakios-metal's
@@ -5325,9 +5355,10 @@ hm_tex_log(MTLTextureDescriptor *d)
 		[plain release];
 		return view;
 	}
-	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
+	/* (a memoryless texture of one 1D or 2D slice: a view of the kept texture of its shape, hm_memoryless_view) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
+	hakios_metal_texture *sharedBase = NULL;
 	const unsigned shape[5] = { (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 				    (unsigned)[descriptor height], (unsigned)[descriptor mipmapLevelCount] };
 	/* the mip levels are the core's (texture.hpp: fdl6_layout's rule, which the TP follows): it refuses a count past the
@@ -5370,7 +5401,8 @@ hm_tex_log(MTLTextureDescriptor *d)
 	} else {
 		texture = NULL;
 		if (memoryless) {
-			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+			texture = hm_memoryless_view(_gpu, shape, usage, &sharedBase);
+			if (texture == NULL) sharedBase = NULL;
 		}
 		if (texture == NULL) {
 			texture = hakios_metal_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
@@ -5387,7 +5419,10 @@ hm_tex_log(MTLTextureDescriptor *d)
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	hakios_metal_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
-	if (memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
+	if (memoryless && made != nil) {
+		[made hakiosKeepMemoryAs:shape];
+		if (sharedBase != NULL) [made hakiosSharesMemoryOf:sharedBase];
+	}
 	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
 		[made hakiosAskedSamples:[descriptor sampleCount]];
 	}
@@ -6036,8 +6071,22 @@ HM_REFUSES_OUT_LOUD
 
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape
 {
-	_poolable = YES;
-	memcpy(_shape, shape, sizeof(_shape));
+	memcpy(_shape, shape, sizeof(_shape));   /* (its memory is a view's, freed at dealloc: hm_memoryless_view) */
+}
+
+- (void)hakiosSharesMemoryOf:(hakios_metal_texture *)base { _sharedBase = base; }
+- (hakios_metal_texture *)hakiosSharedBase { return _sharedBase; }
+
+- (void)hakiosOwnMemory
+{
+	hakios_metal_texture *own = hakios_metal_texture_new_levels([_device hakiosDevice], _shape[0], _shape[1], _shape[2], _shape[3],
+								    _shape[4], (unsigned)_usage);
+
+	if (own == NULL) return;   /* (it stays shared: a wrong picture rather than no pass) */
+	hakios_metal_texture_set_gpu_only(own, true);
+	hakios_metal_texture_free(_texture);   /* a command buffer still using the view keeps its memory */
+	_texture = own;
+	_sharedBase = NULL;
 }
 
 - (unsigned)hakiosStorageKind
@@ -6081,9 +6130,7 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
-	if (_texture != NULL && _parent == nil && _poolable && _iosurface == NULL) {
-		hm_memoryless_give(_texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _usage);
-	} else if (_texture != NULL && (_parent == nil || _ownsView)) {
+	if (_texture != NULL && (_parent == nil || _ownsView)) {
 		hakios_metal_texture_free(_texture);   /* a command buffer still using it keeps its memory */
 	}
 	if (_iosurface != NULL) {
@@ -7560,8 +7607,33 @@ hm_store_of(MTLRenderPassColorAttachmentDescriptor *c, NSUInteger i, unsigned *s
 }
 
 static BOOL
+hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass *pass, HakiosMetalTexture **texture, char *why, size_t size);
+
+/* Two memoryless attachments of one pass that share memory (hm_memoryless_view): the later given memory of its own */
+static void
+hm_memoryless_apart(MTLRenderPassDescriptor *d)
+{
+	HakiosMetalTexture *seen[9];
+	unsigned n = 0;
+
+	for (NSUInteger i = 0; i < 9; i++) {
+		id t = i < 8 ? [[[d colorAttachments] objectAtIndexedSubscript:i] texture] : [[d depthAttachment] texture];
+		if (![t isKindOfClass:[HakiosMetalTexture class]] || [(HakiosMetalTexture *)t hakiosSharedBase] == NULL) continue;
+		for (unsigned j = 0; j < n; j++) {
+			if (seen[j] != t && [seen[j] hakiosSharedBase] == [(HakiosMetalTexture *)t hakiosSharedBase]) {
+				HM_ONCE("two memoryless attachments of one shape in one pass: the second is given memory of its own\n");
+				[(HakiosMetalTexture *)t hakiosOwnMemory];
+				break;
+			}
+		}
+		seen[n++] = t;
+	}
+}
+
+static BOOL
 hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass *pass, HakiosMetalTexture **texture, char *why, size_t size)
 {
+	hm_memoryless_apart(d);
 	MTLRenderPassColorAttachmentDescriptor *c0;
 	id t0, depth, stencil;
 	MTLClearColor clear;
