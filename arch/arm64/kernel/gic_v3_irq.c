@@ -147,6 +147,7 @@ void gic_v3_irq_sleep_enter(void);
 void gic_v3_irq_sleep_exit(void);
 void gic_v3_spi_wakes(uint32_t intid);
 uint32_t gic_v3_irq_sleep_pending(void);
+uint32_t gic_v3_vtimer_intid(void);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
 
@@ -513,6 +514,12 @@ gic_v3_irq_sleep_exit(void)
 	__builtin_arm_dsb(DSB_SY);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_isb(ISB_SY);
+}
+
+uint32_t
+gic_v3_vtimer_intid(void)
+{
+	return GIC_INTID_VTIMER;
 }
 
 /* The system is to wake from its sleep for an attached SPI (the modem has something to say): its driver says so once. */

@@ -192,6 +192,7 @@ bool hakios_sleep_alive(bool feed) { (void)feed; return true; }
 void gic_v3_irq_sleep_enter(void) {}
 void gic_v3_irq_sleep_exit(void) {}
 uint32_t gic_v3_irq_sleep_pending(void) { return 0; }
+uint32_t gic_v3_vtimer_intid(void) { return 27; }
 void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys) { (void)cpu_data_ptr; (void)hib_header_phys; abort(); }
 #undef volatile
 #undef __asm__

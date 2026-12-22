@@ -542,6 +542,7 @@ extern bool hakios_sleep_alive(bool feed);
 extern void gic_v3_irq_sleep_enter(void);
 extern void gic_v3_irq_sleep_exit(void);
 extern uint32_t gic_v3_irq_sleep_pending(void);
+extern uint32_t gic_v3_vtimer_intid(void);
 /* What the sleeps were like, for kern.hakios.sleep (hakios_sleep_say()). */
 static struct {
 	uint32_t sleeps, by_button, by_alarm, by_interrupt, by_other, last_interrupt, last_ms, readings;
@@ -631,6 +632,11 @@ psci_smp_sleep_boot_cpu(void)
 
 	gic_v3_irq_sleep_enter();
 	began = last_alive = now;
+	/*
+	 * A sign of life at once, not only after the first PSCI_SLEEP_ALIVE_S: the thread call that gives it awake counts in
+	 * mach_absolute_time(), which stands still meanwhile, so sleeps shorter than that, one after the other, gave none.
+	 */
+	(void)hakios_sleep_alive(true);
 	next = now + tick;
 	while (reason == NULL) {
 		bool feed;
@@ -649,7 +655,7 @@ psci_smp_sleep_boot_cpu(void)
 		if ((iar & 0xffffff) < 1020) {
 			__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 			__builtin_arm_isb(ISB_SY);
-			if ((iar & 0xffffff) != 27) {
+			if ((iar & 0xffffff) != gic_v3_vtimer_intid()) {
 				others++;
 				other = iar & 0xffffff;
 			}
