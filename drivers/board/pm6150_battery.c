@@ -495,6 +495,8 @@ current_ma(bool *ok)
 	return (int)(-((int64_t)signed_raw * (subtype == 3 ? 152588 : 305176)) / 1000000);
 }
 
+extern int (*hakios_sleep_current)(bool *ok);   /* osfmk/arm64/psci_smp.c: read once a second while the system sleeps */
+
 static void
 measure_run(__unused void *parameter, __unused wait_result_t result)
 {
@@ -790,6 +792,9 @@ poll_once(void)
 
 		/* The PMIC: negative is charging. Here: positive. */
 		ma = (int)(-((int64_t)signed_raw * (subtype == 3 ? 152588 : 305176)) / 1000000);
+	}
+	if (current_valid) {
+		hakios_sleep_current = current_ma;      /* (the bus is mapped and the gauge answers) */
 	}
 	limit_keep(mv, ma, external);
 	top = limit_mv != 0 ? percent_at(sunfish_mv, limit_mv) : 100;

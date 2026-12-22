@@ -185,6 +185,11 @@ dt_property(const DTEntry entry, const char *name, void const **value, unsigned 
 #define SecureDTGetProperty     dt_property
 
 #define GENERIC_GIC_V3_IRQ 1
+/* gic_v3_spi_route_cpu(): the processors' affinities (no scenario here sends an interrupt to another one) */
+typedef struct { uint64_t cpu_phys_id; } cpu_data_t;
+static cpu_data_t route_cpus[8];
+#define ml_get_max_cpu_number() 7
+#define cpu_datap(cpu) (&route_cpus[cpu])
 #include "../arch/arm64/kernel/gic_v3_irq.c"
 
 static int failures;

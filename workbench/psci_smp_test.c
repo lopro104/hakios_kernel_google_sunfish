@@ -179,6 +179,9 @@ static uint64_t firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64
 #define __asm__(...)
 #define volatile(...)   ("" ::: "memory"); x0 = firmware(x0, x1, x2, x3)
 #define GENERIC_PSCI_SMP 1
+#ifndef TUNABLE_WRITEABLE
+#define TUNABLE_WRITEABLE(type, var, arg, value) type var = value
+#endif
 #include "../arch/arm64/kernel/psci_smp.c"
 
 /* what the system's sleep on the boot processor calls (no scenario here sleeps it) */
@@ -188,6 +191,7 @@ bool hakios_buttons_power_down(void) { return false; }
 bool hakios_sleep_alive(bool feed) { (void)feed; return true; }
 void gic_v3_irq_sleep_enter(void) {}
 void gic_v3_irq_sleep_exit(void) {}
+uint32_t gic_v3_irq_sleep_pending(void) { return 0; }
 void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys) { (void)cpu_data_ptr; (void)hib_header_phys; abort(); }
 #undef volatile
 #undef __asm__

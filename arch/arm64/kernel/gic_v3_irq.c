@@ -48,6 +48,7 @@
 #define GICD_CTLR_RWP           (1u << 31)
 #define GICD_IGROUPR(n)         (0x0080 + 4 * (n))
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
+#define GICD_ISPENDR(n)         (0x0200 + 4 * (n))
 #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
 #define GICD_ICPENDR(n)         (0x0280 + 4 * (n))
 #define GICD_ICACTIVER(n)       (0x0380 + 4 * (n))
@@ -126,6 +127,7 @@ struct gic_spi {
 	void   (*handler)(void *context, uint32_t intid);
 	void    *context;
 	uint32_t busy;                      /* handlers of it running now */
+	bool     wakes;                     /* the system wakes for it (gic_v3_spi_wakes()) */
 	uint64_t count;
 };
 static struct gic_spi gic_spi[GIC_SPI_MOST];
@@ -143,6 +145,8 @@ void gic_v3_irq_cpu_resume(void);
 kern_return_t gic_v3_spi_route_cpu(uint32_t intid, int cpu);
 void gic_v3_irq_sleep_enter(void);
 void gic_v3_irq_sleep_exit(void);
+void gic_v3_spi_wakes(uint32_t intid);
+uint32_t gic_v3_irq_sleep_pending(void);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
 
@@ -289,6 +293,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	slot->handler = handler;
 	slot->context = context;
 	slot->count = 0;
+	slot->wakes = false;
 	os_atomic_store(&slot->intid, intid, release);
 
 	/*
@@ -508,6 +513,36 @@ gic_v3_irq_sleep_exit(void)
 	__builtin_arm_dsb(DSB_SY);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_isb(ISB_SY);
+}
+
+/* The system is to wake from its sleep for an attached SPI (the modem has something to say): its driver says so once. */
+void
+gic_v3_spi_wakes(uint32_t intid)
+{
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		if (gic_spi[i].intid == intid) {
+			gic_spi[i].wakes = true;
+		}
+	}
+}
+
+/*
+ * For the boot processor asleep: such an interrupt pending in the distributor, where all of them wait (above), or 0.
+ * Nothing is taken from it: awake, it reaches its handler as any other. One its driver has masked does not count (a
+ * level-triggered one reads as pending for as long as its source holds it).
+ */
+uint32_t
+gic_v3_irq_sleep_pending(void)
+{
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		uint32_t intid = gic_spi[i].intid, bit = 1u << (intid % 32);
+
+		if (intid != 0 && gic_spi[i].wakes && (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & bit) &&
+		    (gic_read32(gicd_base + GICD_ISPENDR(intid / 32)) & bit)) {
+			return intid;
+		}
+	}
+	return 0;
 }
 
 static vm_offset_t

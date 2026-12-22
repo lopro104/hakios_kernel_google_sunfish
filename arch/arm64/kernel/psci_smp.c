@@ -541,6 +541,22 @@ extern volatile bool hakios_buttons_woke;
 extern bool hakios_sleep_alive(bool feed);
 extern void gic_v3_irq_sleep_enter(void);
 extern void gic_v3_irq_sleep_exit(void);
+extern uint32_t gic_v3_irq_sleep_pending(void);
+/* What the sleeps were like, for kern.hakios.sleep (hakios_sleep_say()). */
+static struct {
+	uint32_t sleeps, by_button, by_alarm, by_interrupt, by_other, last_interrupt, last_ms, readings;
+	uint64_t asleep_ms;
+	int64_t  ma_sum;
+	int      last_ma;
+	const char *last_reason;
+} sleep_record;
+extern int hakios_sleep_say(char *out, size_t size);
+/* the battery's current, mA, negative when it gives: read once a second asleep (bsd/dev/board/pm6150_battery.c sets it) */
+extern int (*hakios_sleep_current)(bool *ok);
+int (*hakios_sleep_current)(bool *ok);
+/* awake after so many seconds asleep (boot-arg, and kern.hakios.sleep_wake_after): for tests; 0: not */
+extern uint32_t hakios_sleep_wake_after;
+TUNABLE_WRITEABLE(uint32_t, hakios_sleep_wake_after, "sleep_wake_after", 0);
 extern uint64_t wake_abstime;
 extern void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys);
 
@@ -568,7 +584,8 @@ psci_smp_sleep_boot_cpu(void)
 	uint64_t frequency = __builtin_arm_rsr64("CNTFRQ_EL0");
 	uint64_t tick = frequency * PSCI_SLEEP_TICK_MS / 1000, alive = frequency * PSCI_SLEEP_ALIVE_S;
 	uint64_t began, now, next, last_alive, wake_at = 0, test_at = 0, pending = 0, isr = 0, iar, other = 0;
-	uint32_t after = 0, others_on = 0, looks = 0, early = 0, others = 0;
+	uint32_t after = 0, others_on = 0, looks = 0, early = 0, others = 0, woken_by = 0, readings = 0;
+	int64_t ma_sum = 0;
 	const char *reason = NULL;
 	char line[256];
 
@@ -600,7 +617,8 @@ psci_smp_sleep_boot_cpu(void)
 	if (psci_sleep_wake_at != 0) {
 		wake_at = now + (psci_sleep_wake_at > wake_abstime ? psci_sleep_ticks(psci_sleep_wake_at - wake_abstime, frequency) : 0);
 	}
-	if (PE_parse_boot_argn("sleep_wake_after", &after, sizeof(after)) && after != 0) {
+	after = hakios_sleep_wake_after;
+	if (after != 0) {
 		test_at = now + (uint64_t)after * frequency;
 	}
 	snprintf(line, sizeof(line), "hakios: sleep: the system sleeps (%u processor%s still on); it wakes for the power button%s%s\n",
@@ -662,6 +680,16 @@ psci_smp_sleep_boot_cpu(void)
 			reason = "the wake asked for";
 		} else if (test_at != 0 && now >= test_at) {
 			reason = "sleep_wake_after";
+		} else if ((woken_by = gic_v3_irq_sleep_pending()) != 0) {
+			reason = "an interrupt";
+		} else if (hakios_sleep_current != NULL && looks % (1000 / PSCI_SLEEP_TICK_MS) == 0) {
+			bool ok = false;
+			int ma = hakios_sleep_current(&ok);
+
+			if (ok) {
+				ma_sum += ma;
+				readings++;
+			}
 		}
 	}
 	gic_v3_irq_sleep_exit();
@@ -675,8 +703,37 @@ psci_smp_sleep_boot_cpu(void)
 	    (now - began) / frequency, (now - began) * 10 / frequency % 10, looks, reason, early, pending & 0xffffff, isr,
 	    others, other);
 	loader_log_line(line);
+	sleep_record.sleeps++;
+	sleep_record.last_ms = (uint32_t)((now - began) * 1000 / frequency);
+	sleep_record.asleep_ms += sleep_record.last_ms;
+	sleep_record.last_reason = reason;
+	if (woken_by != 0) {
+		sleep_record.by_interrupt++;
+		sleep_record.last_interrupt = woken_by;
+	} else if (hakios_buttons_woke) {
+		sleep_record.by_button++;
+	} else if (wake_at != 0 && now >= wake_at) {
+		sleep_record.by_alarm++;
+	} else {
+		sleep_record.by_other++;
+	}
+	sleep_record.readings += readings;
+	sleep_record.ma_sum += ma_sum;
+	sleep_record.last_ma = readings != 0 ? (int)(ma_sum / readings) : 0;
 	arm_init_cpu(cdp, 0);
 	panic("arm_init_cpu() came back on waking");
+}
+
+int
+hakios_sleep_say(char *out, size_t size)
+{
+	return snprintf(out, size, "%u sleeps, %llu s asleep in all; woken by the power button %u, an alarm %u, an interrupt %u "
+	    "(the last %u), else %u; the last sleep %u.%u s, ended by %s, %d mA; all %lld mA over %u readings",
+	    sleep_record.sleeps, sleep_record.asleep_ms / 1000, sleep_record.by_button, sleep_record.by_alarm,
+	    sleep_record.by_interrupt, sleep_record.last_interrupt, sleep_record.by_other, sleep_record.last_ms / 1000,
+	    sleep_record.last_ms / 100 % 10, sleep_record.last_reason != NULL ? sleep_record.last_reason : "nothing",
+	    sleep_record.last_ma, sleep_record.readings != 0 ? sleep_record.ma_sum / sleep_record.readings : 0LL,
+	    sleep_record.readings);
 }
 
 /*

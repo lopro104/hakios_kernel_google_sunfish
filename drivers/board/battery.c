@@ -55,6 +55,25 @@ static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
 static uint64_t battery_updates, battery_failures;
 
 SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values HakiOS' drivers keep");
+/* the system's sleep (osfmk/arm64/psci_smp.c): what it was like; whether it is allowed (iokit/Kernel/IOPMrootDomain.cpp) */
+extern int hakios_sleep_say(char *out, size_t size);
+extern uint32_t hakios_sleep_wake_after, gSleepDisabledFlag;
+
+static int
+sysctl_sleep SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	char text[400];
+
+	(void)hakios_sleep_say(text, sizeof(text));
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep, "A",
+    "the system's sleeps: how many, how long, what ended them and the battery's current meanwhile");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_disabled, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepDisabledFlag, 0,
+    "0: the system may sleep with its screen off (as boot-arg syssleep=1)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_wake_after, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_sleep_wake_after, 0,
+    "for tests: awake again after so many seconds asleep, 0: not");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,

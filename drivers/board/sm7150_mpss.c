@@ -1001,6 +1001,7 @@ struct smp2p_smem_item {
 #define GLINK_MODEM_INTID       (32 + 449)
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern uint64_t gic_v3_spi_count(uint32_t intid);
+extern void gic_v3_spi_wakes(uint32_t intid);
 static int glink_ring_chan;
 static int glink_ring_state;            /* 0 not tried, 1 attached, -1 could not be */
 static volatile uint32_t glink_rung;
@@ -1027,6 +1028,7 @@ glink_ring_wait(uint64_t deadline)
 		kern_return_t kr = gic_v3_spi_attach(GLINK_MODEM_INTID, true, glink_ring, NULL);
 
 		glink_ring_state = kr == KERN_SUCCESS ? 1 : -1;
+		gic_v3_spi_wakes(GLINK_MODEM_INTID);    /* (a message or a call wakes the system) */
 		hakios_say("mpss: the modem's GLINK interrupt %u %s\n", GLINK_MODEM_INTID,
 		    kr == KERN_SUCCESS ? "attached: the service loop sleeps until it rings" : "NOT attached: looked at every 50 ms");
 	}
