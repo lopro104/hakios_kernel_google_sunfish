@@ -356,6 +356,12 @@ ln -sfn /hakios/lib/HakiosAudio.driver "$T/hal/HakiosAudio.driver"
 if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ]; then
 	cp -R "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" "$T/hal/"
 fi
+# ... and AirPlay's, wherever audio goes: airplayd loads it to make its endpoint manager (manager_createAirPlayHALDriver)
+# and without it crashed as it started, every time audiomxd asked for playback devices (select-system.py has it for the
+# system image, but this directory lies over that one)
+if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver" ]; then
+	cp -R "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver" "$T/hal/"
+fi
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
 if [ -f "$OBJ/HakiosMetal" ]; then
