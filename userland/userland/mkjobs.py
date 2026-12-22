@@ -255,6 +255,10 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
             'PerfPowerServices')
 
+# Jobs without a Mach service, started by an event (a notification, an activity of the system's scheduler): --rest leaves
+# such jobs out unless they are here, or in EVENTS="label ..." of the environment, for trying some.
+EVENTS = tuple(os.environ.get('EVENTS', '').split())
+
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
 
@@ -379,6 +383,13 @@ if rest:
         with open(f'{directory}/{name}', 'rb') as f:
             job = plistlib.load(f)
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
+        # a job of EVENTS has no Mach service: what starts it is in its LaunchEvents, which stay as Apple has them
+        if label in EVENTS and present(program):
+            job['StandardErrorPath'] = job['StandardOutPath'] = '/dev/console'
+            with open(f'{dest}/{label}.plist', 'wb') as f:
+                plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+            count += 1
+            continue
         if not job.get('MachServices') or not present(program):
             continue
         # LaunchEvents' com.apple.xpc.activity stays: it is not (only) a launch trigger but where a job's
