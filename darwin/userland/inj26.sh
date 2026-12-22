@@ -32,6 +32,8 @@ case $BUILD in
 24B119)	SB_ACTIVATION=0x2274356b8 SB_SETUP=0x22757d3fc SB_SNAPSHOT_FORMAT=0x2b42c8d38 SB_LONG_PRESS=0x227922350 SB_POSTER=0x2272817c4 SB_DEFS=(-DHAKIOS_IOS27) ;;   # 27.2: the reason at +0x38 now; the hook passes 0 on
 # 27.3: each read against 27.2's: the reason still at +0x38; the long press asks one thing more, of itself
 24C65)	SB_ACTIVATION=0x22ac0cc04 SB_SETUP=0x22ad7bbb4 SB_SNAPSHOT_FORMAT=0x2bab10d38 SB_LONG_PRESS=0x22b1a7104 SB_POSTER=0x22aa235c8 BUILD_DEFS=(-DHAKIOS_24C65) SB_DEFS=(-DHAKIOS_IOS27 -DHAKIOS_24C65) ;;
+# 27.3.1: 27.3's code at 27.3's places but for the long press and CoreMotion's mask (24C101 is a 24C65 with those two moved)
+24C101)	SB_ACTIVATION=0x22ac0cc04 SB_SETUP=0x22ad7bbb4 SB_SNAPSHOT_FORMAT=0x2bab10d38 SB_LONG_PRESS=0x22b20e5b0 SB_POSTER=0x22aa235c8 BUILD_DEFS=(-DHAKIOS_24C65 -DHAKIOS_24C101) SB_DEFS=(-DHAKIOS_IOS27 -DHAKIOS_24C65 -DHAKIOS_24C101) ;;
 *)	echo "inj26.sh: no SpringBoard addresses for $BUILD: those hooks will be left alone" >&2
 	SB_ACTIVATION='' SB_SETUP='' SB_SNAPSHOT_FORMAT='' SB_LONG_PRESS='' SB_POSTER='' ;;
 esac

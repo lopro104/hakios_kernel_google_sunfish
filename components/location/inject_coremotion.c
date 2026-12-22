@@ -40,8 +40,13 @@
 
 #if defined(HAKIOS_24C65)
 #define CAPS_GETTER     0x1a8d3b5bcULL  /* CLPlatformInfo's motion capabilities: (x0 the mask, w1 a flag) */
+#if defined(HAKIOS_24C101)              /* iOS 27.3.1: the same code, the value moved */
+#define CAPS_VALUE      0x1ee12da58ULL
+static const uint32_t getter_code[] = { 0xd0229f88, 0xf9452908, 0xb100051f, 0x540000c1 };
+#else
 #define CAPS_VALUE      0x1ee12da98ULL  /* where the getter keeps the mask (CoreMotion __DATA_DIRTY) */
 static const uint32_t getter_code[] = { 0xd0229f88, 0xf9454908, 0xb100051f, 0x540000c1 };
+#endif
 #endif
 
 static void
