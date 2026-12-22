@@ -423,7 +423,7 @@ usb_suspend(bool on)
  * For the Pixel 4a's Lishen battery (kern.hakios.battery_type says LSN), which Google charges to 3950 since January 2025
  * because it can overheat; it holds a bit more than half then. The PM6150's float voltage (0x1070: 3.6 V + 10 mV a step,
  * Linux's qpnp-smb5.c) is only ever lowered, and looked at again at each reading. A battery fuller than that is first let
- * down to it with the cable in: USB input suspended from 50 mV above, at rest, on again at the limit. The percentage
+ * down to it with the cable in: USB input suspended from 100 mV above, at rest, on again at the limit. The percentage
  * is then of what the limit leaves: 100 at the limit.
  */
 #define FLOAT_VOLTAGE   0x1070u
@@ -436,7 +436,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_limit_mv, CTLFLAG_RD | CTLFLAG_LOCKED
 /*
  * One reading is not enough to begin or to end it: voltage and current are not sampled at one moment, and with the load
  * jumping one said 3916 mV at rest and the next, 10 s later, 4074 (2026-12-22); and the cell comes up some 60 mV in the
- * seconds after a drain. Six in a row do.
+ * seconds after a drain. Six in a row do. Up to 100 mV above it is left to the charger, which holds the battery at 3968 mV
+ * then while that gives 140 to 160 mA: at 50 the drain began anew a minute after each end.
  */
 static void
 limit_keep(unsigned mv, int ma, bool external)
@@ -470,7 +471,7 @@ limit_keep(unsigned mv, int ma, bool external)
 			hakios_say("pm6150_battery: down to %d mV at rest: USB input on again\n", rest);
 		}
 	} else {
-		row = external && rest > (int)limit_mv + 50 ? row + 1 : 0;
+		row = external && rest > (int)limit_mv + 100 ? row + 1 : 0;
 		if (row >= 6 && usb_suspend(true)) {
 			limit_drains = true;
 			row = 0;
