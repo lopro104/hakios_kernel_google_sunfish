@@ -1153,3 +1153,35 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
     CHECK_EQ(hakios_metal_device_allocated_bytes(d), before);
     hakios_metal_close(d);
 }
+
+// a video frame's copy: the conversion's program compiles, and one pass is drawn into a plain target and a compressed one
+TEST(c_api_a_two_plane_picture_is_converted) {
+    if (!hakios_metal_has_compiler()) return;
+    hakios_metal_device* d = hakios_metal_open_fake();
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+    hakios_metal_texture* y = hakios_metal_texture_new(d, 2, 10, 640, 360, 1);
+    hakios_metal_texture* c = hakios_metal_texture_new(d, 2, 30, 320, 180, 1);
+    hakios_metal_buffer* m = hakios_metal_buffer_new(d, 48);
+    hakios_metal_texture* to[2] = {hakios_metal_texture_new(d, 2, 70, 640, 360, 5), hakios_metal_texture_new_compressed(d, 70, 640, 360, 5)};
+    CHECK(y != nullptr && c != nullptr && m != nullptr && to[0] != nullptr && to[1] != nullptr);
+    for (hakios_metal_texture* t : to) {
+        hakios_metal_cb* cb = hakios_metal_cb_new(q);
+        const int rc = hakios_metal_cb_convert_ycbcr(cb, y, c, m, t);
+        CHECK_EQ(rc, 0);
+        if (rc != 0) printf("       %s\n", hakios_metal_error());
+        hakios_metal_cb_commit(cb, nullptr, nullptr);
+        hakios_metal_cb_wait(cb);
+        CHECK(hakios_metal_cb_status(cb) == HAKIOS_METAL_COMPLETED);
+        hakios_metal_cb_free(cb);
+        hakios_metal_texture_free(t);
+    }
+    // refused, with the reason: no chroma
+    hakios_metal_cb* bad = hakios_metal_cb_new(q);
+    CHECK_EQ(hakios_metal_cb_convert_ycbcr(bad, y, nullptr, m, y), -1);
+    hakios_metal_cb_free(bad);
+    hakios_metal_buffer_free(m);
+    hakios_metal_texture_free(y);
+    hakios_metal_texture_free(c);
+    hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}

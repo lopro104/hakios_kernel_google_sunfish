@@ -23,6 +23,8 @@
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/metallib.hpp"
 #include "../tests/fixtures/null_fs_bc.hpp"
+#include "../tests/fixtures/ycbcr_fs_bc.hpp"
+#include "../tests/fixtures/ycbcr_vs_bc.hpp"
 #include "hakios-metal/texture.hpp"
 
 namespace hakios::metal::drawstats {
@@ -2008,6 +2010,28 @@ int hakios_metal_draw_changed(uint32_t* regs, uint32_t* counts, int n) {
     }
     for (uint32_t r = 0; r < 0x10000; r++) d::changed[r] = 0;
     return got;
+}
+
+int hakios_metal_cb_convert_ycbcr(hakios_metal_cb* cb, hakios_metal_texture* luma, hakios_metal_texture* chroma, hakios_metal_buffer* matrix,
+                                 hakios_metal_texture* to) {
+    // (kept for the process's life; a compile that failed is not tried again for every frame)
+    static std::string why;
+    static hakios_metal_program* const program = [] {
+        hakios_metal_program* p =
+            hakios_metal_program_new_bitcode(kernels::ycbcr_vs_bc, sizeof kernels::ycbcr_vs_bc, kernels::ycbcr_fs_bc, sizeof kernels::ycbcr_fs_bc, 70);
+        if (p == nullptr) why = std::string("the YCbCr conversion's program did not compile: ") + hakios_metal_error();
+        return p;
+    }();
+    if (program == nullptr || cb == nullptr || luma == nullptr || chroma == nullptr || matrix == nullptr || to == nullptr) {
+        failed(program == nullptr ? why : "a YCbCr conversion without its textures or matrix");
+        return -1;
+    }
+    hakios_metal_render_pass pass{};
+    pass.color0 = to;
+    pass.store_action = 1;   // (load: don't care, the draw covers it all)
+    hakios_metal_texture* const textures[2] = {luma, chroma};
+    const uint64_t at = 0;
+    return hakios_metal_cb_draw2(cb, program, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, &matrix, &at, 1, textures, 2, nullptr, 0);
 }
 
 void hakios_metal_draw_loads(uint32_t out[256]) {

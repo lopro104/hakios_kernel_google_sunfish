@@ -601,6 +601,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
 	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
+	hakios_metal_texture *_ycbcrPlanes[2]; /* ... its luma and chroma, when the GPU converts (NULL: the processor does) */
+	hakios_metal_buffer *_ycbcrMatrix;  /* ... and the matrix it converts with */
+	BOOL _ycbcrDone;                    /* ... which it has done once: a later failure keeps the last picture */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
 	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
@@ -639,6 +642,7 @@ static BOOL hm_binning_on(void);
 static BOOL hm_fps_passes(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
+- (BOOL)hakiosPlanesOf:(IOSurfaceRef)surface;   /* the planes as textures, for the GPU to convert: NO when it cannot take them */
 - (void)hakiosRefreshShadow;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
@@ -5549,6 +5553,28 @@ hm_tex_log(MTLTextureDescriptor *d)
 		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
 		 * wallpaper) */
 		hakios_metal_texture *copy = NULL;
+		/* the GPU converts (hakios_metal_cb_convert_ycbcr): the copy is then a target, which this processor does not
+		 * write. The processor's own loop took 50-150 ms a 1080p frame of a video, backboardd's whole budget and more */
+		const unsigned drawn = (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
+			copy = hakios_metal_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height], drawn);
+		}
+		if (copy == NULL) {
+			copy = hakios_metal_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width], (unsigned)[descriptor height], 1, drawn);
+		}
+		if (copy != NULL) {
+			t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
+			if ([t hakiosPlanesOf:surface]) {
+				[t hakiosShadowYCbCr:surface format:[descriptor pixelFormat]];
+				if ([t hakiosIsShadow]) {
+					return t;
+				}
+			}
+			HM_ONCE("a two-plane YCbCr surface is converted on the processor, slowly: %s\n", hakios_metal_error());
+			[t release];
+			t = nil;
+			copy = NULL;
+		}
 		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
 			copy = hakios_metal_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height],
 								   (unsigned)MTLTextureUsageShaderRead);
@@ -6137,6 +6163,11 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(_iosurface);
 	}
 	free(_shadowBase);
+	hakios_metal_texture_free(_ycbcrPlanes[0]);   /* (a buffer still converting keeps their memory) */
+	hakios_metal_texture_free(_ycbcrPlanes[1]);
+	if (_ycbcrMatrix != NULL) {
+		hakios_metal_buffer_free(_ycbcrMatrix);
+	}
 	if (_turnedSurface != NULL) {
 		hakios_metal_texture_free(_turnedSurface);
 	}
@@ -6335,7 +6366,72 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(matrix);
 	}
 	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != 0x34323076;   /* not '420v' */
+	if (_ycbcrMatrix != NULL) {
+		[self hakiosFillMatrix];
+	}
 	[self hakiosShadow:surface];
+}
+
+- (BOOL)hakiosPlanesOf:(IOSurfaceRef)surface
+{
+	const unsigned w = hakios_metal_texture_width(_texture), h = hakios_metal_texture_height(_texture);
+	hakios_metal_device *gpu = [_device hakiosDevice];
+	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+
+	for (unsigned p = 0; p < 2; p++) {
+		_ycbcrPlanes[p] = hakios_metal_texture_new_iosurface_plane(gpu, IOSurfaceGetID(surface), p == 0 ? 10 : 30 /* R8, RG8 */,
+			p == 0 ? w : (w + 1) / 2, p == 0 ? h : (h + 1) / 2, (unsigned)MTLTextureUsageShaderRead,
+			(uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, p) - base), (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, p),
+			(unsigned)IOSurfaceGetWidthOfPlane(surface, p), (unsigned)IOSurfaceGetHeightOfPlane(surface, p), p + 1);
+		if (_ycbcrPlanes[p] == NULL) {
+			return NO;
+		}
+	}
+	return (_ycbcrMatrix = hakios_metal_buffer_new(gpu, 48)) != NULL;
+}
+
+/* the matrix -hakiosConvertYCbCr applies, as the GPU's three rows: (Y, Cb, Cr, 1), each 0 to 1, to R, G and B */
+- (void)hakiosFillMatrix
+{
+	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
+	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f / 255.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
+	const float half = 128.0f / 255.0f, r = 2.0f * (1.0f - kr) * cs, b = 2.0f * (1.0f - kb) * cs;
+	const float gb = -kb * b / kg, gr = -kr * r / kg;
+	const float rgb[12] = { ys, 0, r, -yo * ys - half * r,  ys, gb, gr, -yo * ys - half * (gb + gr),  ys, b, 0, -yo * ys - half * b };
+	const float planes[12] = { 0, 0, 1, 0,  1, 0, 0, 0,  0, 1, 0, 0 };   /* 540: R Cr, G Y, B Cb */
+
+	memcpy(hakios_metal_buffer_contents(_ycbcrMatrix), _ycbcrFormat == (MTLPixelFormat)540 ? planes : rgb, 48);
+}
+
+static void hm_converted(hakios_metal_cb *cb, void *context)
+{
+	(void)context;
+	hakios_metal_cb_free(cb);
+}
+
+/* The copy made again by the GPU, in a command buffer of its own committed here: whatever is being encoded commits later,
+ * and the GPU takes buffers in the order they are committed. NO when it cannot be. */
+- (BOOL)hakiosConvertOnGPU
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static hakios_metal_queue *queue;
+	hakios_metal_cb *cb;
+	BOOL ok = NO;
+
+	pthread_mutex_lock(&lock);
+	if (queue == NULL) {
+		queue = hakios_metal_queue_new([_device hakiosDevice]);
+	}
+	if (queue != NULL && (cb = hakios_metal_cb_new(queue)) != NULL) {
+		if (hakios_metal_cb_convert_ycbcr(cb, _ycbcrPlanes[0], _ycbcrPlanes[1], _ycbcrMatrix, _texture) == 0) {
+			hakios_metal_cb_commit(cb, hm_converted, NULL);
+			ok = YES;
+		} else {
+			hakios_metal_cb_free(cb);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return ok;
 }
 
 static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f); }
@@ -6395,6 +6491,19 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	uint32_t seed;
 
 	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
+		return;
+	}
+	if (_ycbcrMatrix != NULL) {
+		const double start = hm_now();
+
+		if ([self hakiosConvertOnGPU]) {
+			_shadowSeed = seed;
+			_ycbcrDone = YES;
+			hm_fps_shadow(YES, hm_now() - start);
+		} else {
+			HM_ONCE("a video frame was not converted on the GPU: %s\n", hakios_metal_error());
+			_shadow = _ycbcrDone;   /* (NO at its making: the processor's copy is made in its place) */
+		}
 		return;
 	}
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {

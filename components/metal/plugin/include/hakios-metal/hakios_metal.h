@@ -549,6 +549,12 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb *cb, hakios_metal_program *prog
  * judge the fragment stage's. Every draw call above takes them. */
 void hakios_metal_cb_set_vertex_textures(hakios_metal_cb *cb, hakios_metal_texture *const *textures, unsigned texture_count,
     hakios_metal_sampler *const *samplers, unsigned sampler_count);
+/* a two-plane 4:2:0 picture converted into TO (RGBA8Unorm with render-target usage, compressed or not): LUMA an R8 texture
+ * and CHROMA an RG8 one of half its size (hakios_metal_texture_new_iosurface_plane), MATRIX's first 48 bytes three rows of
+ * four floats, each dotted with (Y, Cb, Cr, 1) for R, G and B. One pass of one draw, by a program of our own compiled
+ * the first time; -1 with the reason. What a decoded video frame's copy is made with. */
+int hakios_metal_cb_convert_ycbcr(hakios_metal_cb *cb, hakios_metal_texture *luma, hakios_metal_texture *chroma,
+    hakios_metal_buffer *matrix, hakios_metal_texture *to);
 /* A pass with no draw, as an encoder that recorded none ends: only a Clear writes anything then (PASS's load action
  * must be 2), and the attachment is filled with its clear colour. -1 with the reason otherwise. With draws, each
  * hakios_metal_cb_draw is a whole pass of its own: the caller passes the Clear to the first and Load to the rest. */
