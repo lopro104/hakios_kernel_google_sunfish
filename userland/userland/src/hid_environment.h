@@ -84,17 +84,19 @@ environment_send(struct environment_service *s, const struct motion_ring_sample 
 	}
 }
 
-/* Near or far, when it changes and when a client switches the detection on (it wants the state at once: far until said). */
+/* Near or far, when it changes and when a client asks (AGAIN: it wants the state at once). NEAR -1: as last said, which
+ * is far when the detection was off until now (FRESH): what was near when it was switched off is long gone, and told
+ * "near" anew iOS turned the screen off, with the sensor not yet running to say otherwise. */
 static pthread_mutex_t proximity_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void
-proximity_send(struct environment_service *s, int near, bool again)
+proximity_send(struct environment_service *s, int near, bool again, bool fresh)
 {
 	static int last = -1;
 	IOHIDEventRef event;
 
 	pthread_mutex_lock(&proximity_lock);
-	near = near < 0 ? (last > 0) : near;
+	near = near < 0 ? (last > 0 && !fresh) : near;
 	if (s->kept->detection_mode > 0 && (again || near != last)) {
 		if (near != last && s->sent++ < 40) {
 			say("hakios: %s: %s\n", s->name, near ? "near" : "far");
@@ -115,6 +117,7 @@ environment_want_thread(__unused void *unused)
 {
 	long long said[ENVIRONMENT_SERVICES] = { -2, -2, -2 };
 	int modes = 0;
+	bool detecting = false;
 
 	pthread_setname_np("hakios sensors asked");
 	for (;;) {
@@ -128,7 +131,8 @@ environment_want_thread(__unused void *unused)
 			asked = s->type != ENVIRONMENT_PROXIMITY ? s->kept->report_interval : s->kept->detection_mode > 0 ? 100000 : 0;
 			if (s->type == ENVIRONMENT_PROXIMITY && s->kept->modes != modes) {
 				modes = s->kept->modes;
-				proximity_send(s, -1, true);
+				proximity_send(s, -1, true, !detecting);
+				detecting = s->kept->detection_mode > 0;
 			}
 			if (asked != said[i]) {
 				motion_want_tell(environment[i].want, asked);
@@ -150,7 +154,7 @@ environment_sample_take(const struct motion_ring_sample *m)
 			continue;
 		}
 		if (m->type == ENVIRONMENT_PROXIMITY) {
-			proximity_send(&environment[i], m->v[0] != 0, false);
+			proximity_send(&environment[i], m->v[0] != 0, false, false);
 		} else {
 			environment_send(&environment[i], m);
 		}
