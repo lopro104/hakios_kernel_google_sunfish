@@ -423,7 +423,7 @@ usb_suspend(bool on)
  * For the Pixel 4a's Lishen battery (kern.hakios.battery_type says LSN), which Google charges to 3950 since January 2025
  * because it can overheat; it holds a bit more than half then. The PM6150's float voltage (0x1070: 3.6 V + 10 mV a step,
  * Linux's qpnp-smb5.c) is only ever lowered, and looked at again at each reading. A battery fuller than that is first let
- * down to it with the cable in: USB input suspended while it stands 50 mV above, on again at the limit. The percentage
+ * down to it with the cable in: USB input suspended from 50 mV above, at rest, on again at the limit. The percentage
  * is then of what the limit leaves: 100 at the limit.
  */
 #define FLOAT_VOLTAGE   0x1070u
@@ -433,13 +433,18 @@ static _Atomic bool measure_runs;
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_limit_mv, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&limit_mv, 0,
     "the voltage the battery is charged to (boot-arg battery_limit_mv; 0: as the bootloader set the charger)");
 
+/*
+ * One reading is not enough to end it: voltage and current are not sampled at one moment, and with the load jumping one said
+ * 3916 mV at rest and the next, 10 s later, 4074 (2026-12-22). Six in a row do.
+ */
 static void
 limit_keep(unsigned mv, int ma, bool external)
 {
-	const int rest = (int)mv - ma * RESISTANCE_MOHM / 1000; /* (without the load's sag, or it stopped too early) */
-
+	const uint8_t want = (uint8_t)((limit_mv - 3600) / 10);
+	const int rest = (int)mv - ma * (ma > 0 ? RESISTANCE_CHARGE_MOHM : RESISTANCE_MOHM) / 1000; /* without the load's sag */
 	static bool told;
-	uint8_t now, want = (uint8_t)((limit_mv - 3600) / 10);
+	static unsigned below;
+	uint8_t now;
 	bool ok;
 
 	if (limit_mv == 0 || !read8(FLOAT_VOLTAGE, &now)) {
@@ -454,10 +459,20 @@ limit_keep(unsigned mv, int ma, bool external)
 	if (measure_runs) {
 		return;
 	}
-	if (!limit_drains && external && mv > limit_mv + 50) {
-		limit_drains = usb_suspend(true);
-	} else if (limit_drains && rest <= (int)limit_mv) {
-		limit_drains = !usb_suspend(false);
+	if (!limit_drains) {
+		if (external && rest > (int)limit_mv + 50 && usb_suspend(true)) {
+			limit_drains = true;
+			below = 0;
+			hakios_say("pm6150_battery: %d mV at rest: USB input off until it is down to %u\n", rest, limit_mv);
+		}
+		return;
+	}
+	below = rest <= (int)limit_mv ? below + 1 : 0;
+	if (below >= 6 && usb_suspend(false)) {
+		limit_drains = false;
+		hakios_say("pm6150_battery: down to %d mV at rest: USB input on again\n", rest);
+	} else if (below < 6) {
+		(void)usb_suspend(true);        /* (it stays off, whatever else turned it on) */
 	}
 }
 
@@ -504,14 +519,13 @@ measure_run(__unused void *parameter, __unused wait_result_t result)
 		}
 		delay_for_interval(1, NSEC_PER_SEC);
 	}
-	for (int tries = 0; tries < 5 && !usb_suspend(false); tries++) {
+	for (int tries = 0; tries < 5 && !limit_drains && !usb_suspend(false); tries++) { /* (draining: it stays off) */
 		delay_for_interval(100, NSEC_PER_MSEC);
 	}
-	limit_drains = false;                   /* (limit_keep() looks again) */
 	measure_mean = n ? (int)(sum / n) : 0;
 	measure_runs = false;
-	hakios_say("pm6150_battery: measure: MEAN %lld mA over %u readings (%d to %d); USB input back on\n",
-	    n ? (long long)(sum / n) : 0LL, n, low, high);
+	hakios_say("pm6150_battery: measure: MEAN %lld mA over %u readings (%d to %d); USB input %s\n",
+	    n ? (long long)(sum / n) : 0LL, n, low, high, limit_drains ? "stays off: the battery limit" : "back on");
 	thread_terminate(current_thread());
 }
 
