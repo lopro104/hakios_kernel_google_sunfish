@@ -239,6 +239,52 @@ orientation_service_make(IOHIDEventSystemClientRef client)
 }
 
 /*
+ * The rest between two looks: MS milliseconds, but a second while the screen is off and nobody needs what is looked at
+ * (these threads woke an idle phone 50 times a second). The screen coming on ends it at once.
+ */
+static pthread_mutex_t look_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t look_again = PTHREAD_COND_INITIALIZER;
+static bool look_dark;
+
+static void
+look_follow_screen(void)
+{
+#if __BLOCKS__
+	int token;
+
+	(void)notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &token,
+	    dispatch_queue_create("hakios.screen", NULL), ^(int t) {
+		uint64_t blanked = 0;
+
+		(void)notify_get_state(t, &blanked);
+		pthread_mutex_lock(&look_lock);
+		look_dark = blanked != 0;
+		pthread_cond_broadcast(&look_again);
+		pthread_mutex_unlock(&look_lock);
+	});
+#endif
+}
+
+static void
+look_rest(unsigned ms, bool needed)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	struct timespec second = { .tv_sec = 1 };
+	bool dark;
+
+	pthread_once(&once, look_follow_screen);
+	pthread_mutex_lock(&look_lock);
+	dark = look_dark && !needed;
+	if (dark) {
+		(void)pthread_cond_timedwait_relative_np(&look_again, &look_lock, &second);
+	}
+	pthread_mutex_unlock(&look_lock);
+	if (!dark) {
+		usleep(ms * 1000);
+	}
+}
+
+/*
  * The orientation's own thread: waits for the kernel to say it follows the orientation for Darwin, makes the service,
  * then looks every ORIENTATION_LOOK_MS until the kernel says it no longer does.
  */
@@ -271,7 +317,7 @@ orientation_thread(void *client)
 	}
 	while (orientation_kernel_number("hw.sensors.hid") == 1) {
 		orientation_look(service, &feed, orientation_now_ms());
-		usleep(ORIENTATION_LOOK_MS * 1000);
+		look_rest(ORIENTATION_LOOK_MS, false);
 	}
 	say("hakios: orientation: the kernel no longer follows the orientation: what was said last stands\n");
 	return NULL;

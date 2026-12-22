@@ -306,7 +306,7 @@ motion_thread(void *client)
 				failed = true;
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		look_rest(MOTION_LOOK_MS, !motion_ring_on && motion_interval(asked) != 0);
 	}
 	say("hakios: motion: the kernel no longer gives the samples (%u sent): the service falls silent\n", sent);
 	return NULL;
