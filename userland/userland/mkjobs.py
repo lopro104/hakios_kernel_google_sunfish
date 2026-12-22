@@ -227,7 +227,7 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced')
 
 # Darwin 26 and later (DARWIN_FW=.../darwin26, .../darwin27): its own list, not Darwin 16.5's. Only what has no hardware
-# here or must not run (baseband, Bluetooth, NFC, biometrics, the Secure Enclave, cameras, Wi-Fi until there is a driver,
+# here or must not run (biometrics, the Secure Enclave, cameras, Wi-Fi until there is a driver,
 # firmware updates, restore and erase, the system watchdog); the 16.5 list's crash-loopers are let through
 # -- leaving com.apple.dmd out had appprotectiond and ScreenTimeAgent look it up 3000 times a minute each.
 # (A test for 26 alone gave 27, unpacked into its own directory, 16.5's list for two weeks: no dmd, so every App Intents
@@ -237,17 +237,19 @@ DARWIN_VERSION = re.match(r'(?:darwin|ios)(\d+)', os.path.basename(os.environ.ge
 if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
-    # syncdefaultsd out again: 32 crashes in four minutes; osanalyticshelper, out with it for 39, is back:
-    # its crashes were its activities' criteria, which --rest stripped -- see below)
+    # osanalyticshelper, out for 39 crashes in four minutes, is back: they were its activities' criteria, which --rest
+    # stripped -- see below; and syncdefaultsd, out for 32, with it)
+    # (BTServer.*, syncdefaultsd, storage_mounter, usbaudiod and nfcd are back since 2026-12-22: on the Pixel 4a, idle for
+    # 12 minutes, no crash and next to no processor time; nfcd and syncdefaultsd ran, the others are started on demand)
     # (CommCenter is allowed on 26+: iOS 27's runs from boot, pid unchanged and no crash across three sessions on the
     # 4a, 2026-12-10, in its no-baseband mode (MobileGestalt HasBaseband false). It answers commcenter.xpc, which
     # SpringBoard's SBTelephonyManager otherwise retried ~1/s, resetting the idle timer each time. 16.5's crash-loop
     # above does not happen here.)
-    DENY = ('watchdog', 'wifi', 'WiFi', 'BTServer', 'softwareupdate', 'backupd',
-            'nfcd', 'biometrickitd', 'pearld', 'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil',
+    DENY = ('watchdog', 'wifi', 'WiFi', 'softwareupdate', 'backupd',
+            'biometrickitd', 'pearld', 'obliterat', 'com.apple.fud', 'sepd', 'seputil',
             # (the cameras' hardware daemons; iOS 27's cameracaptured -- the capture stack and the flashlight's
             # server, mediaserverd's part on 16.5 -- is let through: ios/userland/inject_capture.c)
-            'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd',
+            'camerad', 'cameraispd', 'restore', 'jetsamproperties',
             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
