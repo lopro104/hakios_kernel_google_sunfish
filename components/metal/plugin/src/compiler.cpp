@@ -843,7 +843,7 @@ bool widenHalfVarying(nir_builder* b, nir_intrinsic_instr* intr, void*) {
 // at. The pairs are read off the NIR before ir3's variant lowering (it works on a clone); a texture sampled through two
 // different samplers is left as ir3 named it, which since tools/mesa/ir3-prefetch-sampler.patch is the sampler's own
 // index (cameracaptured's DenoiseChroma_frag was refused before). The fixture writer runs the same correction.
-bool fixPrefetchSamplers(nir_shader* nir, ir3_shader_variant* v, std::string* name, std::string* why) {
+void fixPrefetchSamplers(nir_shader* nir, ir3_shader_variant* v) {
     uint8_t samplerOf[32];
     memset(samplerOf, 0xfe, sizeof samplerOf);   // 0xfe: not sampled; 0xff: through more than one sampler
     nir_foreach_function_impl(impl, nir) {
@@ -864,7 +864,6 @@ bool fixPrefetchSamplers(nir_shader* nir, ir3_shader_variant* v, std::string* na
         if (samplerOf[p.tex_id] == 0xff) continue;
         p.samp_id = samplerOf[p.tex_id];
     }
-    return true;
 }
 
 // A 16-bit screen-space derivative is taken at 32 bits. ir3 emits dsx and dsy at the source's own size, and on the
@@ -1154,10 +1153,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     if (nir->info.stage == MESA_SHADER_FRAGMENT && needsQuadHelpers(nir)) nir->info.fs.needs_quad_helper_invocations = true;
     if (ir3_compile_shader_nir(compiler, t.shader, v) != 0) return refuse(why, std::string("ir3 refused ") + t.name());
     phase("ir3_compile_shader_nir");
-    {
-        std::string name = t.name();
-        if (!fixPrefetchSamplers(nir, v, &name, why)) return false;
-    }
+    fixPrefetchSamplers(nir, v);
     t.bin = static_cast<uint32_t*>(ir3_shader_assemble(v));
     if (t.bin == nullptr) return refuse(why, std::string("ir3 compiled ") + t.name() + " and could not assemble it");
     return true;
