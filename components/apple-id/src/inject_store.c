@@ -5517,22 +5517,17 @@ hook_ams_log(void)
 /*
  * Done as a dyld __interpose, not MSHookFunction: inline-patching the shared-cache connect() on arm64e
  * crash-loops the app (990 signal 11). The interpose rebinds the symbol instead, which never patches code.
- * The original is reached through dlsym(RTLD_NEXT) -- a plain pointer call, so no interpose recursion --
- * with a raw syscall as the last-ditch fallback. The interpose is global across the store processes, so
+ * The original is reached by calling connect() from here: dyld does not rebind the interposing image's own
+ * references. It was dlsym(RTLD_NEXT, "connect"), and on iOS 27 dyld applies the interposing to what dlsym
+ * returns too: my_connect called itself for ever (found by the Scion port on 27.3, its d0278770: the App Store at
+ * 170 % of a core, the daemons out of stack). The interpose is global across the store processes, so
  * everything except the App Store app, and everything that is not a :443 connect, is a straight pass
  * through to the real connect(); only AppStore's :443 is sent to the snipipe.
  */
-static int (*real_connect_p)(int, const struct sockaddr *, socklen_t);
 static int
 real_connect_call(int fd, const struct sockaddr *addr, socklen_t len)
 {
-	if (real_connect_p == NULL) {
-		real_connect_p = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_NEXT, "connect");
-	}
-	if (real_connect_p != NULL) {
-		return real_connect_p(fd, addr, len);
-	}
-	return (int)syscall(SYS_connect, fd, addr, (int)len);
+	return connect(fd, addr, len);
 }
 
 static int
