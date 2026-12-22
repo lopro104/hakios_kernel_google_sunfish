@@ -3629,7 +3629,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     std::string why;
     // the null texture's slot is the front end's, not the application's: the queue's texture goes there, over anything
     // bound at that index (an application cannot know the index, so whatever it bound there was not meant for it)
-    Bindings vsWithNull, fsWithNull;
+    // (this thread's own, their vectors' memory kept from draw to draw: CoreAnimation's uber shaders declare texture slots a
+    // draw leaves empty, so most of its draws make these copies. Nothing keeps a pointer to them past this call)
+    static thread_local Bindings vsWithNull, fsWithNull;
     const Bindings* vsb = &vsBindings;
     const Bindings* fsb = &fsBindings;
     std::shared_ptr<Texture> null;
@@ -3683,7 +3685,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return fail(std::string("no memory for the fragment program: ") + why);
     }
     Piece table;
-    if (!piece(render::kTableBytes, &table, &why)) {
+    // (not zeroed: encodeDraw writes every word of it that a load or a flush reads)
+    if (!piece(render::kTableBytes, &table, &why, false)) {
         return fail(std::string("no memory for the draw's table: ") + why);
     }
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
@@ -3982,7 +3985,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (dual) {
         // the same draw for sysmem: its table the same words but for a fetch's descriptor, which reads memory there
         Piece sysTable = table;
-        if (program.fs.fbRead && !piece(render::kTableBytes, &sysTable, &why)) {
+        if (program.fs.fbRead && !piece(render::kTableBytes, &sysTable, &why, false)) {
             gmemClears_ = 0;
             return fail(std::string("no memory for the draw's table: ") + why);
         }
