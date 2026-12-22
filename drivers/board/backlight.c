@@ -10,7 +10,7 @@
  *   level      0 to 1000: the slider (Darwin's DisplayBrightness times 1000). Written while the brightness
  *              is automatic, it moves the automatic curve by the difference, as on an iPhone
  *   auto       0 or 1: automatic brightness (Darwin's DisplayBrightnessAuto)
- *   power      the display: 1 on, 0 off (the panel dark), 2 dimmed (at most level 150); written by
+ *   power      the display: 1 on, 0 off (the panel dark), 2 dimmed (half, at most 150); written by
  *              components/brightness/inject_backlight.c from Darwin's display modes (the side button, the idle timer)
  *   lux        the ambient light in thousandths of a lux. Written: a reading of the "virtual" sensor
  *              (QEMU, tests, or user space with a sensor of its own); read: the light in use
@@ -615,7 +615,7 @@ apply_dark(void)
 	return true;
 }
 
-/* dimmed (the idle timer's first step, or Darwin's dimmed display mode): at most this */
+/* dimmed (the idle timer's first step, or Darwin's dimmed display mode): half the light, and at most this */
 #define BL_DIMMED_MAX   150
 
 #define TICK_MS         50
@@ -668,7 +668,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			reference_mlx = lux;
 			target = want;
 		}
-		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
+		goal = on != 2 ? target : target / 2 > BL_DIMMED_MAX ? BL_DIMMED_MAX : (target + 1) / 2;
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */

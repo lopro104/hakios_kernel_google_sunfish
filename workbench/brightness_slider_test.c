@@ -117,6 +117,14 @@ CFStringGetCString(CFStringRef string, char *out, CFIndex size, CFStringEncoding
 	return true;
 }
 
+/* (no scenario has a dictionary: just enough of them for the file to compile) */
+typedef const struct test_dictionary *CFDictionaryRef;
+typedef void (*CFDictionaryApplierFunction)(const void *key, const void *value, void *context);
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_STRING + 1; }
+static const void *CFDictionaryGetValue(CFDictionaryRef d, const void *key) { (void)d, (void)key; return NULL; }
+static void CFDictionaryApplyFunction(CFDictionaryRef d, CFDictionaryApplierFunction f, void *context) { (void)d, (void)f, (void)context; }
+static CFStringRef CFCopyDescription(CFTypeRef object) { (void)object; return NULL; }
+
 static struct test_cf *
 number(double value)
 {
@@ -190,6 +198,7 @@ objc_getClass(const char *name)
 	return NULL;
 }
 
+static const char *object_getClassName(id object) { (void)object; return "?"; }
 static SEL sel_registerName(const char *name) { return (SEL)(void *)name; }
 static const char *method_getTypeEncoding(Method m) { return m->types; }
 static IMP method_getImplementation(Method m) { return m->imp; }
@@ -234,6 +243,7 @@ static struct {
 	{ "hw.backlight.level", 600, 0 },
 	{ "hw.backlight.auto", 0, 0 },
 	{ "hw.backlight.shown", 300, 0 },
+	{ "hw.backlight.power", 1, 0 },
 };
 
 static int
@@ -323,6 +333,7 @@ test_write(int fd, const void *data, size_t size)
 }
 #define write test_write
 
+#define BRIGHTNESS_KEYS_ONLY
 #include "../components/brightness/inject_brightness.c"
 
 /* ---- the scenarios ----------------------------------------------------------------------------------------- */
@@ -437,6 +448,28 @@ scenario_auto(void)
 	CFRelease(one);
 }
 
+/* the idle timer's dimming: a factor under 1 dims a lit panel, 1 lights a dimmed one; a dark one stays dark, and 0 darkens none */
+static void
+scenario_dimmed(void)
+{
+	static const struct { int before; double factor; int after; } cases[] = {
+		{ 1, 0.5, 2 }, { 2, 0.3, 2 }, { 2, 1, 1 }, { 1, 1, 1 }, { 0, 0.5, 0 }, { 0, 1, 0 }, { 1, 0, 1 }, { 2, 0, 2 }, { 1, NAN, 1 },
+	};
+	static const char *const keys[] = { "DisplayBrightnessFactorWithFade", "DisplayBrightnessFactor" };
+
+	for (unsigned k = 0; k < 2; k++) {
+		for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			struct test_cf *v = number(cases[i].factor);
+
+			*sysctl_value("hw.backlight.power") = cases[i].before;
+			set(keys[k], v);
+			CHECK(*sysctl_value("hw.backlight.power") == cases[i].after, "%s %g with power %d: %d, not %d", keys[k],
+			    cases[i].factor, cases[i].before, *sysctl_value("hw.backlight.power"), cases[i].after);
+			CFRelease(v);
+		}
+	}
+}
+
 /* what is asked of the client: the kernel's for our two keys, CoreBrightness's for any other */
 static void
 scenario_copy(void)
@@ -472,6 +505,7 @@ main(int argc, char **argv)
 		{ "level", scenario_level },
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },
+		{ "dimmed", scenario_dimmed },
 		{ "copy", scenario_copy },
 	};
 

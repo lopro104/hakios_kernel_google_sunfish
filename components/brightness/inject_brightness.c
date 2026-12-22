@@ -13,6 +13,8 @@
  *
  *   set DisplayBrightness          hw.backlight.level = value x 1000, then CoreBrightness's own as before
  *   set DisplayBrightnessAuto      hw.backlight.auto
+ *   set DisplayBrightnessFactor    (and ...FactorWithFade) hw.backlight.power: under 1 dimmed, 1 lit again. backboardd's,
+ *                                  for SpringBoard's idle timer: the screen dims some seconds before it locks
  *   copy DisplayBrightness         the light on the panel now (it moves when the brightness is automatic)
  *   copy DisplayBrightnessAuto     the kernel's switch
  *
@@ -178,6 +180,20 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
 		write_value("hw.backlight.auto", number != 0.0);
+	} else if (key_is(key, CFSTR("DisplayBrightnessFactorWithFade")) || key_is(key, CFSTR("DisplayBrightnessFactor"))) {
+		/*
+		 * Only between lit (1) and dimmed (2): a panel that is dark stays so, and 0 does not make it dark. On and off
+		 * are the display mode's (inject_backlight.c).
+		 */
+		int power;
+
+		if (read_value("hw.backlight.power", &power)) {
+			if (power == 1 && number > 0.0 && number < 1.0) {
+				write_value("hw.backlight.power", 2);
+			} else if (power == 2 && number >= 1.0) {
+				write_value("hw.backlight.power", 1);
+			}
+		}
 	}
 }
 
@@ -319,6 +335,7 @@ image_loaded(const struct mach_header *header __attribute__((unused)))
 	}
 }
 
+#ifndef BRIGHTNESS_KEYS_ONLY           /* (workbench/brightness_slider_test.c: the keys above, without what follows) */
 /*
  * The slider follows automatic brightness (backboardd only). On an iPhone BrightnessSystemInternal, the server half
  * in backboardd, tells every client (Control Center's slider, Settings') when automatic brightness moves the panel:
@@ -558,6 +575,8 @@ ax_auto_bridge_start(void)
 	dispatch_resume(timer);
 }
 
+#endif
+
 __attribute__((constructor)) static void
 brightness_init(void)
 {
@@ -591,6 +610,7 @@ brightness_init(void)
 		hook(which);
 	}
 	objc_addLoadImageFunc(image_loaded);
+#ifndef BRIGHTNESS_KEYS_ONLY
 	if (strcmp(process, "backboardd") == 0) {
 		slider_follow_start();
 	} else {
@@ -599,4 +619,5 @@ brightness_init(void)
 		}
 		cb_slider_start();
 	}
+#endif
 }

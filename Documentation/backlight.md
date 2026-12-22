@@ -56,7 +56,7 @@ values, and the slider follows the light when brightness is automatic.
 | --- | --- | --- |
 | `level` | any user, rw | Slider position, 0 to 1000. Written while brightness is automatic, it shifts the curve by the difference |
 | `auto` | any user, rw | Automatic brightness |
-| `power` | any user, rw | Display: 1 on, 0 off (panel dark), 2 dimmed (at most level 150). `inject_backlight.c` sets it from Darwin's display modes |
+| `power` | any user, rw | Display: 1 on, 0 off (panel dark), 2 dimmed (half the light, at most level 150). `inject_backlight.c` sets it from Darwin's display modes |
 | `lux` | any user, rw | Ambient light in thousandths of a lux. Writing it feeds the "virtual" sensor |
 | `shown` | ro | Level on the panel now (it ramps towards the target) |
 | `raw` | ro | Last value sent to the panel (`dcs`) |
