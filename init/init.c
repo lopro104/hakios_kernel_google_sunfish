@@ -1827,7 +1827,11 @@ restore_var(void)
 		 * after boots without it had "still-camera" false, SpringBoard no camera on the lock screen (29.11). A phone's
 		 * cache is made again when its system changes; this one's hardware changes from boot to boot.
 		 */
-		if (unlink(MG_CACHE) == 0) {
+		const char *keep = boot_arg("mg_keep");         /* a cache edited by hand stays: as with var_hfs above */
+
+		if (keep != NULL && strcmp(keep, "0") != 0) {
+			printf("  MobileGestalt's cache of answers kept (mg_keep)\n");
+		} else if (unlink(MG_CACHE) == 0) {
 			printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
 		}
 		launchservices_for_this_image();
