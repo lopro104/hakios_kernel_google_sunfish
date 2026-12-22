@@ -24,7 +24,7 @@
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
- * its name dims it, any other lights it at once. The names are Darwin's own (its function that names a mode,
+ * its name dims it, any other lights it at once. The names are Darwin's own (its function that names CoreBrightness's modes,
  * the one the watchdog's "ActiveOn" comes from), so no number of Apple's enumeration is assumed; where that
  * function is not found the panel is left as it is. Boot-arg bl_trace=1 logs every mode asked for.
  *
@@ -206,7 +206,12 @@ transition(id self, SEL selector, long long mode, double duration, id curve_chan
 static void
 mode_name_init(void)
 {
+	/*
+	 * The mode is CoreBrightness's (CBDisplayMode: 0 Off, 3 ActiveOn, 4 Dimmed), so its own function comes first.
+	 * BacklightServices' list numbers other modes: by it 3 was AlwaysOnLive and 4 Live, and the panel was never dimmed.
+	 */
 	static const char *const names[] = {
+		"NSStringFromCBDisplayMode_bls",
 		"NSStringFromBLSBacklightDisplayMode", "NSStringFromBLSDisplayMode", "NSStringFromBLSHDisplayMode",
 		"BLSBacklightDisplayModeDescription",
 	};
