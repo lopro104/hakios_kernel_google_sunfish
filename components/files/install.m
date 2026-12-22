@@ -3,6 +3,8 @@
  * application of its own container (/private/var/containers/Bundle/Application/UUID) that LaunchServices keeps.
  *
  *   hakios-install install DIR/NAME.app     installd takes the bundle (it is moved, not copied)
+ *   hakios-install system DIR/NAME.app      the same for one of Apple's own removable applications (package type System, as
+ *                                           Apple's data migration installs them from /private/var/staged_system_apps)
  *   hakios-install uninstall BUNDLE-ID      the application and its data container go
  *
  * The bundle must be signed as a whole (ad hoc is enough: installd says "Code signing enforcement is disabled", as
@@ -36,10 +38,11 @@ main(int argc, char **argv)
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);
 		NSString *bundle_id;
 		id identity, client;
+		BOOL system = argc == 3 && strcmp(argv[1], "system") == 0, install = system || (argc == 3 && strcmp(argv[1], "install") == 0);
 
 		setbuf(stdout, NULL);
-		if (argc != 3 || (strcmp(argv[1], "install") != 0 && strcmp(argv[1], "uninstall") != 0)) {
-			fprintf(stderr, "usage: hakios-install install DIR/NAME.app | uninstall BUNDLE-ID\n");
+		if (argc != 3 || (!install && strcmp(argv[1], "uninstall") != 0)) {
+			fprintf(stderr, "usage: hakios-install install|system DIR/NAME.app | uninstall BUNDLE-ID\n");
 			return 2;
 		}
 		dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_NOW);
@@ -50,7 +53,7 @@ main(int argc, char **argv)
 				printf("hakios-install: %s\n", [[progress[@"Status"] description] UTF8String]);
 			}
 		});
-		if (strcmp(argv[1], "install") == 0) {
+		if (install) {
 			NSString *app = [NSString stringWithUTF8String:argv[2]];
 			id options;
 
@@ -62,7 +65,7 @@ main(int argc, char **argv)
 			identity = ((id (*)(id, SEL, NSString *))objc_msgSend)([objc_getClass("MIAppIdentity") alloc], sel_registerName("initWithBundleID:"), bundle_id);
 			/* (a developer install; installd also wants the identifier among the options) */
 			options = ((id (*)(id, SEL, NSDictionary *))objc_msgSend)([objc_getClass("MIInstallOptions") alloc],
-			    sel_registerName("initWithLegacyOptionsDictionary:"), @{ @"PackageType": @"Developer", @"CFBundleIdentifier": bundle_id });
+			    sel_registerName("initWithLegacyOptionsDictionary:"), @{ @"PackageType": system ? @"System" : @"Developer", @"CFBundleIdentifier": bundle_id });
 			/* (domain 1: MIInstallationDomainDefault) */
 			((void (*)(id, SEL, NSURL *, id, unsigned long long, id, BOOL, id))objc_msgSend)(client,
 			    sel_registerName("installURL:identity:targetingDomain:withOptions:returningResultInfo:completion:"),
@@ -83,7 +86,7 @@ main(int argc, char **argv)
 		}
 		/* (what LaunchServices has now says how it went; installd's own reasons are in its log) */
 		NSString *at = registered_at(bundle_id);
-		if (strcmp(argv[1], "install") == 0) {
+		if (install) {
 			printf("hakios-install: %s %s%s\n", [bundle_id UTF8String], at != nil ? "installed at " : "NOT installed (installd's log says why)",
 			    at != nil ? [at UTF8String] : "");
 			return at != nil && [at hasPrefix:@"/private/var/containers/"] ? 0 : 1;
