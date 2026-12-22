@@ -54,6 +54,12 @@ extern kern_return_t thread_terminate(thread_t);
 #define READ_TIMEOUT_US 2000
 #define NO_CHANNEL      0xffffu
 #define PERIOD_SECONDS  10
+/*
+ * The cable is looked for between two readings (one register; the buttons' two are read every 16 ms): iOS showed it up to 10 s
+ * late. A change is told at once, and again each second for a while: the charger needs a few to start.
+ */
+#define PORT_LOOK_MS    500
+#define PORT_SETTLE_S   6
 
 #define CAPACITY_MAH    3140
 /*
@@ -713,8 +719,33 @@ poll_again(void)
 {
 	uint64_t deadline;
 
-	clock_interval_to_deadline(PERIOD_SECONDS, NSEC_PER_SEC, &deadline);
+	clock_interval_to_deadline(PORT_LOOK_MS, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(poll_call, deadline);
+}
+
+/* Is a whole reading due now? (each half second) */
+static bool
+reading_due(void)
+{
+	static uint8_t port = 0xff;             /* bit 4: USB input there; 0xff before the first look */
+	static uint64_t next_ms, settled_ms;
+	uint64_t now;
+	uint8_t usb;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	now /= NSEC_PER_MSEC;
+	if (read8(0x1310, &usb) && (usb & 0x10u) != port) {
+		if (port != 0xff) {
+			settled_ms = now + PORT_SETTLE_S * 1000;
+		}
+		port = usb & 0x10u;
+		next_ms = now;
+	}
+	if (now < next_ms) {
+		return false;
+	}
+	next_ms = now + (now < settled_ms ? 1000 : PERIOD_SECONDS * 1000);
+	return true;
 }
 
 static void
@@ -750,6 +781,10 @@ poll_run(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			gauge_look();
 		}
 	}
+	if (!reading_due()) {
+		poll_again();
+		return;
+	}
 	poll_once();
 	measure_check();
 	{
@@ -782,5 +817,10 @@ hakios_pm6150_battery_init(void)
 		return;
 	}
 	poll_call = thread_call_allocate(poll_run, NULL);
-	poll_again();
+	{
+		uint64_t deadline;
+
+		clock_interval_to_deadline(PERIOD_SECONDS, NSEC_PER_SEC, &deadline);     /* (the first one, as before) */
+		thread_call_enter_delayed(poll_call, deadline);
+	}
 }
