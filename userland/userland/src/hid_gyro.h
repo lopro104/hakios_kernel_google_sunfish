@@ -205,6 +205,8 @@ struct motion_ring_sample {
 };
 #define MOTION_RING_ACCEL       13      /* m/s^2, +g on z face up */
 #define MOTION_RING_GYRO        20      /* rad/s */
+#define MOTION_RING_COMPASS     21      /* uT */
+#define MOTION_RING_PRESSURE    31      /* hPa */
 
 /* What takes the other samples, once its services are made (hid_environment.h: one reader for all of them) */
 static void (*volatile motion_ring_other)(const struct motion_ring_sample *m);
@@ -235,19 +237,38 @@ motion_ring_take(struct motion_feed *f, uint64_t time_us, long long asked)
  * a fifth of the uptime behind, and CoreMotion dropped every event). Any start the two clocks do not share is taken
  * out here as well: each time is moved by the smallest difference seen between when a sample was read and its own
  * time, so the DSP's spacing is kept and no event is stamped later than it was read.
+ *
+ * Each sensor has its own, and it may grow by 1/64 of the time passed: the Pixel 4a's compass (LIS2MDL) gets its times
+ * from a period the DSP measures, and once that measurement stops (20.400 ms on, 20.45 to 20.62 ms in fact) they fall
+ * 0.3 to 1.1 % behind for good, seconds within minutes.
  */
-static uint64_t
-motion_ring_time(uint64_t ts_mach, uint64_t now)
-{
-	static bool have;
-	static int64_t offset;
-	int64_t d = (int64_t)(now - ts_mach);
+struct motion_ring_clock {
+	bool have;
+	int64_t offset;
+	uint64_t ts, sent;              /* the last sample's own time, and the one it was given */
+};
+#define MOTION_RING_CLOCK_SLIP  64
 
-	if (!have || d < offset) {
-		offset = d;
-		have = true;
+static uint64_t
+motion_ring_time(struct motion_ring_clock *c, uint64_t ts, uint64_t now)
+{
+	int64_t d = (int64_t)(now - ts);
+	uint64_t t;
+
+	if (c->have && ts > c->ts) {
+		c->offset += (int64_t)((ts - c->ts) / MOTION_RING_CLOCK_SLIP);
 	}
-	return ts_mach + (uint64_t)offset;
+	if (!c->have || d < c->offset) {
+		c->offset = d;
+	}
+	t = ts + (uint64_t)c->offset;
+	if (c->have && t <= c->sent) {
+		t = c->sent + 1;        /* (a sensor's times never go back) */
+	}
+	c->have = true;
+	c->ts = ts;
+	c->sent = t;
+	return t;
 }
 
 /* One sample read from the device to its service, converted as the kernel's feed is (sensors/sns_run.c feed_kernel). */
@@ -280,6 +301,40 @@ motion_ring_route(const struct motion_ring_sample *m, const mach_timebase_info_d
 }
 
 /*
+ * One sample read at NOW, its time put right before it goes to its service, whichever sensor it is from: iOS turns the
+ * compass's field by the gyroscope's motion between their times, and with the compass's times as they came (0.9 to 3.1 s
+ * behind the gyroscope's) it took the difference for the gyroscope's zero error, up to 14 degrees/s.
+ */
+static void
+motion_ring_sample_take(struct motion_ring_sample *m, uint64_t now, const mach_timebase_info_data_t *base)
+{
+	static struct motion_ring_clock clocks[4];
+	static int said_offset;
+	static uint64_t first_now;
+	bool inertial = m->type == MOTION_RING_ACCEL || m->type == MOTION_RING_GYRO;
+
+	if (inertial || m->type == MOTION_RING_COMPASS || m->type == MOTION_RING_PRESSURE) {
+		uint64_t dsp = m->ts_mach;
+
+		m->ts_mach = motion_ring_time(&clocks[m->type == MOTION_RING_ACCEL ? 0 : m->type == MOTION_RING_GYRO ? 1 :
+		    m->type == MOTION_RING_COMPASS ? 2 : 3], dsp, now);
+		if (said_offset < 2 && (said_offset == 0 || now - first_now > 10ULL * 1000000000ULL * base->denom /
+		    base->numer)) {
+			say("hakios: motion: %s: the DSP's time %lld us behind, a sample %lld us late\n",
+			    said_offset == 0 ? "first sample" : "after 10 s", (long long)(m->ts_mach - dsp) *
+			    (long long)base->numer / base->denom / 1000, (long long)(now - m->ts_mach) *
+			    (long long)base->numer / base->denom / 1000);
+			first_now = said_offset++ == 0 ? now : first_now;
+		}
+	}
+	if (inertial) {
+		motion_ring_route(m, base);
+	} else if (motion_ring_other != NULL) {
+		motion_ring_other(m);
+	}
+}
+
+/*
  * The reader: on a board fed from userland (hw.sensors.fed 1, once hakios-sensors has started), the device's samples
  * as they come -- a read waits up to a second for one -- to the accelerometer's and gyroscope's services. What came
  * before it started is dropped first; reports of another length (SNS_DEVMOTION's) are not ours.
@@ -289,8 +344,7 @@ motion_ring_thread(void *unused)
 {
 	static mach_timebase_info_data_t base;
 	unsigned char b[104];
-	int fd, flags, waited = 0, said_offset = 0;
-	uint64_t first_now = 0;
+	int fd, flags, waited = 0;
 
 	(void)unused;
 	pthread_setname_np("hakios motion ring");
@@ -325,22 +379,7 @@ motion_ring_thread(void *unused)
 
 		if (n == (ssize_t)sizeof(m)) {
 			memcpy(&m, b, sizeof(m));
-			if (m.type == MOTION_RING_ACCEL || m.type == MOTION_RING_GYRO) {
-				uint64_t now = mach_absolute_time(), dsp = m.ts_mach;
-
-				m.ts_mach = motion_ring_time(dsp, now);
-				if (said_offset < 2 && (said_offset == 0 || now - first_now > 10ULL * 1000000000ULL * base.denom /
-				    base.numer)) {
-					say("hakios: motion: %s: the DSP's time %lld us behind, a sample %lld us late\n",
-					    said_offset == 0 ? "first sample" : "after 10 s", (long long)(m.ts_mach - dsp) *
-					    (long long)base.numer / base.denom / 1000, (long long)(now - m.ts_mach) *
-					    (long long)base.numer / base.denom / 1000);
-					first_now = said_offset++ == 0 ? now : first_now;
-				}
-				motion_ring_route(&m, &base);
-			} else if (motion_ring_other != NULL) {
-				motion_ring_other(&m);
-			}
+			motion_ring_sample_take(&m, mach_absolute_time(), &base);
 		} else if (n < 0 && errno != EAGAIN && errno != EINTR) {
 			sleep(1);
 		}

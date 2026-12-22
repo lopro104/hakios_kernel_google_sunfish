@@ -1430,6 +1430,74 @@ scenario_gyro_without_the_call(void)
 	    service_count, sent_count, kernel_sample.asked);
 }
 
+/*
+ * The DSP's clock is behind this one's: samples it took at one moment leave with one time, whatever sensor they are
+ * from (the compass's were left behind once, by seconds), and none leaves with a time later than it was read.
+ */
+static uint64_t ring_other_time;
+
+static void
+ring_other_seen(const struct motion_ring_sample *m)
+{
+	ring_other_time = m->ts_mach;
+}
+
+static void
+scenario_ring_one_clock(void)
+{
+	const mach_timebase_info_data_t base = { .numer = 125, .denom = 3 };
+	const uint64_t behind = 3 * 24000000ULL, late = 24000, start = 600 * 24000000ULL;
+	static const uint32_t types[] = { MOTION_RING_COMPASS, MOTION_RING_PRESSURE };
+
+	motion_ring_other = ring_other_seen;
+	for (int i = 0; i < 100; i++) {
+		uint64_t taken = start + (uint64_t)i * 480000, now = taken + late;
+		struct motion_ring_sample gyro = { .type = MOTION_RING_GYRO, .ts_mach = taken - behind };
+
+		motion_ring_sample_take(&gyro, now, &base);
+		CHECK(gyro.ts_mach == now, "the gyroscope's sample %d: %lld ticks off", i, (long long)(gyro.ts_mach - now));
+		for (int k = 0; k < 2; k++) {
+			struct motion_ring_sample other = { .type = types[k], .ts_mach = taken - behind };
+
+			motion_ring_sample_take(&other, now + 1000, &base);
+			CHECK(llabs((long long)(ring_other_time - gyro.ts_mach)) <= 24000, "type %u's sample %d: %lld ticks "
+			    "from the gyroscope's", types[k], i, (long long)(ring_other_time - gyro.ts_mach));
+		}
+	}
+}
+
+/*
+ * A compass whose times the DSP lets fall 1.1 % behind, as the Pixel 4a's do, read up to 3 ms late and once a minute
+ * half a second late: ten minutes on its times are still within 12 ms of when the samples were taken, none is later
+ * than it was read, and none goes back.
+ */
+static void
+scenario_ring_slipping_clock(void)
+{
+	const mach_timebase_info_data_t base = { .numer = 125, .denom = 3 };
+	const uint64_t start = 600 * 24000000ULL, step = 247500, stamped = 244800;
+	uint64_t last = 0;
+	long long worst = 0;
+
+	motion_ring_other = ring_other_seen;
+	for (int i = 0; i < 58000; i++) {
+		uint64_t taken = start + (uint64_t)i * step, now = taken + (uint64_t)(i * 7919 % 72000);
+		struct motion_ring_sample m = { .type = MOTION_RING_COMPASS, .ts_mach = start - 24000000 + (uint64_t)i * stamped };
+		long long off;
+
+		if (i % 5800 >= 5750) {
+			now = start + (uint64_t)(i - i % 5800 + 5800) * step;   /* (nothing read for half a second, then all) */
+		}
+		motion_ring_sample_take(&m, now, &base);
+		off = llabs((long long)(ring_other_time - taken));
+		worst = off > worst ? off : worst;
+		CHECK(ring_other_time <= now, "sample %d is stamped %lld ticks after it was read", i, (long long)(ring_other_time - now));
+		CHECK(ring_other_time > last, "sample %d goes back", i);
+		last = ring_other_time;
+	}
+	CHECK(worst <= 12 * 24000, "the times are up to %lld us off", worst / 24);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1455,6 +1523,8 @@ static const struct {
 	{ "gyro_kept_from_darwin", scenario_gyro_kept_from_darwin },
 	{ "gyro_waits_for_the_kernel", scenario_gyro_waits_for_the_kernel },
 	{ "gyro_without_the_call", scenario_gyro_without_the_call },
+	{ "ring_one_clock", scenario_ring_one_clock },
+	{ "ring_slipping_clock", scenario_ring_slipping_clock },
 };
 
 int
