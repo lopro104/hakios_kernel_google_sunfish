@@ -871,11 +871,20 @@ poll_again(void)
 	thread_call_enter_delayed(poll_call, deadline);
 }
 
+static uint8_t port = 0xff;                     /* bit 4: USB input there; 0xff before the first look */
+extern void hakios_usb_port_changed(void);      /* sm7150_usb.c */
+
+/* something feeds the port: a charger or a computer */
+bool
+hakios_pm6150_port_in_use(void)
+{
+	return port != 0xff && (port & 0x10u);
+}
+
 /* Is a whole reading due now? (each half second) */
 static bool
 reading_due(void)
 {
-	static uint8_t port = 0xff;             /* bit 4: USB input there; 0xff before the first look */
 	static uint64_t next_ms, settled_ms;
 	uint64_t now;
 	uint8_t usb;
@@ -888,6 +897,7 @@ reading_due(void)
 		}
 		port = usb & 0x10u;
 		next_ms = now;
+		hakios_usb_port_changed();
 	}
 	if (now < next_ms) {
 		return false;

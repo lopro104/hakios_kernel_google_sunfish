@@ -18,6 +18,7 @@
 # LaunchServices drops /private/var/jb/Applications' apps at every boot (NOTES): registered again, only when missing.
 /hakios/bin/hakios-lsapps --boot &
 /hakios/bin/hakios-bootd &
+/hakios/bin/hakios-usb &
 /hakios/bin/net_test wifi
 /hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &
 /hakios/bin/net_test announce en0 5 &

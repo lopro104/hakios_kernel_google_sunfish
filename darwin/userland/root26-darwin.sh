@@ -73,6 +73,9 @@ $DYN -o "$OBJ/hakios-sensors" "$US/src/sensors/main.c" "$US/src/sensors/sns_run.
 	"$US/src/sensors/sns.c" "$US/src/sensors/pb.c" "$US/src/sensors/sns_link.c" "$US/src/sensors/dm_fusion.c" \
 	"$US/src/sensors/wifi/qmi.c"
 pac_strip "$OBJ/hakios-sensors"
+# the phone as a USB device (boot-arg usb_device=2): who it is, for the kernel's /dev/hakios-usb
+$DYN -framework CoreFoundation -lMobileGestalt -o "$OBJ/hakios-usb" "$US/src/usb/main.c"
+pac_strip "$OBJ/hakios-usb"
 # the read-write APFS volume tried through the system calls against a model (userland/src/apfsrw_test.c)
 $DYN -o "$OBJ/apfsrw_test" "$US/src/apfsrw_test.c"
 pac_strip "$OBJ/apfsrw_test"
@@ -164,7 +167,7 @@ done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/trail" "$T/bin/trail"
 cp "$OBJ/ptop" "$T/bin/ptop"
-cp "$OBJ/hakios-fastrpc" "$OBJ/hakios-sensors" "$T/bin/"
+cp "$OBJ/hakios-fastrpc" "$OBJ/hakios-sensors" "$OBJ/hakios-usb" "$T/bin/"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
