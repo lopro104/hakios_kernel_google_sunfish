@@ -430,16 +430,15 @@ done
 # Taken out of the job before that server existed: launchd kept the port, queued every request, and CoreAnimation
 # waited out libEDR's timeout (about 40 s) holding the lock its display thread needs. Out of the job with no server,
 # CoreAnimation asked libEDR for a client again each time it wanted the display's EDR state, 44 times a second.
-# Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
-# time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
-# software. Without the job its Mach services are unknown and their clients fail at once.
+# ScreenTimeAgent stays (left out until 2026-12-22): it kept a core busy while com.apple.dmd was missing (mkjobs.py) and
+# asked for all the time. On the Pixel 4a it now takes 2.4 s in its first six minutes, then nothing.
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
 # airplayd stays (it was left out here until 2026-12-22): it serves com.apple.coremedia.endpointmanager.xpc, which audiomxd
 # asks whenever an application looks for playback devices. Without the job audiomxd connected again without a pause, holding
 # the queue its other clients wait for: YouTube and TikTok hung at their icons, then audiomxd ended itself (RPCTimeout,
 # routediscoverer .set DiscoveryMode). Found first by the davinci port (485cf451).
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
+for job in com.apple.PerfPowerServices; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The job cache: launchd takes its jobs from the cache launchd_cache_loader hands it, not from the LaunchDaemons
