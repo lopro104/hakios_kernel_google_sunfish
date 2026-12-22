@@ -539,6 +539,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	struct MTLTargetDeviceArch _target;      /* answered by pointer: see -targetDeviceInfo */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
+	id _compiler;                            /* -compiler's object, made when Metal first asks */
 	NSString *_name;
 	NSHashTable *_queues;                    /* (under @synchronized(self)) its command queues, not retained: each leaves at dealloc */
 }
@@ -3669,6 +3670,35 @@ hm_shared_cache_parent(const char *dir)
 			 a != nil ? "a MTLTargetDeviceArchitecture" : "NIL: Metal has no such class here");
 	}
 	return _architecture;
+}
+
+/*
+ * Metal's own MTLCompiler, for what Metal itself asks of a device's compiler: _MTLDevice answers nil, and then
+ * -[_MTLFunctionInternal initializeStitchableFunctionMetadata] reads nothing, so a visible function has no arguments
+ * and no return type. Core Image compares those with a kernel's source (+[CIKernel kernelsWithString:], any filter
+ * brought along as Core Image Kernel Language) and traps on the difference: SBRendererService died so in the wallpaper's
+ * colour analysis (PhotoImaging's hue and chroma kernels). The plug-in name is one MTLCompiler.framework knows by itself
+ * (MTLCompilerPluginInterface::init), for a device whose code is made elsewhere: it opens no library, and a function is
+ * described from its AIR. Pipelines do not come here: this driver compiles them.
+ */
+- (id)compiler
+{
+	@synchronized(self) {
+		if (_compiler == nil) {
+			static const unsigned char uuid[32] = "hakios-metal, reflection alone";
+			SEL init = sel_getUid("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
+			Class cls = NSClassFromString(@"MTLCompiler");
+
+			if (cls != Nil && [cls instancesRespondToSelector:init]) {
+				_compiler = ((id (*)(id, SEL, id, const void *, id, id, unsigned long))objc_msgSend)([cls alloc], init,
+				    dispatch_data_empty, uuid, @"simulatorDummyPlugin", self, 0);
+			}
+			if (_compiler == nil) {
+				HM_ONCE("no MTLCompiler: visible functions have no reflection here\n");
+			}
+		}
+		return _compiler;
+	}
 }
 
 - (NSString *)name { return _name != nil ? _name : @"Adreno (hakios-metal; no GPU)"; }
