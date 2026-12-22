@@ -61,13 +61,26 @@ struct hakios_usb_identity {
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
+extern int hakios_rpmh_vreg_set(const char *res, unsigned mv);  /* sm7150_rpmh.c */
 extern bool hakios_pm6150_port_in_use(void);    /* pm6150_battery.c: something feeds the port */
 extern void HakiosUSBHost(bool there);          /* BoardUSB.cpp: AppleUSBDeviceMux in the I/O registry */
 
 #define USB_INTID               (32 + 133)
 #define GCC_PA                  0x00100000
 #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: on */
+#define GCC_QUSB2PHY_PRIM_BCR   0x26000         /* bit 0: the PHY held in reset */
 #define CLK_OFF                 (1u << 31)
+
+/* the high-speed PHY (QUSB2, version 2), and what it is set to: as Linux's phy-qcom-qusb2.c has it for this one */
+#define PHY_PA                  0x088e2000
+#define PHY_POWERDOWN           0x210           /* bit 0: off; 2 and 1: its clamps */
+#define PHY_STATUS              0x1a0           /* bit 0: ready */
+#define PHY_TUNE1               0x240
+static const struct { uint16_t at; uint8_t value; } phy_values[] = {
+	{ 0x004, 0x03 }, { 0x18c, 0x7c }, { 0x02c, 0x80 }, { 0x184, 0x0a }, { 0x0b4, 0x19 }, { 0x194, 0x40 }, { 0x198, 0x20 },
+	{ 0x214, 0x21 }, { 0x220, 0x00 }, { 0x224, 0x58 }, { PHY_TUNE1, 0x30 }, { 0x244, 0x29 }, { 0x248, 0xca },
+	{ 0x24c, 0x04 }, { 0x250, 0x03 }, { 0x23c, 0x00 },
+};
 
 static const struct { const char *name; uint32_t at; } clocks[] = {
 	{ "master", 0x0f010 }, { "cfg-noc-axi", 0x0502c }, { "aggre-axi", 0x8201c }, { "utmi", 0x0f018 },
@@ -108,6 +121,10 @@ static const struct { const char *name; uint32_t at; } clocks[] = {
 #define QSCRATCH_HS_PHY_CTRL    0xf8810         /* (of the wrapper, from DWC3_PA) */
 #define   UTMI_OTG_VBUS_VALID   (1u << 20)
 #define   SW_SESSVLD_SEL        (1u << 28)
+#define QSCRATCH_GENERAL_CFG    0xf8808
+#define   PIPE_UTMI_CLK_SEL     (1u << 0)
+#define   PIPE3_PHYSTATUS_SW    (1u << 3)
+#define   PIPE_UTMI_CLK_DIS     (1u << 8)
 
 #define TRB_HWO                 (1u << 0)
 #define TRB_LST                 (1u << 1)
@@ -160,6 +177,7 @@ static unsigned tx_first, tx_count;             /* (the first is under way while
 static uint64_t bytes_in, bytes_out;
 
 static char found[400];                         /* how the boot loaders left it (the kernel's log has wrapped by the time one looks) */
+static char phy_was[100];
 static unsigned starts;
 
 static int usb_chan;                            /* the thread */
@@ -657,10 +675,11 @@ events(void)
 }
 
 /* powered and clocked? (a register of a block that is not hangs the bus) */
+static vm_offset_t gcc;
+
 static bool
 powered(bool tell)
 {
-	static vm_offset_t gcc;
 	uint32_t domain;
 	bool on;
 
@@ -705,11 +724,91 @@ session(bool on)
 	hakios_barrier();
 }
 
+/*
+ * The PHY from its reset on, at every start of the controller: only a boot loader that talked over USB itself (fastboot)
+ * leaves it running; after a start from the phone's own storage it is off, and the controller answers no command.
+ */
+static bool
+phy_start(void)
+{
+	static vm_offset_t phy;
+	uint32_t status = 0;
+
+	if (gcc == 0 || (phy == 0 && (phy = ml_io_map(PHY_PA, 0x1000)) == 0)) {
+		return false;
+	}
+#define PHY(at) (*(volatile uint32_t *)(phy + (at)))
+	snprintf(phy_was, sizeof(phy_was), "PHY was: status %#x, power %#x, tune %#x, clock %#x", PHY(PHY_STATUS),
+	    PHY(PHY_POWERDOWN), PHY(PHY_TUNE1), *(volatile uint32_t *)(scratch - QSCRATCH_HS_PHY_CTRL + QSCRATCH_GENERAL_CFG));
+	*(volatile uint32_t *)(gcc + GCC_QUSB2PHY_PRIM_BCR) |= 1;
+	hakios_barrier();
+	delay(500);
+	*(volatile uint32_t *)(gcc + GCC_QUSB2PHY_PRIM_BCR) &= ~1u;
+	hakios_barrier();
+	delay(100);
+	PHY(PHY_POWERDOWN) |= 7;
+	hakios_barrier();
+	for (size_t i = 0; i < sizeof(phy_values) / sizeof(phy_values[0]); i++) {
+		PHY(phy_values[i].at) = phy_values[i].value;
+	}
+	hakios_barrier();
+	PHY(PHY_POWERDOWN) &= ~1u;
+	hakios_barrier();
+	delay(150);
+	for (int i = 0; i < 50 && !((status = PHY(PHY_STATUS)) & 1); i++) {
+		delay(100);
+	}
+#undef PHY
+	if (!(status & 1)) {
+		say("usb: the PHY does not get ready (%#x)\n", status);
+	}
+	return (status & 1) != 0;
+}
+
+/* the controller's clock from the high-speed PHY: the USB 3 one, which it waits for otherwise, is not started here */
+static void
+clock_from_phy(void)
+{
+	volatile uint32_t *general = (volatile uint32_t *)(scratch - QSCRATCH_HS_PHY_CTRL + QSCRATCH_GENERAL_CFG);
+
+	*general |= PIPE_UTMI_CLK_DIS;
+	hakios_barrier();
+	delay(100);
+	*general |= PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW;
+	hakios_barrier();
+	delay(100);
+	*general &= ~PIPE_UTMI_CLK_DIS;
+	hakios_barrier();
+	delay(100);
+}
+
+/* the PHY's three supplies (LDOs 4, 11 and 17 of the PM6150), voted for by us: asked for once, if it does not get ready */
+static void
+phy_supplies(void)
+{
+	static bool asked;
+
+	if (!asked) {
+		asked = true;
+		(void)hakios_rpmh_vreg_set("ldoa4", 880);
+		(void)hakios_rpmh_vreg_set("ldoa11", 1800);
+		(void)hakios_rpmh_vreg_set("ldoa17", 3100);
+		delay(1000);
+	}
+}
+
 static bool
 start(void)
 {
 	wr(DCTL, rd(DCTL) & ~RUN_STOP);
 	(void)wait_clear(DSTS, HALTED, HALTED);
+	if (!phy_start()) {
+		phy_supplies();
+		if (!phy_start()) {
+			return false;
+		}
+	}
+	clock_from_phy();
 	wr(DCTL, CSFTRST);
 	if (!wait_clear(DCTL, CSFTRST, 0)) {
 		say("usb: the controller's reset does not end\n");
@@ -885,8 +984,8 @@ usb_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int ar
 {
 	char text[600];
 
-	snprintf(text, sizeof(text), "%s; %s, port %s, %s, %s, started %u times, hosts %u, %llu bytes in, %llu out", found[0] ? found :
-	    "off (boot-arg usb_device)", opened ? "open" : "not open", hakios_pm6150_port_in_use() ? "in use" : "free",
+	snprintf(text, sizeof(text), "%s; %s; %s, port %s, %s, %s, started %u times, hosts %u, %llu bytes in, %llu out", found[0] ? found :
+	    "off (boot-arg usb_device)", phy_was[0] ? phy_was : "PHY not looked at", opened ? "open" : "not open", hakios_pm6150_port_in_use() ? "in use" : "free",
 	    running ? "running" : "stopped", configured ? "configured by a computer" : "not configured", starts, host_count, bytes_in,
 	    bytes_out);
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
