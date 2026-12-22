@@ -25,6 +25,7 @@
  * pool (the IOSurface named to the kernel, which copies the frame into its planes), each emitted to the VideoToolbox
  * frame its tag says before that sample's decode returns. Finishing the delayed frames ends the stream (end of stream,
  * all frames taken), and the next sample starts the session again.
+ * H.264 (4:2:0, 8 bits) and HEVC (Main: 4:2:0, 8 bits, one layer); what else a stream is goes to the software decoder.
  * boot-arg hakios_vdec=0: never used. Says once per process when it decodes, and why it declines when it does.
   */
 #include <CoreFoundation/CoreFoundation.h>
@@ -64,6 +65,7 @@ extern const char *getprogname(void);
 #define kVTPropertyNotSupportedErr      (-12900)
 #define kVTAllocationFailedErr          (-12904)
 #define CODEC_H264                      0x61766331u     /* 'avc1' */
+#define CODEC_HEVC                      0x68766331u     /* 'hvc1' */
 
 #define FN(disc) __ptrauth(ptrauth_key_asia, 1, disc)
 #define DP(disc) __ptrauth(ptrauth_key_asda, 1, disc)
@@ -107,7 +109,7 @@ struct decoder {
 	io_connect_t kernel;
 	int32_t width, height;
 	uint32_t frames;
-	bool open, restart, told_emit;
+	bool open, restart, told_emit, hevc;
 	uint8_t *params;                /* the parameter sets, Annex B */
 	size_t params_len;
 	int unit_length;                /* bytes of a NAL unit's length in a sample */
@@ -159,7 +161,7 @@ say(const char *text)
 static bool
 kernel_open(struct decoder *d)
 {
-	const uint64_t in[3] = { (uint64_t)d->width, (uint64_t)d->height, d->zc ? 1 : 0 };
+	const uint64_t in[3] = { (uint64_t)d->width, (uint64_t)d->height, (d->zc ? 1 : 0) | (d->hevc ? 2 : 0) };
 
 	return IOConnectCallScalarMethod(d->kernel, 0, in, 3, NULL, NULL) == KERN_SUCCESS;
 }
@@ -285,6 +287,65 @@ put_int(CFMutableDictionaryRef d, CFStringRef key, int32_t value)
 	CFRelease(n);
 }
 
+/* the parameter sets of the format in Annex B, and the size of a unit's length; false: not one the core decodes */
+static bool
+take_format(struct decoder *d, CMVideoFormatDescriptionRef format)
+{
+	OSStatus (*set_at)(CMFormatDescriptionRef, size_t, const uint8_t **, size_t *, size_t *, int *) = d->hevc ?
+	    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+	size_t count = 0;
+	int unit = 4;
+
+	if (set_at(format, 0, NULL, NULL, &count, &unit) != 0 || count == 0) {
+		say("hakios-video: no parameter sets in the format: declined\n");
+		return false;
+	}
+	d->unit_length = unit;
+	if (d->hevc) {  /* ISO/IEC 14496-15's hvcC: 16 the chroma format, 17 and 18 the bits above 8; lhvC: more layers (alpha) */
+		CFDictionaryRef atoms = CMFormatDescriptionGetExtension(format,
+		    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+		CFDataRef c = atoms != NULL && CFGetTypeID(atoms) == CFDictionaryGetTypeID() ?
+		    CFDictionaryGetValue(atoms, CFSTR("hvcC")) : NULL;
+		const uint8_t *b = c != NULL && CFGetTypeID(c) == CFDataGetTypeID() && CFDataGetLength(c) >= 23 ?
+		    CFDataGetBytePtr(c) : NULL;
+
+		if (b == NULL || (b[16] & 3) != 1 || (b[17] & 7) != 0 || (b[18] & 7) != 0 ||
+		    CFDictionaryContainsKey(atoms, CFSTR("lhvC"))) {
+			return false;
+		}
+	}
+	for (size_t i = 0; i < count; i++) {
+		const uint8_t *set = NULL;
+		size_t len = 0;
+		uint8_t *more;
+
+		if (set_at(format, i, &set, &len, NULL, NULL) != 0 || set == NULL || len < 2) {
+			continue;
+		}
+		/* H.264's profiles of more bits or chroma: High 10, High 4:2:2, High 4:4:4, CAVLC 4:4:4 */
+		if (!d->hevc && (set[0] & 0x1f) == 7 && (set[1] == 110 || set[1] == 122 || set[1] == 244 || set[1] == 44)) {
+			return false;
+		}
+		more = realloc(d->params, d->params_len + 4 + len);
+		if (more == NULL) {
+			return false;
+		}
+		d->params = more;
+		memcpy(d->params + d->params_len, "\0\0\0\1", 4);
+		memcpy(d->params + d->params_len + 4, set, len);
+		d->params_len += 4 + len;
+	}
+	return d->params_len != 0;
+}
+
+static bool
+full_range(CMVideoFormatDescriptionRef format)
+{
+	CFTypeRef full = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
+
+	return full != NULL && CFEqual(full, kCFBooleanTrue);
+}
+
 /* NV12 as Venus writes it: rows of a multiple of 128 bytes, the chroma plane after a multiple of 32 rows */
 static OSStatus
 start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescriptionRef format)
@@ -297,30 +358,15 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 	    &kCFTypeDictionaryValueCallBacks);
 	OSStatus status;
 
-	size_t count = 0;
-	int unit = 4;
-
 	d->session = session;
 	d->width = size.width;
 	d->height = size.height;
 	d->format = (CMVideoFormatDescriptionRef)CFRetain(format);
-	if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count, &unit) != 0 || count == 0) {
-		say("hakios-video: no H.264 parameter sets in the format: declined\n");
+	d->hevc = CMFormatDescriptionGetMediaSubType(format) == CODEC_HEVC;
+	if (!take_format(d, format)) {
 		CFRelease(surface);
 		CFRelease(a);
 		return kVTCouldNotFindVideoDecoderErr;
-	}
-	d->unit_length = unit;
-	for (size_t i = 0; i < count; i++) {
-		const uint8_t *set = NULL;
-		size_t len = 0;
-
-		if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &len, NULL, NULL) == 0 && set != NULL) {
-			d->params = realloc(d->params, d->params_len + 4 + len);
-			memcpy(d->params + d->params_len, "\0\0\0\1", 4);
-			memcpy(d->params + d->params_len + 4, set, len);
-			d->params_len += 4 + len;
-		}
 	}
 	d->kernel = open_service();
 	if (d->kernel != MACH_PORT_NULL) {
@@ -340,7 +386,8 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 		CFRelease(a);
 		return kVTCouldNotFindVideoDecoderErr;
 	}
-	put_int(a, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+	put_int(a, kCVPixelBufferPixelFormatTypeKey, full_range(format) ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
+	    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 	put_int(a, kCVPixelBufferWidthKey, size.width);
 	put_int(a, kCVPixelBufferHeightKey, size.height);
 	put_int(a, kCVPixelBufferBytesPerRowAlignmentKey, 128);
@@ -671,6 +718,9 @@ ExampleIPBDecoderRegister(void)
 	info = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	status = VTRegisterVideoDecoderWithInfo(CODEC_H264, info, create_instance);
+	if (strstr(args, "hakios_vhevc=0") == NULL) {   /* (to compare with Apple's software decoder) */
+		(void)VTRegisterVideoDecoderWithInfo(CODEC_HEVC, info, create_instance);
+	}
 	CFRelease(info);
 	return status;
 }

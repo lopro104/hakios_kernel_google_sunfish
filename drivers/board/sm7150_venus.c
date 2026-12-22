@@ -156,6 +156,7 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_MSG_SYS_SESSION_END_DONE 0x20007u
 #define HFI_DOMAIN_DECODER      2u
 #define HFI_CODEC_H264          2u
+#define HFI_CODEC_HEVC          0x2000u /* (vidc_hfi_helper.h; decoded by the iOS 16.5 port too) */
 #define SESSION_ID              0x76656e75u     /* any cookie: "venu" */
 
 /* the firmware: TrustZone's PAS 9, into the carveout the tree reserves (pil_video_region) */
@@ -215,6 +216,10 @@ say(const char *format, ...)
 		loader_log_putc(*c);
 	}
 }
+
+/* what a start says step by step: the first time only (the core is started again for every video after a pause) */
+static bool started_before;
+#define note(...) do { if (!started_before) { say(__VA_ARGS__); } } while (0)
 
 static void
 sleep_ms(uint32_t ms)
@@ -404,7 +409,7 @@ gcc_clock_on(uint32_t offset, const char *name, bool quiet)
 	}
 	for (int i = 0; i < 100; i++) {
 		if (!(rd(gcc + offset) & CLK_OFF)) {
-			say("venus: %s on (%#010x)\n", name, rd(gcc + offset));
+			note("venus: %s on (%#010x)\n", name, rd(gcc + offset));
 			return true;
 		}
 		sleep_ms(1);
@@ -471,7 +476,7 @@ gdsc_on(uint32_t offset, const char *name)
 		return false;
 	}
 	(void)vcc_rd(offset, &v);
-	say("venus: GDSC %s on (%#010x)\n", name, v);
+	note("venus: GDSC %s on (%#010x)\n", name, v);
 	return true;
 }
 
@@ -504,7 +509,7 @@ pll_on(uint32_t l)
 	}
 	if ((op & PLL_RUN) && (mode & PLL_OUTCTRL)) {
 		if ((now & 0xffff) == l) {
-			say("venus: PLL0 runs already at L %#x\n", l);
+			note("venus: PLL0 runs already at L %#x\n", l);
 			return true;
 		}
 		say("venus: STOP: PLL0 runs at L %#x, not %#x\n", now & 0xffff, l);
@@ -535,7 +540,7 @@ pll_on(uint32_t l)
 	(void)vcc_update(PLL_USER, PLL_OUTPUTS, PLL_OUTPUTS);
 	(void)vcc_update(PLL_MODE, PLL_OUTCTRL, PLL_OUTCTRL);
 	(void)vcc_rd(PLL_MODE, &mode);
-	say("venus: PLL0 locked, L %#x (%u MHz; mode %#010x)\n", l, l * 192 / 10, mode);
+	note("venus: PLL0 locked, L %#x (%u MHz; mode %#010x)\n", l, l * 192 / 10, mode);
 	return true;
 }
 
@@ -597,7 +602,7 @@ power_off(void)
 		ahb_hw_ctl_was = false;
 	}
 	(void)vote(false, 0);
-	say("venus: powered off (gcc_video_ahb %#010x, gcc_video_axi %#010x)\n", rd(gcc + GCC_VIDEO_AHB), rd(gcc + GCC_VIDEO_AXI));
+	note("venus: powered off (gcc_video_ahb %#010x, gcc_video_axi %#010x)\n", rd(gcc + GCC_VIDEO_AHB), rd(gcc + GCC_VIDEO_AXI));
 }
 
 static bool
@@ -635,7 +640,7 @@ power_on(void)
 		power_off();
 		return false;
 	}
-	say("venus: POWERED: the wrapper's HW version %#010x\n", rd(core + WRAP_HW_VERSION));
+	note("venus: POWERED: the wrapper's HW version %#010x\n", rd(core + WRAP_HW_VERSION));
 	return true;
 }
 
@@ -653,7 +658,9 @@ pas(const char *what, uint64_t command, uint64_t arguments, uint64_t first, uint
 	uint64_t answer = ~0ull;
 	int status = hakios_scm_call(SCM_64 | SCM_SIP | command, arguments, first, second, third, &answer);
 
-	say("venus: TrustZone %s: %d, answer %#llx\n", what, status, answer);
+	if (!started_before || status != 0 || (answer != 0 && command != SCM_PAS_IS_SUPPORTED)) {
+		say("venus: TrustZone %s: %d, answer %#llx\n", what, status, answer);
+	}
 	return status != 0 ? status : (int)answer;
 }
 
@@ -749,7 +756,7 @@ fw_load(void)
 		    relocatable ? "relocatable" : "fixed", FW_MEMORY, FW_SIZE);
 		return false;
 	}
-	say("venus: venus.mdt: %u segments, %#llx-%#llx, %s\n", count, low, high, relocatable ? "relocatable" : "fixed");
+	note("venus: venus.mdt: %u segments, %#llx-%#llx, %s\n", count, low, high, relocatable ? "relocatable" : "fixed");
 	/* the header goes to TrustZone by its physical address: one run of pages */
 	header_size = round_page(mdt_size);
 	if (kmem_alloc_contig(kernel_map, &header, header_size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) !=
@@ -797,7 +804,7 @@ fw_load(void)
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	say("venus: %llu bytes loaded at %#llx\n", total, FW_MEMORY);
+	note("venus: %llu bytes loaded at %#llx\n", total, FW_MEMORY);
 	if (!core_ok()) {       /* authenticating and starting it unpowered resets the phone */
 		say("venus: STOP: a clock or GDSC went off before the start\n");
 		return false;
@@ -810,13 +817,13 @@ fw_load(void)
 
 		status = hakios_scm_call4(SCM_64 | SCM_SIP | SCM_MP_VIDEO_VAR, 4, 0, CP_SIZE, CP_NONPIXEL_START, CP_NONPIXEL_SIZE,
 		    &answer);
-		say("venus: TrustZone video memory protection (0, %#x, %#x, %#x): %d, answer %#llx\n", CP_SIZE, CP_NONPIXEL_START,
+		note("venus: TrustZone video memory protection (0, %#x, %#x, %#x): %d, answer %#llx\n", CP_SIZE, CP_NONPIXEL_START,
 		    CP_NONPIXEL_SIZE, status, answer);
 		if (status != 0) {
 			return false;
 		}
 	}
-	say("venus: TRUSTZONE HAS AUTHENTICATED AND STARTED THE VIDEO FIRMWARE\n");
+	note("venus: TRUSTZONE HAS AUTHENTICATED AND STARTED THE VIDEO FIRMWARE\n");
 	return true;
 }
 
@@ -1060,7 +1067,7 @@ hfi_start(void)
 		}
 		sleep_ms(1);
 	}
-	say("venus: CTRL_STATUS %#010x after %u ms (queues at %#llx, seen at %#x)\n", status, waited, qb_pa, q_iova(0));
+	note("venus: CTRL_STATUS %#010x after %u ms (queues at %#llx, seen at %#x)\n", status, waited, qb_pa, q_iova(0));
 	if (!(status & ST_INIT) || (status & ST_ERROR)) {
 		say_fault();
 		say_sfr();
@@ -1075,7 +1082,7 @@ hfi_start(void)
 			say_sfr();
 			return false;
 		}
-		say("venus: SYS_INIT done: error %#x, %u properties\n", pkt[2], pkt[3]);
+		note("venus: SYS_INIT done: error %#x, %u properties\n", pkt[2], pkt[3]);
 		if (pkt[2] != 0) {
 			return false;
 		}
@@ -1089,7 +1096,7 @@ hfi_start(void)
 					text[k] = ' ';
 				}
 			}
-			say("venus: THE FIRMWARE ANSWERS: image version \"%s\"\n", text);
+			note("venus: THE FIRMWARE ANSWERS: image version \"%s\"\n", text);
 		}
 		(void)q_wait(0, 50);
 	}
@@ -1201,6 +1208,7 @@ static struct {
 	 * Ones the core gave back unwritten for good (a reconfiguration) wait in `empty' to be given back to the client.
 	 */
 	bool zc;
+	uint32_t codec;         /* HFI_CODEC_*; 0: H.264 */
 	uint32_t opb_size, opb_want, slot_bytes, nslots, slots, tail_iova;
 	uint32_t lent_sid[32], lent_slot[32];
 	vm_offset_t lent_va[32];
@@ -1707,7 +1715,8 @@ static bool
 dec_start(void)
 {
 	static const uint32_t internal[] = { 6, 7, 8, 4, 5 };       /* scratch, scratch_1, scratch_2, persist, persist_1 */
-	const uint32_t init[5] = { 20, HFI_CMD_SYS_SESSION_INIT, SESSION_ID, HFI_DOMAIN_DECODER, HFI_CODEC_H264 };
+	const uint32_t init[5] = { 20, HFI_CMD_SYS_SESSION_INIT, SESSION_ID, HFI_DOMAIN_DECODER,
+		dc.codec != 0 ? dc.codec : HFI_CODEC_H264 };
 	uint32_t *ri, nin, isz;
 
 	if (!q_write(init) || !q_wait(HFI_MSG_SYS_SESSION_INIT_DONE, 1000) || pkt[3] != 0) {
@@ -1805,6 +1814,8 @@ etb_tagged(struct vb *b, uint32_t len, uint64_t tag, bool eos)
 	return q_write(e);
 }
 
+static bool svc_up, svc_dead;           /* the service is there; the core broke (started anew at the next open) */
+
 static void
 dec_close(void)
 {
@@ -1825,6 +1836,9 @@ dec_close(void)
 	on_packet = NULL;
 	(void)q_wait(0, 50);
 	say("venus: the session closed %s\n", ok ? "cleanly" : "with something unanswered");
+	if (!ok) {
+		svc_dead = true;
+	}
 }
 
 /* where the next start code (00 00 01, or 00 00 00 01) begins at or after `from'; `size' when there is none */
@@ -1920,23 +1934,94 @@ decode_test(void)
 
 /*
  * One decoder session at a time, for one client; the callers (BoardVideo.cpp) hold one lock around every call. The
- * core is kept running from the boot on (bringing it down and up again between sessions is not tried yet). Nothing
+ * core is started for a session and stopped a while after the last (core_up/core_down). Nothing
  * polls while no one asks: messages are read in the callers' calls.
  */
-static bool svc_up, svc_dead;
 static struct { uint64_t decode_abs, frame_abs; uint32_t decodes, frames, empty, input_waits; } st;    /* a session's */
 
-static bool
-svc_alive(void)
+/*
+ * The core runs only while there is something to play: IDLE_MS after the last session it is given back to TrustZone
+ * (PAS shutdown), its clocks, power domains and bandwidth votes are taken away, and the next open starts it anew
+ * (the firmware is in the image: loaded, authenticated, SYS_INIT). A core that broke is made good the same way.
+ * power_lock: open, close and the idle call; whoever has a session (dc.service) has the core up.
+ */
+#define IDLE_MS 5000
+static LCK_GRP_DECLARE(venus_grp, "hakios_venus");
+static LCK_MTX_DECLARE(power_lock, &venus_grp);
+static thread_call_t idle_call;
+static bool powered;
+static uint32_t wakes;
+
+static void
+core_down(void)
 {
-	return svc_up && !svc_dead;     /* (a session's error ends that session, not the service) */
+	if (!powered) {
+		return;
+	}
+	fw_stop();
+	if (fw_running) {       /* (it said why: the power stays) */
+		svc_up = false;
+		return;
+	}
+	power_off();
+	powered = false;
 }
 
-int hakios_venus_open(uint32_t width, uint32_t height, int zc);
-int
-hakios_venus_open(uint32_t width, uint32_t height, int zc)
+static bool
+core_up(void)
 {
-	if (!svc_alive()) {
+	uint64_t t0 = mach_absolute_time(), ns;
+
+	if (svc_dead) {
+		say("venus: the core broke: started anew\n");
+		core_down();
+		if (powered) {
+			return false;
+		}
+		svc_dead = false;
+	}
+	if (powered) {
+		return true;
+	}
+	if (!power_on()) {
+		return false;
+	}
+	powered = true;
+	if (!fw_start() || !hfi_start()) {
+		say("venus: the core did not start again\n");
+		core_down();
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (wakes++ < 10) {
+		say("venus: the core up again in %llu ms\n", ns / 1000000);
+	}
+	return true;
+}
+
+static void
+idle_arm(void)
+{
+	uint64_t when;
+
+	clock_interval_to_deadline(IDLE_MS, NSEC_PER_MSEC, &when);
+	thread_call_enter_delayed(idle_call, when);
+}
+
+static void
+idle_go(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	lck_mtx_lock(&power_lock);
+	if (!dc.service) {
+		core_down();
+	}
+	lck_mtx_unlock(&power_lock);
+}
+
+static int
+session_open(uint32_t width, uint32_t height, int zc, int hevc)
+{
+	if (!svc_up) {
 		return ENODEV;
 	}
 	if (dc.started || dc.service) {
@@ -1945,6 +2030,9 @@ hakios_venus_open(uint32_t width, uint32_t height, int zc)
 	if (width < 32 || height < 32 || width > 4096 || height > 2304) {
 		return EINVAL;
 	}
+	if (!core_up()) {
+		return ENODEV;
+	}
 	bfree_all();
 	memset(&dc, 0, sizeof(dc));
 	dc.w = width;
@@ -1952,6 +2040,7 @@ hakios_venus_open(uint32_t width, uint32_t height, int zc)
 	dc.want = 1 << 30;
 	dc.service = true;
 	dc.zc = zc != 0;
+	dc.codec = hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264;
 	nv12_layout();
 	if (!dec_start()) {
 		say("venus: a %ux%u session did not start\n", width, height);
@@ -1960,10 +2049,27 @@ hakios_venus_open(uint32_t width, uint32_t height, int zc)
 		memset(&dc, 0, sizeof(dc));
 		return EIO;
 	}
-	say("venus: a %ux%u session for VideoToolbox%s, %u KiB of buffers\n", width, height, dc.zc ? " (zero copy)" : "",
+	say("venus: a %ux%u %s session for VideoToolbox%s, %u KiB of buffers\n", width, height,
+	    hevc ? "HEVC" : "H.264", dc.zc ? " (zero copy)" : "",
 	    (iova_next - BUF_IOVA) >> 10);
 	memset(&st, 0, sizeof(st));
 	return 0;
+}
+
+int hakios_venus_open(uint32_t width, uint32_t height, int zc, int hevc);
+int
+hakios_venus_open(uint32_t width, uint32_t height, int zc, int hevc)
+{
+	int error;
+
+	lck_mtx_lock(&power_lock);
+	(void)thread_call_cancel(idle_call);
+	error = session_open(width, height, zc, hevc);
+	if (!dc.service) {
+		idle_arm();
+	}
+	lck_mtx_unlock(&power_lock);
+	return error;
 }
 
 void hakios_venus_close(void);
@@ -1975,6 +2081,7 @@ hakios_venus_close(void)
 	if (!dc.service) {
 		return;
 	}
+	lck_mtx_lock(&power_lock);
 	absolutetime_to_nanoseconds(st.decode_abs, &ns_d);
 	absolutetime_to_nanoseconds(st.frame_abs, &ns_f);
 	say("venus: the session: %u decodes in %llu ms (%u waited for an input buffer), %u frames taken in %llu ms, "
@@ -1986,6 +2093,8 @@ hakios_venus_close(void)
 	hakios_sm7150_smmu_space_sync(space);
 	bfree_all();
 	memset(&dc, 0, sizeof(dc));
+	idle_arm();
+	lck_mtx_unlock(&power_lock);
 }
 
 /* the messages there are read; a reconfiguration the stream asked for done; false when the session cannot go on */
@@ -2205,9 +2314,18 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 				core_status("after the HFI start");
 				say("venus: step 4 %s\n", up ? "done: SYS_INIT answered" : "FAILED");
 				if (up && steps >= 7) {
+					idle_call = thread_call_allocate_with_options(idle_go, NULL, THREAD_CALL_PRIORITY_KERNEL,
+					    THREAD_CALL_OPTIONS_ONCE);
+					powered = true;
+					started_before = true;
 					svc_up = true;
 					HakiosVideoStart();
-					say("venus: step 7: the service is up (HakiosVideo); the core stays running\n");
+					say("venus: step 7: the service is up (HakiosVideo); the core runs while a video plays\n");
+					lck_mtx_lock(&power_lock);
+					if (!dc.service) {
+						idle_arm();
+					}
+					lck_mtx_unlock(&power_lock);
 					thread_terminate(current_thread());
 					return;
 				}

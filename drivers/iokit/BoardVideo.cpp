@@ -7,7 +7,7 @@
  * the core free). Another client's open is told kIOReturnBusy, and its VideoToolbox session takes the software
  * decoder. Everything is scalars (externalMethod):
  *
- *   0 open    in: width, height
+ *   0 open    in: width, height [, 1: zero copy, + 2: HEVC (else H.264)]
  *   1 decode  in: address and length of one access unit (Annex B) in the caller's memory, its tag, 1 = end of stream
  *   2 frame   in: the IOSurface to put the next decoded frame into (0: thrown away), how long to wait (ms)
  *             out: its tag, its flags, its size (width << 16 | height); kIOReturnNotReady: none yet; kIOReturnNoFrames
@@ -38,7 +38,7 @@ struct hakios_venus_dst {
 };
 
 extern "C" {
-int hakios_venus_open(uint32_t width, uint32_t height, int zc);
+int hakios_venus_open(uint32_t width, uint32_t height, int zc, int hevc);
 int hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystride, uint64_t coff);
 int hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags, uint32_t *size, int *filled);
 void hakios_venus_close(void);
@@ -299,7 +299,8 @@ HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		if (gVideoOwner != NULL) {
 			ret = kIOReturnBusy;
 		} else if ((ret = fromErrno(hakios_venus_open((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
-		    args->scalarInputCount == 3 && args->scalarInput[2] == 1))) ==
+		    args->scalarInputCount == 3 && (args->scalarInput[2] & 1) != 0,
+		    args->scalarInputCount == 3 && (args->scalarInput[2] & 2) != 0))) ==
 		    kIOReturnSuccess) {
 			gVideoOwner = this;
 		}

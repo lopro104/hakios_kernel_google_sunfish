@@ -1,5 +1,5 @@
 /*
- * hakios-vttest [CLIP]: decode an H.264 Annex B clip (one slice a frame) through VideoToolbox, as an application
+ * hakios-vttest [CLIP]: decode an H.264 Annex B clip (or an HEVC one, named *.h265) (one slice a frame) through VideoToolbox, as an application
  * would, and say which decoder did it (hardware or not) and every frame's luma CRC32 -- the same numbers
  * drivers/board/sm7150_venus.c's step 6 says for the clip decoded by the kernel, and ffmpeg for it on the computer.
  * CLIP: /hakios/share/venus-test.h264 when not given.
@@ -28,7 +28,20 @@ extern const CFStringRef kVTDecompressionPropertyKey_UsingHardwareAcceleratedVid
 static int frames, quiet;
 static uint32_t crcs[8];
 static double checking;        /* seconds in the callback reading the frames (lock, CRC, unlock): the test's own time */
+static int hevc;
 static int64_t last_pts = -1;
+
+enum { OTHER, SLICE, VPS, SPS, PPS };
+static int
+kind_of(const uint8_t *nal)
+{
+	const int t = hevc ? (nal[0] >> 1) & 0x3f : nal[0] & 0x1f;
+
+	if (hevc) {
+		return t < 32 ? SLICE : t == 32 ? VPS : t == 33 ? SPS : t == 34 ? PPS : OTHER;
+	}
+	return t == 1 || t == 5 ? SLICE : t == 7 ? SPS : t == 8 ? PPS : OTHER;
+}
 static int out_of_order;
 
 static uint32_t
@@ -112,8 +125,8 @@ run(const char *path)
 {
 	struct stat st;
 	uint8_t *clip, *sample;
-	const uint8_t *nal, *sps = NULL, *pps = NULL;
-	size_t at = 0, len, sps_len = 0, pps_len = 0, fill = 0;
+	const uint8_t *nal, *sps = NULL, *pps = NULL, *vps = NULL;
+	size_t at = 0, len, sps_len = 0, pps_len = 0, vps_len = 0, fill = 0;
 	int fd = open(path, O_RDONLY), sent = 0;
 	CMVideoFormatDescriptionRef format = NULL;
 	VTDecompressionSessionRef session = NULL;
@@ -126,18 +139,23 @@ run(const char *path)
 		return 1;
 	}
 	close(fd);
+	hevc = strstr(path, ".h265") != NULL;
 	while ((len = next_nal(clip, (size_t)st.st_size, &at, &nal)) != 0 && (sps == NULL || pps == NULL)) {
-		if ((nal[0] & 0x1f) == 7) {
+		if (kind_of(nal) == SPS) {
 			sps = nal, sps_len = len;
-		} else if ((nal[0] & 0x1f) == 8) {
+		} else if (kind_of(nal) == PPS) {
 			pps = nal, pps_len = len;
+		} else if (kind_of(nal) == VPS) {
+			vps = nal, vps_len = len;
 		}
 	}
 	{
-		const uint8_t *sets[2] = { sps, pps };
-		const size_t sizes[2] = { sps_len, pps_len };
+		const uint8_t *sets[3] = { sps, pps, vps };
+		const size_t sizes[3] = { sps_len, pps_len, vps_len };
 
-		status = sps && pps ? CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format) : -1;
+		status = !sps || !pps || (hevc && !vps) ? -1 : hevc ?
+		    CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, sets, sizes, 4, NULL, &format) :
+		    CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format);
 	}
 	if (status != 0) {
 		printf("vttest: no format from the clip's parameter sets (%d)\n", (int)status);
@@ -169,7 +187,7 @@ run(const char *path)
 
 		while ((len = next_nal(clip, (size_t)st.st_size, &probe, &nal)) != 0) {
 			nal_count++;
-			slices += (nal[0] & 0x1f) == 1 || (nal[0] & 0x1f) == 5;
+			slices += kind_of(nal) == SLICE;
 		}
 		quiet = slices > 12;
 		(void)nal_count;
@@ -180,13 +198,13 @@ run(const char *path)
 	uint64_t began = mach_absolute_time();
 	for (;;) {
 		len = next_nal(clip, (size_t)st.st_size, &at, &nal);
-		if (len != 0 && (nal[0] & 0x1f) != 7 && (nal[0] & 0x1f) != 8) {
+		if (len != 0 && kind_of(nal) <= SLICE) {
 			sample[fill] = (uint8_t)(len >> 24), sample[fill + 1] = (uint8_t)(len >> 16);
 			sample[fill + 2] = (uint8_t)(len >> 8), sample[fill + 3] = (uint8_t)len;
 			memcpy(sample + fill + 4, nal, len);
 			fill += 4 + len;
 		}
-		if ((len == 0 || (nal[0] & 0x1f) == 1 || (nal[0] & 0x1f) == 5) && fill != 0) {
+		if ((len == 0 || kind_of(nal) == SLICE) && fill != 0) {
 			CMBlockBufferRef block = NULL;
 			CMSampleBufferRef buffer = NULL;
 			CMSampleTimingInfo timing = { CMTimeMake(1, 30), CMTimeMake(sent, 30), kCMTimeInvalid };
