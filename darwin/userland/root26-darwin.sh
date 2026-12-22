@@ -426,7 +426,11 @@ done
 # software. Without the job its Mach services are unknown and their clients fail at once.
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
-for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices; do
+# airplayd stays (it was left out here until 2026-12-22): it serves com.apple.coremedia.endpointmanager.xpc, which audiomxd
+# asks whenever an application looks for playback devices. Without the job audiomxd connected again without a pause, holding
+# the queue its other clients wait for: YouTube and TikTok hung at their icons, then audiomxd ended itself (RPCTimeout,
+# routediscoverer .set DiscoveryMode). Found first by the davinci port (485cf451).
+for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The job cache: launchd takes its jobs from the cache launchd_cache_loader hands it, not from the LaunchDaemons
