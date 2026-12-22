@@ -1450,6 +1450,11 @@ struct hk_motion_want {
 #define HK_MOTION_QUEUE         128
 static struct { uint32_t len; uint8_t b[HK_MOTION_MAX]; } mo_ring[HK_MOTION_QUEUE];
 static uint32_t mo_head, mo_tail, mo_dropped;
+/* The proximity sensor says a change once: its newest sample that had to make way, for the next read. Dropped, "far" never
+ * came, and iOS kept the screen off as at the ear, the power button only asking the sensor again (mobile-doctor, 12-22). */
+#define HK_MOTION_PROXIMITY     14
+static uint8_t mo_kept[HK_MOTION_MAX];
+static uint32_t mo_kept_len;
 static struct hk_motion_want mo_want = { .version = 1 };
 static LCK_MTX_DECLARE(mo_lock, &rpc_group);
 
@@ -1480,6 +1485,10 @@ mo_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	lck_mtx_lock(&mo_lock);
 	if (mo_head - mo_tail >= HK_MOTION_QUEUE) {
+		if (*(uint32_t *)(void *)mo_ring[mo_tail % HK_MOTION_QUEUE].b == HK_MOTION_PROXIMITY) {
+			mo_kept_len = mo_ring[mo_tail % HK_MOTION_QUEUE].len;
+			memcpy(mo_kept, mo_ring[mo_tail % HK_MOTION_QUEUE].b, mo_kept_len);
+		}
 		mo_tail++;                      /* the oldest goes: a reader that fell behind wants the newest */
 		mo_dropped++;
 	}
@@ -1510,7 +1519,11 @@ mo_read(__unused dev_t dev, struct uio *uio, int ioflag)
 			error = EAGAIN;
 		}
 	}
-	if (error == 0) {
+	if (error == 0 && mo_kept_len != 0) {   /* (older than all of the queue) */
+		len = mo_kept_len;
+		memcpy(b, mo_kept, len);
+		mo_kept_len = 0;
+	} else if (error == 0) {
 		len = mo_ring[mo_tail % HK_MOTION_QUEUE].len;
 		memcpy(b, mo_ring[mo_tail % HK_MOTION_QUEUE].b, len);
 		mo_tail++;
