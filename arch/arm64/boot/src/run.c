@@ -707,6 +707,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "camera-rear", 1);
 		dt_end(&w);
 	}
+	/*
+	 * The iPhone's touch screen, of its properties only "a tap can wake the phone" (MobileGestalt's
+	 * DeviceSupportsTapToWake looks for it here; without it iOS 27.3 has no such setting and never asks for
+	 * the tap). Neither a compatible nor a device_type: no driver matches it.
+	 */
+	dt_begin(&w, "multi-touch");
+	dt_prop(&w, "ttw-supported", NULL, 0);
+	dt_end(&w);
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
