@@ -256,8 +256,9 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             'PerfPowerServices')
 
 # Jobs without a Mach service, started by an event (a notification, an activity of the system's scheduler): --rest leaves
-# such jobs out unless they are here, or in EVENTS="label ..." of the environment, for trying some.
-EVENTS = tuple(os.environ.get('EVENTS', '').split())
+# such jobs out unless they are here, or in EVENTS="label ..." of the environment, for trying more.
+EVENTS = ('com.apple.EscrowSecurityAlert', 'com.apple.imautomatichistorydeletionagent',
+          'com.apple.security.CircleJoinRequested') + tuple(os.environ.get('EVENTS', '').split())
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
