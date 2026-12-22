@@ -12,12 +12,11 @@
  *   BMS  0x4804 type (0x0d), 0x4805 subtype, 0x4808 bit 0 battery there, 0x48c0 voltage, 0x48c2 current
  *   USB  0x1310 bit 4 something on the port; 0x110b the battery's path; 0x1006, 0x1007, 0x100d the charger's state
  *
- * The percentage is an ESTIMATE, not a fuel gauge: Google's open-circuit curve for the ATL cell at 25 C
- * (msm-4.14 batterydata-qcom-s5-SWD-ATL.dtsi) with the load's effect taken off (I * 150 mOhm, the mainline sunfish dts),
- * (I * 300 mOhm while charging, see RESISTANCE_CHARGE_MOHM), then the charge counted from the current as Linux's qcom_qg.c does for this phone, moving 1% per 20 s at most. After a
- * reboot it starts again from the voltage, so a phone that has just been under load can be some percent off.
- * The curve is the profile's pc-temp-v1 table, which Android's gauge uses while CHARGING (qg-battery-profile.c); its
- * discharge table (v2) is 15-35 mV lower, so while discharging this reads a few percent low, never high.
+ * The percentage is an ESTIMATE, not a fuel gauge: Google's open-circuit curves for the ATL cell at 25 C
+ * (msm-4.14 batterydata-qcom-s5-SWD-ATL.dtsi: pc-temp-v1 while charging, v2 while discharging, as Android's gauge
+ * does) with the load's effect taken off (RESISTANCE_MOHM, RESISTANCE_CHARGE_MOHM), then the charge counted from the
+ * current as Linux's qcom_qg.c does for this phone, moving 1% per 20 s at most. After a reboot it starts again from the
+ * voltage, so a phone that has just been under load can be some percent off.
  *
  * The battery's temperature and the phone's (quiet_therm, by which Android judges how warm the phone is to the hand) are
  * conversions of the PM6150's ADC5, each reading: see adc_temperature(). sysctl kern.hakios.quiet_therm_tenths: the second.
@@ -57,14 +56,18 @@ extern kern_return_t thread_terminate(thread_t);
 #define PERIOD_SECONDS  10
 
 #define CAPACITY_MAH    3140
-#define RESISTANCE_MOHM 150
+/*
+ * While discharging: steps of the load on 2026-12-22 (0.5 to 1.4 A, 35-39 C) moved the voltage 250-290 mV per A. With
+ * the 150 there was before, a busy phone lost 9 % in 4 minutes where the current said 3. Not dangerous near empty: at
+ * the 2.85 V where the power was once cut, this still says 0-1 % at any load the phone has.
+ */
+#define RESISTANCE_MOHM 250
 /*
  * While charging the cell's voltage stands well above its rest voltage, more than its resistance alone gives: two boots
  * 17 minutes apart on 2026-12-10 (cable in both times, the battery near 12 %) said 3 % (3537 mV, discharging 598 mA:
  * the charger short) and 33 % (3888 mV, charging 473 mA); in the first, the charger taking over moved the voltage
  * 185 mV for 528 mA (about 350 mOhm). With 300 mOhm while charging both agree (12-15 %). Only while charging: there a
- * too small figure reads TOO HIGH (the dangerous way: the phone dies with no warning); while discharging 150 stays,
- * which can only read low.
+ * too small figure reads TOO HIGH (the dangerous way: the phone dies with no warning).
  */
 #define RESISTANCE_CHARGE_MOHM 300
 
@@ -78,6 +81,13 @@ static const unsigned char sunfish_soc[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
     12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46,
     48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82,
     84, 86, 88, 90, 92, 94, 96, 98, 100};
+/* the same profile's discharge curve (pc-temp-v2, 25 C; 40 C is within 5 mV above 5 %), for the same percentages */
+static const unsigned short sunfish_discharge_mv[] = {2790, 3340, 3466, 3548,
+    3609, 3655, 3677, 3683, 3685, 3687, 3688, 3693, 3709, 3723, 3736, 3744,
+    3753, 3762, 3770, 3777, 3784, 3790, 3797, 3804, 3811, 3819, 3828, 3838,
+    3848, 3860, 3873, 3887, 3906, 3930, 3954, 3974, 3994, 4013, 4032, 4052,
+    4073, 4095, 4117, 4140, 4164, 4188, 4212, 4236, 4261, 4285, 4309, 4332,
+    4354, 4378, 4404, 4434};
 #define CURVE_POINTS    (sizeof(sunfish_mv) / sizeof(sunfish_mv[0]))
 
 static vm_offset_t arb_core, arb_cfg, arb_obs;
@@ -506,16 +516,16 @@ gdsc_dump(void)
 	}
 }
 
-/* The curve, between its points. */
+/* A curve, between its points. */
 static unsigned
-percent_at(unsigned mv)
+percent_at(const unsigned short *curve, unsigned mv)
 {
-	if (mv <= sunfish_mv[0]) {
+	if (mv <= curve[0]) {
 		return sunfish_soc[0];
 	}
 	for (unsigned i = 1; i < CURVE_POINTS; i++) {
-		if (mv <= sunfish_mv[i]) {
-			unsigned low = sunfish_mv[i - 1], high = sunfish_mv[i];
+		if (mv <= curve[i]) {
+			unsigned low = curve[i - 1], high = curve[i];
 
 			return sunfish_soc[i - 1] + (sunfish_soc[i] - sunfish_soc[i - 1]) * (mv - low) / (high - low);
 		}
@@ -557,7 +567,7 @@ gauge_look(void)
 #define QG_MV(raw)      ((unsigned)(((uint64_t)(raw) * 194637u) / 1000000u))
 	hakios_say("pm6150_battery: gauge: PON OCV %u mV (%u%%, raw I %#x), S3 good OCV %u mV (%u%%, status2 %#x), average "
 	    "%u mV (raw I %#x); Android left QG_SOC_MONOTONIC %u, SDAM valid %u %u%% OCV %u mV, %d s ago\n",
-	    QG_MV(pon_v), percent_at(QG_MV(pon_v)), pon_i, QG_MV(good_v), percent_at(QG_MV(good_v)), status2, QG_MV(avg_v),
+	    QG_MV(pon_v), percent_at(sunfish_mv, QG_MV(pon_v)), pon_i, QG_MV(good_v), percent_at(sunfish_mv, QG_MV(good_v)), status2, QG_MV(avg_v),
 	    avg_i, mono, valid, soc, sdam_ocv / 1000, (int)(rtc - sdam_time));
 #undef QG_MV
 }
@@ -629,11 +639,11 @@ poll_once(void)
 		/* The PMIC: negative is charging. Here: positive. */
 		ma = (int)(-((int64_t)signed_raw * (subtype == 3 ? 152588 : 305176)) / 1000000);
 	}
-	percent = percent_at(mv);
+	percent = percent_at(sunfish_mv, mv);
 	if (current_valid) {
 		const int64_t full_uah = (int64_t)CAPACITY_MAH * 1000;
 		int ocv = (int)mv - ma * (ma > 0 ? RESISTANCE_CHARGE_MOHM : RESISTANCE_MOHM) / 1000;
-		unsigned raw = percent_at(ocv > 0 ? (unsigned)ocv : 0);
+		unsigned raw = percent_at(ma > 0 ? sunfish_mv : sunfish_discharge_mv, ocv > 0 ? (unsigned)ocv : 0);
 		int64_t ocv_uah = full_uah * raw / 100, dt;
 		uint64_t now;
 
@@ -653,12 +663,12 @@ poll_once(void)
 			 * and said 20 % at 2.85 V, the battery empty -- the power cut out with no warning, and Android then said
 			 * 13 % (user, 2026-11-29/30). Slowly under load (the resistance is a guess), faster at rest, and hard
 			 * near empty: below 10 % by the voltage the count may not stay far above it, so iOS warns and shuts down
-			 * itself before the power goes.
+			 * itself before the power goes. Under a heavy load the voltage says least, so there the count leads.
 			 */
 			if (raw < 10 && charge_uah > ocv_uah) {
 				charge_uah += (ocv_uah - charge_uah) / 4;
 			} else {
-				charge_uah += (ocv_uah - charge_uah) / (ma > -50 && ma < 50 ? 16 : 48);
+				charge_uah += (ocv_uah - charge_uah) / (ma > -50 && ma < 50 ? 16 : ma < -900 ? 144 : 48);
 			}
 		}
 		if (full) {
