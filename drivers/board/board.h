@@ -437,6 +437,7 @@ struct hakios_board {
 		/* (optional) each group's own sensors, bit N: sensor N % 16 of controller N / 16; 0: the hottest of all */
 		uint32_t cpu_sensors[HAKIOS_CPU_GROUPS];
 		int32_t trip, clear;                    /* (optional) tenths of a degree; 0: thermal.c's defaults */
+		int32_t phone_trip[HAKIOS_CPU_GROUPS];  /* (optional) held back from, by the phone's own warmth; 0: not */
 	} thermal;
 };
 

@@ -336,6 +336,30 @@ groups_by_their_own(void)
 	CHECK(foreign == 0, "no other register: %u", foreign);
 }
 
+/* by the phone's own warmth: group 1 from 45 C, group 0 from 50; unknown: nothing changes */
+static void
+by_the_phone(void)
+{
+	phone(500);
+	board = "phone-keys";
+	osm = true;
+	boot_args = "thermal=2 th_period_ms=100";
+	hakios_thermal_init();
+	usleep(1200000);
+	CHECK(writes == 0, "not known: nothing held back: %u", writes);
+	hakios_thermal_phone(470);
+	WAIT_FOR(perf[1] == 4, 8000);
+	CHECK(perf[1] == 4 && perf[0] == ROWS - 1, "47 C: group 1 alone: %u %u", perf[0], perf[1]);
+	CHECK(logged("thermal: group 1: the phone 47.0 C: held back 1 of 5"), "said: %s", log_text);
+	hakios_thermal_phone(TH_NONE);
+	usleep(1200000);
+	CHECK(perf[1] == 4, "not known any more: still held: %u", perf[1]);
+	hakios_thermal_phone(410);
+	WAIT_FOR(perf[1] == ROWS - 1, 8000);
+	CHECK(perf[1] == ROWS - 1, "given back at 41 C: %u", perf[1]);
+	CHECK(foreign == 0, "no other register: %u", foreign);
+}
+
 /* a group whose hardware is not in charge of its clock is looked at and never written, as board/cpufreq.c leaves it */
 static void
 group_not_in_charge(void)
@@ -799,7 +823,7 @@ main(int argc, char **argv)
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
-		{ "scmi_without_levels", scmi_without_levels }, { "groups_by_their_own", groups_by_their_own }, { "quiesce_when_cool", quiesce_when_cool },
+		{ "scmi_without_levels", scmi_without_levels }, { "groups_by_their_own", groups_by_their_own }, { "by_the_phone", by_the_phone }, { "quiesce_when_cool", quiesce_when_cool },
 	};
 
 	if (argc < 2) {

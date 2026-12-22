@@ -32,7 +32,9 @@ GPU driver wants to follow.
 
 `cpu-sensors = <mask mask ...>` in the board's `thermal { }` (one per group of cores, bit N: sensor N % 16 of controller N / 16) has each
 group follow the hottest of its own sensors. The panel's light and the GPU still go by the hottest of all, and any sensor at
-`th_critical` holds every group at its floor. `trip` and `clear` there are the board's defaults for `th_trip` and `th_clear`.
+`th_critical` holds every group at its floor. `phone-trip = <...>` (one per group) holds a group back by the phone's own warmth as well,
+a row every ten looks, given back 3 C lower; a driver that can measure it says it with `hakios_thermal_phone()` (`pm6150_battery.c`: the
+battery's thermistor or `quiet_therm`, the warmer). `trip` and `clear` there are the board's defaults for `th_trip` and `th_clear`.
 
 ## Boot arguments and sysctl
 

@@ -19,6 +19,7 @@
 	thermal {
 		floor-mhz = <1000 1100>;
 		cpu-sensors = <0x8 0x18>;
+		phone-trip = <500 450>;
 	};
 
 	haptic {

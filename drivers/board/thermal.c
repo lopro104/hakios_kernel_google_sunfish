@@ -14,6 +14,8 @@
  *     first row at the profile's floor_mhz: the interface must stay usable);
  *     A board that names each group's own sensors (thermal { cpu-sensors }) has each group follow the hottest of those,
  *     not of the whole SoC: the memory's or the modem's sensor then slows no core, unless any sensor is at th_critical;
+ *     And by the phone's own warmth, what a hand feels (hakios_thermal_phone(), from the driver that reads the PMIC's
+ *     thermistors): a group is held back one row every ten looks from its phone-trip, given back 3 C lower;
  *   - the panel's light: hakios_backlight_set_cap(), from full when nothing is held back down to 60%
  *     when everything is (an AMOLED at full white is heat as well), as an iPhone dims when hot.
  *
@@ -32,6 +34,7 @@
  *                      ten seconds, nothing written
  *   thermal=2          held back as above
  *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default the board's trip and clear, or 700, 620; 950)
+ *   th_phone_trip=N    the board's phone-trip for every group that has one, tenths of a degree (to try it: 300)
  *   th_period_ms=N     how often it looks (default 1000)
  *
  * sysctl hw.thermal: hottest (tenths of a degree), step and most (how far held back, of how far it can
@@ -261,6 +264,19 @@ apply(uint32_t s, const uint32_t *group_step)
 	hakios_backlight_set_cap(th_backlight_cap(s, most, 600));
 }
 
+/* the phone's own temperature, tenths of a degree, or TH_NONE while nobody knows it: then what is held stays held */
+static volatile int32_t phone_warmth = TH_NONE;
+
+static int32_t phone_trip[TH_DOMAINS];          /* each group's: the board's, or th_phone_trip (to try it) */
+
+void hakios_thermal_phone(int32_t tenths);
+
+void
+hakios_thermal_phone(int32_t tenths)
+{
+	phone_warmth = tenths;
+}
+
 #define PERIOD_MS       1000
 static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to 10000) */
 
@@ -271,7 +287,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t looks = 0, said_step = 0;
 	bool held_for_silence = false;          /* (said once each time it begins) */
-	uint32_t group_step[TH_DOMAINS] = { 0 };
+	uint32_t group_step[TH_DOMAINS] = { 0 }, phone_step[TH_DOMAINS] = { 0 }, held[TH_DOMAINS] = { 0 };
 
 	for (;;) {
 		unsigned which = 0, silent = 0;
@@ -324,8 +340,22 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 					say("thermal: group %u: %s C: held back %u of %u\n", d, tenths_text(own, degrees, sizeof(degrees)), s, most);
 				}
 				group_step[d] = s;
+				if (phone_trip[d] != 0 && looks % 10 == 0) {
+					const struct th_policy by_phone = { phone_trip[d], phone_trip[d] - 30,
+						TH_THRESHOLD_MOST };
+
+					s = th_next_step(phone_step[d], most, phone_warmth, &by_phone);
+					if (s != phone_step[d]) {
+						char degrees[16];
+
+						say("thermal: group %u: the phone %s C: held back %u of %u\n", d, tenths_text(phone_warmth, degrees, sizeof(degrees)),
+						    s, most);
+					}
+					phone_step[d] = s;
+				}
+				held[d] = MAX(group_step[d], phone_step[d]);
 			}
-			apply(step, group_step);
+			apply(step, held);
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
@@ -424,6 +454,12 @@ hakios_thermal_init(void)
 	}
 	policy.trip = this_board->thermal.trip != 0 ? this_board->thermal.trip : 700;
 	policy.clear = this_board->thermal.clear != 0 ? this_board->thermal.clear : 620;
+	for (unsigned d = 0; d < TH_DOMAINS; d++) {
+		phone_trip[d] = this_board->thermal.phone_trip[d];
+		if (phone_trip[d] != 0 && PE_parse_boot_argn("th_phone_trip", &value, sizeof(value)) && value >= 100 && value <= 700) {
+			phone_trip[d] = value;
+		}
+	}
 	if (PE_parse_boot_argn("th_trip", &value, sizeof(value))) {
 		policy.trip = value;
 	}

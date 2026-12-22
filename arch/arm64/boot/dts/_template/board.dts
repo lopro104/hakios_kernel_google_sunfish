@@ -52,6 +52,7 @@
 		//                              // group of the SoC file's cpufreq { } domain-cores
 		// cpu-sensors = <0x7e 0x1e00>; // optional: each group's own sensors, a mask each (bit N: sensor N % 16 of
 		//                              // controller N / 16); without it every group follows the hottest of all
+		// phone-trip = <500 450>; // optional: each group held back from, by the phone's own warmth (hakios_thermal_phone())
 		// trip = <700>; clear = <620>; // optional: held back from, given back at (tenths of a degree)
 	// };
 

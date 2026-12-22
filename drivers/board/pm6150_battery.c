@@ -19,8 +19,8 @@
  * The curve is the profile's pc-temp-v1 table, which Android's gauge uses while CHARGING (qg-battery-profile.c); its
  * discharge table (v2) is 15-35 mV lower, so while discharging this reads a few percent low, never high.
  *
- * THE TEMPERATURE IS NOT MEASURED: 25 C always. The thermistor needs a conversion of the ADC, that is writes to the PMIC
- * (sweet_spmi.c of ios-sunfish did them; not brought here).
+ * The battery's temperature and the phone's (quiet_therm, by which Android judges how warm the phone is to the hand) are
+ * conversions of the PM6150's ADC5, each reading: see adc_temperature(). sysctl kern.hakios.quiet_therm_tenths: the second.
  *
  * Where the numbers come from: iokit/Kernel/arm/SweetBattery.cpp of ios-sunfish, which ran on this phone (2026-10-25).
  * Status: RUN ON THE PHONE (2026-11-05, iOS 16.5, on USB, full): 4439 mV, 0 mA, charger state 5, 25 reads, 0 failed, and iOS
@@ -34,6 +34,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>        /* hakios_battery_report(), hakios_spmi_lock() */
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "board.h"
@@ -178,7 +179,7 @@ read16(unsigned address, uint16_t *value)
  * T seconds after boot the charger is told to take nothing from USB (USBIN_SUSPEND, bit 0 of USBIN_CMD_IL 0x1340, as
  * Linux's qcom smb5 driver does it): the phone then runs from its battery, and the gauge's current is what the phone
  * draws. Logged every second for N s (default 60, at most 120), then the bit is cleared again -- always; and at the
- * driver's start it is cleared if a run before left it set. THE ONE WRITE THIS DRIVER MAKES, only with bat_measure.
+ * driver's start it is cleared if a run before left it set. The only write to the charger, only with bat_measure.
  */
 #define ARB_CHNLS_PA    0x0c600000UL    /* writes: 0x10000 per channel */
 #define USBIN_CMD_IL    0x1340u
@@ -188,22 +189,30 @@ static uint32_t measure_at, measure_for = 60;
 static bool measure_done;
 
 static bool
-write8(unsigned address, uint8_t value)
+write_once(unsigned address, uint8_t value, uint32_t *said)
 {
+	static unsigned last_channel = NO_CHANNEL;      /* (mapped once: the blocks written to are two) */
+	static vm_offset_t last_mapped;
 	unsigned channel = channel_of(address >> 8);
 	vm_offset_t ch;
 	uint64_t start, interval;
 	uint32_t status;
-	uint8_t back = 0xff;
+
+	*said = 0;
 
 	if (channel == NO_CHANNEL || (rd(arb_cfg + 0x700u + 4u * channel) & 7u) != 0) {
 		hakios_say("pm6150_battery: %#x: no channel this system may write through\n", address);
 		return false;
 	}
-	ch = ml_io_map(ARB_CHNLS_PA + 0x10000UL * channel, 0x1000);
-	if (ch == 0) {
-		return false;
+	if (channel != last_channel) {
+		ch = ml_io_map(ARB_CHNLS_PA + 0x10000UL * channel, 0x1000);
+		if (ch == 0) {
+			return false;
+		}
+		last_mapped = ch;
+		last_channel = channel;
 	}
+	ch = last_mapped;
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	start = mach_absolute_time();
 	hakios_spmi_lock();
@@ -214,11 +223,123 @@ write8(unsigned address, uint8_t value)
 		status = rd(ch + OBS_STATUS);
 	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
 	hakios_spmi_unlock();
-	if (!(status & STATUS_DONE) || (status & STATUS_BAD) || !read8(address, &back) || back != value) {
+	*said = status;
+	return (status & STATUS_DONE) && !(status & STATUS_BAD);
+}
+
+static bool
+write8(unsigned address, uint8_t value)
+{
+	uint32_t status;
+	uint8_t back = 0xff;
+
+	if (!write_once(address, value, &status) || !read8(address, &back) || back != value) {
 		hakios_say("pm6150_battery: %#x <- %#x failed (status %#x, reads %#x)\n", address, value, status, back);
 		return false;
 	}
 	return true;
+}
+
+/*
+ * ---- the thermistors ----
+ * One conversion of the PM6150's ADC5 (0x3100), as Linux's qcom-spmi-adc5.c does it: 0x42 to 0x46 (decimation 840 and
+ * ratiometric, one sample, the channel, 200 us for the input to settle, enabled), the request at 0x47, the end of it in
+ * STATUS1, the code at 0x50. The code over the 1.875 V reference (full scale 0x70e4), then the table of the 100k thermistor
+ * behind a 100k pull-up (qcom-vadc-common.c adcmap_100k_104ef_104fb_1875_vref). The channels are the phone's own device
+ * tree's: bat_therm 0x4a, quiet_therm 0x50. sweet_spmi.c of ios-sunfish did the battery's on this phone.
+ */
+#define ADC5_STATUS1            0x3108u
+#define ADC5_DIG_PARAM          0x3142u
+#define ADC5_CONV_REQ           0x3147u
+#define ADC5_DATA0              0x3150u
+#define ADC5_BAT_THERM          0x4au
+#define ADC5_QUIET_THERM        0x50u
+#define NO_TEMPERATURE          (-27300)
+
+static const struct { short mv, c; } ntc_100k[] = {
+	{1831, -40}, {1814, -35}, {1791, -30}, {1761, -25}, {1723, -20}, {1675, -15}, {1616, -10}, {1545, -5}, {1463, 0},
+	{1370, 5}, {1268, 10}, {1160, 15}, {1049, 20}, {937, 25}, {828, 30}, {726, 35}, {630, 40}, {544, 45}, {467, 50},
+	{399, 55}, {340, 60}, {290, 65}, {247, 70}, {209, 75}, {179, 80}, {153, 85}, {130, 90}, {112, 95}, {96, 100},
+	{82, 105}, {71, 110}, {62, 115}, {53, 120}, {46, 125},
+};
+
+/* hundredths of a degree, or NO_TEMPERATURE: off the table is a thermistor open or shorted */
+static int
+ntc_hundredths(unsigned code)
+{
+	const unsigned n = sizeof(ntc_100k) / sizeof(ntc_100k[0]);
+	const int mv = code > 0x7fff ? 0 : (int)(code * 1875u / 0x70e4u);
+	unsigned i = 0;
+
+	while (i < n && ntc_100k[i].mv > mv) {
+		i++;
+	}
+	if (i == 0 || i == n) {
+		return NO_TEMPERATURE;
+	}
+	return ntc_100k[i - 1].c * 100 + 500 * (ntc_100k[i - 1].mv - mv) / (ntc_100k[i - 1].mv - ntc_100k[i].mv);
+}
+
+static int
+adc_temperature(uint8_t channel)
+{
+	uint8_t reg[5], status = 0;
+	uint16_t code;
+	uint32_t said;
+
+	for (unsigned r = 0; r < 5; r++) {
+		if (!read8(ADC5_DIG_PARAM + r, &reg[r])) {
+			return NO_TEMPERATURE;
+		}
+	}
+	reg[0] = (uint8_t)((reg[0] & ~0x7cu) | 1u << 4 | 2u << 2);
+	reg[1] = (uint8_t)(reg[1] & ~0x07u);
+	reg[2] = channel;
+	reg[3] = (uint8_t)((reg[3] & ~0x0fu) | 2u);
+	reg[4] = (uint8_t)(reg[4] | 0x80u);
+	for (unsigned r = 0; r < 5; r++) {
+		if (!write_once(ADC5_DIG_PARAM + r, reg[r], &said)) {
+			return NO_TEMPERATURE;
+		}
+	}
+	if (!write_once(ADC5_CONV_REQ, 0x80u, &said)) {
+		return NO_TEMPERATURE;
+	}
+	for (unsigned t = 0; t < 100 && (status & 3u) != 1u; t++) {
+		delay(100);
+		if (!read8(ADC5_STATUS1, &status)) {
+			return NO_TEMPERATURE;
+		}
+	}
+	/* (done, no request left, no fault) */
+	return (status & 0x83u) == 1u && read16(ADC5_DATA0, &code) ? ntc_hundredths(code) : NO_TEMPERATURE;
+}
+
+extern void hakios_thermal_phone(int32_t tenths);
+
+static int quiet_tenths = NO_TEMPERATURE / 10;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, quiet_therm_tenths, CTLFLAG_RD | CTLFLAG_LOCKED, &quiet_tenths, 0,
+    "the phone's own temperature (quiet_therm), tenths of a degree; -2730: not known");
+
+/* the last one read, for up to a minute of failed readings; then not known */
+static int
+temperature_kept(uint8_t channel, int *kept, unsigned *missed)
+{
+	int now = adc_temperature(channel);
+
+	/* (the first conversion after the ADC was enabled gave nothing, 12-22) */
+	for (unsigned again = 0; again < 2 && now == NO_TEMPERATURE; again++) {
+		now = adc_temperature(channel);
+	}
+
+	if (now != NO_TEMPERATURE) {
+		*kept = now;
+		*missed = 0;
+	} else if (++*missed > 60 / PERIOD_SECONDS) {
+		*kept = NO_TEMPERATURE;
+	}
+	return *kept;
 }
 
 static bool
@@ -554,7 +675,14 @@ poll_once(void)
 	b.percent_hundredths = (int32_t)percent * 100;
 	b.voltage_uv = (int32_t)mv * 1000;
 	b.current_ua = ma * 1000;
-	b.temperature_hundredths = 2500;        /* not measured: see above */
+	{
+		static int battery = NO_TEMPERATURE, quiet = NO_TEMPERATURE;
+		static unsigned battery_missed, quiet_missed;
+
+		b.temperature_hundredths = temperature_kept(ADC5_BAT_THERM, &battery, &battery_missed);
+		quiet_tenths = temperature_kept(ADC5_QUIET_THERM, &quiet, &quiet_missed) / 10;
+		hakios_thermal_phone(MAX(quiet_tenths, b.temperature_hundredths / 10));
+	}
 	b.present = 1;
 	b.external = external;
 	b.status = full ? 4 : charging ? 1 : external ? 3 : 2;  /* POWER_SUPPLY_STATUS_* */
@@ -562,9 +690,10 @@ poll_once(void)
 	b.design_uah = CAPACITY_MAH * 1000;
 	hakios_battery_report(&b);
 	if (polls % 6 == 1) {
-		hakios_say("pm6150_battery: about %u%%, %u mV, %d mA%s, port %s, charger state %u, %s (%u reads, %u failed)\n",
+		hakios_say("pm6150_battery: about %u%%, %u mV, %d mA%s, port %s, charger state %u, %s, battery %d C, phone %d C (%u reads, %u failed)\n",
 		    percent, mv, ma, current_valid ? "" : " (no current reading)", external ? "in use" : "free", state,
 		    full ? "full" : charging ? "charging" : external ? "on the port, not charging" : "discharging",
+		    b.temperature_hundredths / 100, quiet_tenths / 10,
 		    polls, failures);
 	}
 }
@@ -594,7 +723,7 @@ poll_run(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			    arb_channels);
 			return;
 		}
-		hakios_say("pm6150_battery: reading the PM6150 every %d s, read only; the temperature is not measured\n", PERIOD_SECONDS);
+		hakios_say("pm6150_battery: reading the PM6150 every %d s\n", PERIOD_SECONDS);
 		/* a run before this one may have stopped while measuring: USB input back on */
 		uint8_t cmd;
 
