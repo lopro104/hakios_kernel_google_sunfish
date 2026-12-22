@@ -37,10 +37,27 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/pexpert.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 
 extern "C" void HakiosWLANStart(const char * interface, const uint8_t * address);
+extern "C" void sm7150_wlan_sleep(bool asleep);
+extern "C" uint32_t hakios_sleep_save;          /* boot-arg sleep_save (osfmk/arm64/psci_smp.c) */
+
+/* The power manager's notice to drivers: before the system sleeps, and once it is awake. */
+static IOReturn
+hakios_wlan_power(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+	if ((hakios_sleep_save & 1) && type == kIOMessageSystemWillSleep) {
+		sm7150_wlan_sleep(true);
+	} else if ((hakios_sleep_save & 1) && type == kIOMessageSystemHasPoweredOn) {
+		sm7150_wlan_sleep(false);
+	}
+	return kIOReturnSuccess;        /* (nothing to wait for) */
+}
 
 class IONetworkController : public IOService
 {
@@ -185,4 +202,7 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 		wlan->release();
 	}
 	controller->release();
+	if (registerPrioritySleepWakeInterest(hakios_wlan_power, NULL) == NULL) {
+		IOLog("HakiosWLAN: no notice of the system's sleep: the radio stays as it is\n");
+	}
 }

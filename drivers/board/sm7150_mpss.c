@@ -7615,6 +7615,19 @@ jn_ps_request(uint32_t r)
 	}
 }
 
+/*
+ * The system goes to sleep, or is awake again (drivers/iokit/BoardWLAN.cpp, from the power manager's notice): the
+ * station's power save on for the sleep on 5 GHz too, where it is off awake because the AP goes on sending (see where
+ * the join turns it on). Asleep nobody reads what the AP sends anyway, and the radio awake cost 100 mA (2026-12-23).
+ */
+void
+sm7150_wlan_sleep(bool asleep)
+{
+	g_ps_req = asleep || g_wifi_ps > 1 || (g_wifi_ps == 1 && jn.mhz < 4900) ? 1 : 0;
+	g_ps_req_set = true;
+	sm7150_mpss_wake();
+}
+
 /* kern.sweet_wlan_kick=1: behave as if the AP had kicked us (tests the rejoin path) */
 static int
 sysctl_wlan_kick SYSCTL_HANDLER_ARGS

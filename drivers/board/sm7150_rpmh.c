@@ -520,6 +520,34 @@ out:
 #define BCM_ACV_APPS    8u
 
 static int ddr_voted;           /* the last memory vote sent (kern.hakios.ddr_vote) */
+extern void (*hakios_sleep_memory)(bool asleep);        /* osfmk/arm64/psci_smp.c */
+#define DDR_VOTE_ASLEEP 100u    /* what the modem, the storage's core and the sleeping processor ran on (2026-12-23) */
+
+/*
+ * For the system's sleep, by its last processor with interrupts off: the vote down to DDR_VOTE_ASLEEP, and after it back
+ * to what it was. A thread stopped inside RPMh keeps rh_lock: then neither is sent, nothing was lowered.
+ */
+static void
+ddr_vote_sleep(bool asleep)
+{
+	static int before;
+
+	if (asleep) {
+		int was = ddr_voted;
+
+		before = was > (int)DDR_VOTE_ASLEEP && hakios_rpmh_ddr_vote(DDR_VOTE_ASLEEP, true) == 0 ? was : 0;
+	} else if (before != 0) {
+		int error = EIO;
+
+		for (int tries = 0; tries < 5 && error != 0; tries++) {
+			error = hakios_rpmh_ddr_vote((uint32_t)before, true);
+		}
+		if (error != 0) {
+			printf("rpmh: the memory's vote did not come back after the sleep: %d\n", error);
+		}
+		before = 0;
+	}
+}
 
 /*
  * The memory bandwidth vote: `vote` (1..16383, in the BCMs' own units; 16383 the most) as average and
@@ -568,6 +596,7 @@ hakios_rpmh_ddr_vote(uint32_t vote, bool send)
 	}
 	if (!error && send) {
 		ddr_voted = (int)vote;
+		hakios_sleep_memory = ddr_vote_sleep;
 		const uint32_t addresses[3] = {mc0, sh0, acv};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS)};
 		error = rh_send(addresses, values, 3, "DDR bandwidth");

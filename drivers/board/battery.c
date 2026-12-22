@@ -57,7 +57,7 @@ static uint64_t battery_updates, battery_failures;
 SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values HakiOS' drivers keep");
 /* the system's sleep (osfmk/arm64/psci_smp.c): what it was like; whether it is allowed (iokit/Kernel/IOPMrootDomain.cpp) */
 extern int hakios_sleep_say(char *out, size_t size);
-extern uint32_t hakios_sleep_wake_after, gSleepDisabledFlag;
+extern uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag;
 
 static int
 sysctl_sleep SYSCTL_HANDLER_ARGS
@@ -72,6 +72,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
     "the system's sleeps: how many, how long, what ended them and the battery's current meanwhile");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_disabled, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepDisabledFlag, 0,
     "0: the system may sleep with its screen off (as boot-arg syssleep=1)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_save, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_sleep_save, 0,
+    "what is turned down for a sleep: 1 the Wi-Fi radio, 2 the memory (boot-arg sleep_save)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_wake_after, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_sleep_wake_after, 0,
     "for tests: awake again after so many seconds asleep, 0: not");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
