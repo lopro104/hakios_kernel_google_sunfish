@@ -12,7 +12,7 @@
  *                  board has none, hid_orientation.h) called a NULL there: coremotion_fix.h. Boot-arg prox_hid=0: not made.
  *
  * For a board whose samples come from userland (hw.sensors.fed 1: the Pixel 4a's audio DSP, read by hakios-sensors):
- * the samples are read from /dev/hakios-motion as they come, and what each service is asked for goes back through it
+ * the samples are read from /dev/hakios-motion as they come (hid_gyro.h's motion_ring_thread), and what each service is asked for goes back through it
  * (motion_want_tell), so the DSP runs them only while somebody wants them. The usages and events are those of
  * IOHIDFamily's published headers, as the 16.5 port of this phone used them (Yofuness/ios-sunfish).
  *
@@ -23,12 +23,6 @@
 
 #define HID_USAGE_PRESSURE              0x31
 
-/* hakios-sensors' sample (sensors/motion.h) */
-struct environment_sample {
-	uint32_t type, flags;
-	uint64_t time;                  /* mach time */
-	float v[4];
-};
 #define ENVIRONMENT_COMPASS             21
 #define ENVIRONMENT_PRESSURE            31
 #define ENVIRONMENT_PROXIMITY           14
@@ -68,9 +62,9 @@ environment_take(struct motion_feed *f, uint64_t time_us, long long asked)
 }
 
 static void
-environment_send(struct environment_service *s, const struct environment_sample *m)
+environment_send(struct environment_service *s, const struct motion_ring_sample *m)
 {
-	uint64_t now = mach_absolute_time(), time = m->time <= now ? m->time : now;
+	uint64_t now = mach_absolute_time(), time = m->ts_mach <= now ? m->ts_mach : now;
 	IOHIDEventRef event;
 
 	if (!environment_take(&s->feed, micros(time), s->kept->report_interval)) {
@@ -147,17 +141,33 @@ environment_want_thread(__unused void *unused)
 	return NULL;
 }
 
+/* One sample read by hid_gyro.h's motion_ring_thread, to its service. */
+static void
+environment_sample_take(const struct motion_ring_sample *m)
+{
+	for (int i = 0; i < ENVIRONMENT_SERVICES; i++) {
+		if (environment[i].type != m->type || environment[i].service == NULL) {
+			continue;
+		}
+		if (m->type == ENVIRONMENT_PROXIMITY) {
+			proximity_send(&environment[i], m->v[0] != 0, false);
+		} else {
+			environment_send(&environment[i], m);
+		}
+	}
+}
+
+/* Makes the services. */
 static void *
 environment_thread(void *client)
 {
-	unsigned char b[104];
 	const void *key = CFSTR("Placement"), *top = number(1);       /* the proximity's: at the top of the display */
 	CFDictionaryRef placement = CFDictionaryCreate(NULL, &key, &top, 1, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
 	pthread_t thread;
-	int fd, waited = 0;
+	int waited = 0;
 
 	pthread_setname_np("hakios environment");
 	while (orientation_kernel_number("hw.sensors.hid") != 1 || orientation_kernel_number("hw.sensors.fed") != 1) {
@@ -167,10 +177,8 @@ environment_thread(void *client)
 		sleep(1);
 	}
 	pressure_event_create = (pressure_event_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateAtmosphericPressureEvent");
-	if (pressure_event_create == NULL ||
-	    (fd = open(MOTION_WANT_DEVICE, O_RDONLY | O_CLOEXEC)) < 0) {
-		say("hakios: compass and barometer: this Darwin's IOKit cannot make the barometer's events, or no %s: no services\n",
-		    MOTION_WANT_DEVICE);
+	if (pressure_event_create == NULL) {
+		say("hakios: compass and barometer: this Darwin's IOKit cannot make the barometer's events: no services\n");
 		return NULL;
 	}
 	(void)sysctlbyname("kern.bootargs", arguments, &size, NULL, 0);
@@ -198,30 +206,8 @@ environment_thread(void *client)
 	if (pthread_create(&thread, NULL, environment_want_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}
-	for (;;) {
-		struct environment_sample m;
-		ssize_t n = read(fd, b, sizeof(b));     /* (waits up to a second for one) */
-
-		if (n < 0 && errno != EAGAIN && errno != EINTR) {
-			say("hakios: compass and barometer: %s: %s: over\n", MOTION_WANT_DEVICE, strerror(errno));
-			close(fd);
-			return NULL;
-		}
-		if (n != (ssize_t)sizeof(m)) {
-			continue;
-		}
-		memcpy(&m, b, sizeof(m));
-		for (int i = 0; i < ENVIRONMENT_SERVICES; i++) {
-			if (environment[i].type != m.type || environment[i].service == NULL) {
-				continue;
-			}
-			if (m.type == ENVIRONMENT_PROXIMITY) {
-				proximity_send(&environment[i], m.v[0] != 0, false);
-			} else {
-				environment_send(&environment[i], &m);
-			}
-		}
-	}
+	motion_ring_other = environment_sample_take;
+	return NULL;
 }
 
 /* From the input thread, beside gyro_start(). */

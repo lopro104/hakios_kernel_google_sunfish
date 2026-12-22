@@ -7,14 +7,14 @@
  * says 1 while the samples carry them. On an iPhone the rates come from the motion processor as events of a HID service
  * of its own, beside its accelerometer's: Apple's usage page 0xff00, usage 0x09 (gyroscope), built in. locationd's
  * gyroscope client opens that service, tells it how often it wants rates ("ReportInterval", microseconds, as the
- * accelerometer's) and takes from it events of type 20 (gyroscope) whose x, y and z are radians per second.
+ * accelerometer's) and takes from it events of type 20 (gyroscope) whose x, y and z are degrees per second.
  *
  * So backboardd's library (src/inject26.c; src/inject.c on the main Darwin 26/27 image) makes that service as a third
  * one beside the orientation's and the accelerometer's (hid_orientation.h, hid_motion.h) and sends each sample's rates
  * through it:
  *
- *   the event      of type 20, made by IOHIDEventCreateGyroEvent, x y z in radians per second (the milli-rad/s over
- *                  1000) on the axes the kernel already gives them on, Darwin's motion APIs' own: +x right, +y up,
+ *   the event      of type 20, made by IOHIDEventCreateGyroEvent, x y z in degrees per second (GYRO_DEGREES, from the
+ *                  milli-rad/s) on the axes the kernel already gives them on, Darwin's motion APIs' own: +x right, +y up,
  *                  +z out of the screen, a turn counter-clockwise about an axis, seen from its + end, positive (the
  *                  right-hand rule: a phone flat on a table, turned to the left, reads +z). Its motion type left at 0,
  *                  a plain sample. Built in.
@@ -25,9 +25,11 @@
  *                  rates is not sent: there is nothing in it to send.
  *
  * The numbers -- the usage and the event -- are those the OnePlus Nord 2 port of iOS read out of locationd of iOS 16.7;
- * the unit and the axes are what that port gave its sensor hub's gyroscope to iOS in: radians per second, on Android's
- * axes and with Android's signs, which for a rate are Darwin's (only the accelerometer's sign differs between the
- * two). That Darwin 26 and 27 read the same is not yet seen on ours.
+ * the axes are what that port gave its sensor hub's gyroscope to iOS in: Android's, with Android's signs, which for a
+ * rate are Darwin's (only the accelerometer's sign differs between the two). The unit is not: that port sent radians, and
+ * so did we until 12-22. iOS 27.3's CoreMotion gave an app CMGyroData 1/57 of the turn that the compass's field and
+ * gravity made on the same phone (fit over a minute of turning by hand: factor 53 to 58, axes the same): it takes the
+ * event for degrees. The fusion then all but ignored the gyroscope, and the Compass's dial crept after the magnetometer.
  * After the idea of the OnePlus Nord 2 port's piece 0760 (frxncyyy/ios-denniz); nothing of its code is here.
  *
  * The service is made only once the kernel says it follows the sensor for Darwin, gives the samples to the motion
@@ -80,11 +82,14 @@ gyro_kernel_sample(struct gyro_sample *s)
 	return true;
 }
 
+#define GYRO_DEGREES(mrad)      ((mrad) * (180.0 / 3.14159265358979323846 / 1000.0))    /* degrees per second */
+
 /* A sample's rates sent through SERVICE as a gyroscope event, dated when they were read. False: no event could be made. */
 static bool
 gyro_send(IOHIDServiceClientRef service, const struct gyro_sample *s)
 {
-	IOHIDEventRef event = gyro_event_create(NULL, s->time, s->mrad[0] / 1000.0, s->mrad[1] / 1000.0, s->mrad[2] / 1000.0, 0);
+	IOHIDEventRef event = gyro_event_create(NULL, s->time, GYRO_DEGREES(s->mrad[0]), GYRO_DEGREES(s->mrad[1]),
+	    GYRO_DEGREES(s->mrad[2]), 0);
 
 	if (event == NULL) {
 		return false;
@@ -159,6 +164,7 @@ gyro_thread(void *client)
 	if (service == NULL) {
 		return NULL;
 	}
+	motion_route_set(MOTION_WANT_GYRO, service, kept);
 	motion_want_tell(MOTION_WANT_GYRO, kept->report_interval);
 	while (gyro_for_darwin() || (motion_for_darwin() && orientation_kernel_number("hw.sensors.fed") == 1)) {
 		long long asked = kept->report_interval;
@@ -171,7 +177,7 @@ gyro_thread(void *client)
 			    "one at least that long after the last");
 			said = asked;
 		}
-		if (motion_interval(asked) != 0 && gyro_kernel_sample(&sample) &&
+		if (!motion_ring_on && motion_interval(asked) != 0 && gyro_kernel_sample(&sample) &&
 		    motion_feed_take(&feed, sample.number, sample.time * base.numer / base.denom / 1000, asked)) {
 			if (gyro_send(service, &sample)) {
 				if (sent++ == 0) {
@@ -189,6 +195,159 @@ gyro_thread(void *client)
 	return NULL;
 }
 
+/* ---- every sample, from a board fed from userland ---------------------------------------------------- */
+
+/* hakios-sensors' sample (sensors/motion.h): Android's frame and units, the DSP's time (its QTimer: mach time here) */
+struct motion_ring_sample {
+	uint32_t type, flags;
+	uint64_t ts_mach;
+	float v[4];
+};
+#define MOTION_RING_ACCEL       13      /* m/s^2, +g on z face up */
+#define MOTION_RING_GYRO        20      /* rad/s */
+
+/* What takes the other samples, once its services are made (hid_environment.h: one reader for all of them) */
+static void (*volatile motion_ring_other)(const struct motion_ring_sample *m);
+
+/*
+ * Whether a sample at TIME_US goes to a service last asked ASKED: none while nothing is wanted, every one while
+ * nobody has said, else not one sooner than three quarters of the interval after the last sent (the source is
+ * already paced to the fastest client: this only thins it for a slower one).
+ */
+static inline bool
+motion_ring_take(struct motion_feed *f, uint64_t time_us, long long asked)
+{
+	long long interval = motion_interval(asked);
+
+	if (interval == 0) {
+		return false;
+	}
+	if (interval > 0 && f->sent && time_us - f->sent_us < (uint64_t)(interval * 3 / 4)) {
+		return false;
+	}
+	f->sent = true;
+	f->sent_us = time_us;
+	return true;
+}
+
+/*
+ * A sample's time is the DSP's, made mach time by hakios-sensors (sensors/sns_run.c qtimer_to_mach; before that it was
+ * a fifth of the uptime behind, and CoreMotion dropped every event). Any start the two clocks do not share is taken
+ * out here as well: each time is moved by the smallest difference seen between when a sample was read and its own
+ * time, so the DSP's spacing is kept and no event is stamped later than it was read.
+ */
+static uint64_t
+motion_ring_time(uint64_t ts_mach, uint64_t now)
+{
+	static bool have;
+	static int64_t offset;
+	int64_t d = (int64_t)(now - ts_mach);
+
+	if (!have || d < offset) {
+		offset = d;
+		have = true;
+	}
+	return ts_mach + (uint64_t)offset;
+}
+
+/* One sample read from the device to its service, converted as the kernel's feed is (sensors/sns_run.c feed_kernel). */
+static void
+motion_ring_route(const struct motion_ring_sample *m, const mach_timebase_info_data_t *base)
+{
+	int index = m->type == MOTION_RING_ACCEL ? MOTION_WANT_ACCEL : m->type == MOTION_RING_GYRO ? MOTION_WANT_GYRO : -1;
+	struct motion_route *r = index < 0 ? NULL : &motion_routes[index];
+	IOHIDServiceClientRef service = r == NULL ? NULL : __atomic_load_n(&r->service, __ATOMIC_ACQUIRE);
+
+	if (service == NULL ||
+	    !motion_ring_take(&r->feed, m->ts_mach * base->numer / base->denom / 1000, r->kept->report_interval)) {
+		return;
+	}
+	if (index == MOTION_WANT_ACCEL) {
+		struct motion_sample a = { .number = 1, .time = m->ts_mach };
+
+		for (int i = 0; i < 3; i++) {
+			a.mg[i] = (int)(-m->v[i] * 1000.0f / 9.80665f);
+		}
+		(void)motion_send(service, &a);
+	} else {
+		struct gyro_sample g = { .number = 1, .time = m->ts_mach };
+
+		for (int i = 0; i < 3; i++) {
+			g.mrad[i] = (int)(m->v[i] * 1000.0f);
+		}
+		(void)gyro_send(service, &g);
+	}
+}
+
+/*
+ * The reader: on a board fed from userland (hw.sensors.fed 1, once hakios-sensors has started), the device's samples
+ * as they come -- a read waits up to a second for one -- to the accelerometer's and gyroscope's services. What came
+ * before it started is dropped first; reports of another length (SNS_DEVMOTION's) are not ours.
+ */
+static void *
+motion_ring_thread(void *unused)
+{
+	static mach_timebase_info_data_t base;
+	unsigned char b[104];
+	int fd, flags, waited = 0, said_offset = 0;
+	uint64_t first_now = 0;
+
+	(void)unused;
+	pthread_setname_np("hakios motion ring");
+	mach_timebase_info(&base);
+	while (orientation_kernel_number("hw.sensors.fed") != 1) {
+		if (++waited > 600) {
+			return NULL;            /* (a board whose samples the kernel reads itself: the threads look, as ever) */
+		}
+		sleep(1);
+	}
+	fd = open(MOTION_WANT_DEVICE, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		say("hakios: motion: %s: %s: the samples are looked at every %d ms\n", MOTION_WANT_DEVICE, strerror(errno),
+		    MOTION_LOOK_MS);
+		return NULL;
+	}
+	while (read(fd, b, sizeof(b)) > 0) {
+		;                       /* (what nobody was reading) */
+	}
+	flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+		say("hakios: motion: %s: no blocking reads (%s): the samples are looked at every %d ms\n", MOTION_WANT_DEVICE,
+		    strerror(errno), MOTION_LOOK_MS);
+		close(fd);
+		return NULL;
+	}
+	motion_ring_on = true;
+	say("hakios: motion: every sample from %s, as it comes\n", MOTION_WANT_DEVICE);
+	for (;;) {
+		ssize_t n = read(fd, b, sizeof(b));
+		struct motion_ring_sample m;
+
+		if (n == (ssize_t)sizeof(m)) {
+			memcpy(&m, b, sizeof(m));
+			if (m.type == MOTION_RING_ACCEL || m.type == MOTION_RING_GYRO) {
+				uint64_t now = mach_absolute_time(), dsp = m.ts_mach;
+
+				m.ts_mach = motion_ring_time(dsp, now);
+				if (said_offset < 2 && (said_offset == 0 || now - first_now > 10ULL * 1000000000ULL * base.denom /
+				    base.numer)) {
+					say("hakios: motion: %s: the DSP's time %lld us behind, a sample %lld us late\n",
+					    said_offset == 0 ? "first sample" : "after 10 s", (long long)(m.ts_mach - dsp) *
+					    (long long)base.numer / base.denom / 1000, (long long)(now - m.ts_mach) *
+					    (long long)base.numer / base.denom / 1000);
+					first_now = said_offset++ == 0 ? now : first_now;
+				}
+				motion_ring_route(&m, &base);
+			} else if (motion_ring_other != NULL) {
+				motion_ring_other(&m);
+			}
+		} else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+			sleep(1);
+		}
+	}
+	return NULL;
+}
+
 /* From the input thread, beside motion_start(): the gyroscope's thread, if this kernel can say anything to it. */
 static void
 gyro_start(IOHIDEventSystemClientRef client)
@@ -199,6 +358,9 @@ gyro_start(IOHIDEventSystemClientRef client)
 		return;                 /* (a kernel without the motion sensor's driver, or from before it said this) */
 	}
 	if (pthread_create(&thread, NULL, gyro_thread, (void *)client) == 0) {
+		pthread_detach(thread);
+	}
+	if (pthread_create(&thread, NULL, motion_ring_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}
 }

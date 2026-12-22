@@ -117,6 +117,32 @@ struct motion_want {
 #define MOTION_WANT_ACCEL       0       /* the indices of sensors/motion.h */
 #define MOTION_WANT_GYRO        1
 
+/*
+ * On such a board every sample comes through the same device as well, each at its own rate and with its own time
+ * (hakios-sensors writes them; hid_gyro.h's motion_ring_thread reads them): the services then send what it reads
+ * instead of looking at the kernel's latest sample every MOTION_LOOK_MS, which kept CoreMotion's fusion to some 9
+ * accelerometer and 4 gyroscope samples a second (seen 12-22: device motion 6 times a second, gravity 8 s behind the
+ * phone, the Compass's dial standing still and jumping). Each service's thread says where its samples go (motion_routes);
+ * the shortest interval said to the source is then MOTION_RING_MIN_US: CoreMotion's fusion asks 200 rates a second of
+ * the gyroscope, also for the home screen's wallpaper, and each sample costs an event to every client; the times are
+ * the samples' own, so 100 do.
+ */
+#define MOTION_RING_MIN_US      10000
+struct motion_route {
+	IOHIDServiceClientRef volatile service;        /* set once made, after kept */
+	struct service *volatile kept;
+	struct motion_feed feed;                        /* (the reader's own) */
+};
+static struct motion_route motion_routes[2];    /* MOTION_WANT_ACCEL, MOTION_WANT_GYRO */
+static volatile bool motion_ring_on;            /* the reader has the device: the threads look no more */
+
+static void
+motion_route_set(int index, IOHIDServiceClientRef service, struct service *kept)
+{
+	motion_routes[index].kept = kept;
+	__atomic_store_n(&motion_routes[index].service, service, __ATOMIC_RELEASE);
+}
+
 static struct motion_want motion_wanted = { .version = 1 };
 static int motion_want_fd = -2;         /* -2: not opened yet, -1: no such device */
 static pthread_mutex_t motion_want_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -136,8 +162,10 @@ motion_want_tell(int index, long long asked)
 	if (motion_want_fd >= 0) {
 		motion_wanted.present |= 1u << index;
 		motion_wanted.interval_set[index] = interval >= 0;
+		long long floor_us = orientation_kernel_number("hw.sensors.fed") == 1 ? MOTION_RING_MIN_US : MOTION_LOOK_MS * 1000;
+
 		motion_wanted.interval_us[index] = interval <= 0 ? 0 :
-		    interval < MOTION_LOOK_MS * 1000 ? MOTION_LOOK_MS * 1000 : (uint32_t)(interval > 10000000 ? 10000000 : interval);
+		    interval < floor_us ? (uint32_t)floor_us : (uint32_t)(interval > 10000000 ? 10000000 : interval);
 		motion_wanted.clients[index] = interval > 0;
 		if (ioctl(motion_want_fd, MOTION_SET_WANT, &motion_wanted) != 0) {
 			say("hakios: motion: %s: %s: the source is not told what is asked\n", MOTION_WANT_DEVICE, strerror(errno));
@@ -252,6 +280,7 @@ motion_thread(void *client)
 	if (service == NULL) {
 		return NULL;
 	}
+	motion_route_set(MOTION_WANT_ACCEL, service, kept);
 	motion_service_there = true;
 	motion_want_tell(MOTION_WANT_ACCEL, kept->report_interval);
 	while (motion_for_darwin()) {
@@ -265,7 +294,7 @@ motion_thread(void *client)
 			    "one at least that long after the last");
 			said = asked;
 		}
-		if (motion_interval(asked) != 0 && motion_kernel_sample(&sample) &&
+		if (!motion_ring_on && motion_interval(asked) != 0 && motion_kernel_sample(&sample) &&
 		    motion_feed_take(&feed, sample.number, sample.time * base.numer / base.denom / 1000, asked)) {
 			if (motion_send(service, &sample)) {
 				if (sent++ == 0) {

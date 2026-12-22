@@ -1062,7 +1062,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
  *     turns with: event 10 (device orientation) with usage 0x64 + n (1 portrait, 2 upside down, 3 landscape left,
  *     4 landscape right, 5 face up, 6 face down), and under it a vendor event {0xff15, 2} holding the time as 8
  *     bytes, which locationd takes as the sample's time (without it every event is "stale" to it);
- *   - the raw sensors, {0xff00, 3} accelerometer (event 13, g), {0xff00, 9} gyroscope (20, rad/s), {0xff00, 0xa}
+ *   - the raw sensors, {0xff00, 3} accelerometer (event 13, g), {0xff00, 9} gyroscope (20, degrees/s), {0xff00, 0xa}
  *     magnetometer (21, microtesla), each only while a client has asked for reports ("ReportInterval").
  * Apple's frame is Android's (x right, y up the screen, z out of it); its acceleration is the opposite of
  * Android's and in g: flat on its back an iPhone reads z = -1 where Android reads +9.8.
@@ -1073,6 +1073,7 @@ struct hakios_motion_sample {
 	int32_t accuracy;
 	uint32_t count;
 };
+#define DEGREES(radians)                ((radians) * (180.0 / 3.14159265358979323846))
 #define MOTION_SENSORS                  7       /* accelerometer, gyroscope, magnetometer, light, proximity, steps, pick-up */
 struct hakios_motion {
 	uint32_t version, streaming, found, rate[MOTION_SENSORS];
@@ -1397,7 +1398,7 @@ motion_tick(void)
 				continue;
 			}
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :
-			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) : IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
+			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, DEGREES(x), DEGREES(y), DEGREES(z), 0) : IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
 			if (event != NULL) {
 				IOHIDVirtualServiceClientDispatchEvent(motion.sensor[s], event);
 				CFRelease(event);

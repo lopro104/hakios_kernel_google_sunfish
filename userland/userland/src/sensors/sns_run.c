@@ -337,8 +337,8 @@ static void out(void *ctx, struct sensor *s, const struct motion_sample *m)
 		return;		/* B46: streamed only for the fusion */
 	if (s->orient_only && m->type != MOTION_TYPE_ORIENTATION)
 		return;
-	/* HakiOS: backboardd reads the compass, the barometer (and the proximity) here; the others went to the kernel above */
-	if (hakios_orient && m->type != MOTION_TYPE_COMPASS && m->type != MOTION_TYPE_PRESSURE && m->type != MOTION_TYPE_PROX)
+	/* HakiOS: backboardd reads these here, every sample; the light and the orientation went to the kernel above */
+	if (hakios_orient && (m->type == MOTION_TYPE_ORIENTATION || m->type == MOTION_TYPE_ALS))
 		return;
 	struct motion_sample t;
 	if (m->type == MOTION_TYPE_ORIENTATION) {

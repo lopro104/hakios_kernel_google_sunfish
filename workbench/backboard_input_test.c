@@ -1266,12 +1266,15 @@ gyro_events(void)
 	return n;
 }
 
-/* A gyroscope event as locationd reads it: x y z in rad/s, built in, dated when the kernel read the sample. */
+/* A gyroscope event as CoreMotion reads it: degrees a second for X Y Z rad/s, built in, dated when the kernel read the sample. */
 static void
 check_gyro_event(unsigned n, uint64_t time, double x, double y, double z)
 {
 	const struct sent *s = gyro_event(n);
 
+	x *= 180 / M_PI;
+	y *= 180 / M_PI;
+	z *= 180 / M_PI;
 	CHECK(s != NULL, "no gyroscope event %u", n);
 	if (s == NULL) {
 		return;
@@ -1279,7 +1282,7 @@ check_gyro_event(unsigned n, uint64_t time, double x, double y, double z)
 	CHECK(s->event.time == time, "event %u: dated %llu, not %llu (when the kernel read it)", n, (unsigned long long)s->event.time,
 	    (unsigned long long)time);
 	CHECK(fabs(s->event.x - x) < 1e-9 && fabs(s->event.y - y) < 1e-9 && fabs(s->event.z - z) < 1e-9,
-	    "event %u: %f %f %f rad/s, not %f %f %f", n, s->event.x, s->event.y, s->event.z, x, y, z);
+	    "event %u: %f %f %f degrees/s, not %f %f %f", n, s->event.x, s->event.y, s->event.z, x, y, z);
 	CHECK(field_of(&s->event, FIELD_IS_BUILT_IN) == 1, "event %u: not built in", n);
 	CHECK(!s->event.accelerometer && s->event.children == 0 && s->event.type == 0, "event %u: an accelerometer's %d, %u children, "
 	    "type %u", n, s->event.accelerometer, s->event.children, s->event.type);
@@ -1287,7 +1290,7 @@ check_gyro_event(unsigned n, uint64_t time, double x, double y, double z)
 
 /*
  * The kernel gives the gyroscope's rates (hw.sensors.hid, .motion and .gyro 1): the service is made on Apple's page
- * 0xff00, usage 9, and each sample that carries rates is sent once, in rad/s (the kernel's milli-rad/s over 1000), on
+ * 0xff00, usage 9, and each sample that carries rates is sent once, in degrees/s (from the kernel's milli-rad/s), on
  * the axes the kernel gives, dated when it was read -- not one not read yet, not one read twice, not a read that
  * failed, not a sample without rates (five numbers) nor one of seven; once the kernel says the rates are not for
  * Darwin any more (here hw.sensors.gyro 0: the gyroscope held stuck), the looking stops though the samples go on.
