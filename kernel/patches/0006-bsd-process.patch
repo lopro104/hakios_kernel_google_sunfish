@@ -1385,7 +1385,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1524,6 +1524,21 @@ abort_with_payload_internal(proc_t p,
+@@ -80,6 +80,7 @@
+ #include <sys/systm.h>
+ #include <sys/ioctl.h>
+ #include <sys/proc_internal.h>
++#include <sys/reboot.h>
+ #include <sys/proc.h>
+ #include <sys/kauth.h>
+ #include <sys/tty.h>
+@@ -1524,6 +1525,21 @@ abort_with_payload_internal(proc_t p,
  	if (abort_should_be_throttled(p, reason_namespace, internal_flags)) {
  		return EQFULL;
  	}
@@ -1407,7 +1415,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  
  	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  	    proc_getpid(p), reason_namespace,
-@@ -1647,6 +1662,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1647,6 +1663,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1425,6 +1433,29 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -1960,9 +1987,22 @@ proc_crash_coredump(proc_t p)
+ #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
+ }
+ 
++/* hakios: launchd exited during a shutdown already under way (kern_shutdown.c then leaves it alone) */
++uint32_t hakios_init_exited_in_shutdown;
++
+ static void
+ proc_handle_critical_exit(proc_t p, int rv)
+ {
++	/*
++	 * hakios: a reboot is under way (system_inshutdown): launchd, given its SIGTERM, has taken the system down and exits
++	 * before the kernel, still unmounting, reaches the halt. That is what it is there to do, not a crash: a panic would
++	 * hand the machine back as one, not as the halt or the restart that was asked for. (The 16.5 port's.)
++	 */
++	if (p == initproc && get_system_inshutdown() != 0) {
++		printf("pid %d (init) exited during the shutdown: no panic\n", proc_getpid(p));
++		hakios_init_exited_in_shutdown = 1;
++		return;
++	}
+ 	if (!proc_should_trigger_panic(p, rv)) {
+ 		// No panic, bail out
+ 		return;
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
@@ -1532,20 +1563,72 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
-@@ -199,6 +199,13 @@ reboot_kernel(int howto, char *message)
+@@ -70,6 +70,7 @@
+ #include <IOKit/IOMessage.h>
+ 
+ #include <sys/kdebug.h>
++#include <pexpert/pexpert.h>             /* hakios: PE_parse_boot_argn() */
+ 
+ uint32_t system_inshutdown = 0;
+ uint32_t final_shutdown_stage = 0;
+@@ -199,6 +200,16 @@ reboot_kernel(int howto, char *message)
  		return EBUSY;
  	}
  
 +	{
 +		/* hakios: a last save of the data volume still being written (bsd/dev/board/ufs.c): waited for, bounded */
 +		extern void hakios_var_save_shutdown_wait(void);
++		/* ... and from here on the machine goes off or restarts, however this ends (osfmk/arm64/loader_return.c) */
++		extern void hakios_shutdown_limit(bool halt);
 +
 +		hakios_var_save_shutdown_wait();
++		hakios_shutdown_limit((howto & RB_HALT) != 0);
 +	}
 +
  	lck_mtx_lock(&vm_swap_data_lock);
  
  	/* Turn OFF future swapfile reclaimation / compaction etc.*/
+@@ -297,9 +308,19 @@ reboot_kernel(int howto, char *message)
+ 		if (!(howto & RB_PANIC) || !kdp_has_polled_corefile())
+ #endif /* DEVELOPMENT || DEBUG */
+ 		{
+-			startTime = mach_absolute_time();
+-			vfs_unmountall(FALSE);
+-			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
++			/*
++			 * hakios: the system's mounts (the root volume, /dev, /private/preboot), already synced. The second pass over
++			 * them did not come back on the Pixel 4a (it stops in /dev), so the machine was never halted. Left mounted
++			 * unless boot-arg unmount_system=1. (The 16.5 port's.)
++			 */
++			uint32_t unmount_system = 0;
++
++			(void)PE_parse_boot_argn("unmount_system", &unmount_system, sizeof(unmount_system));
++			if (unmount_system) {
++				startTime = mach_absolute_time();
++				vfs_unmountall(FALSE);
++				halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
++			}
+ 		}
+ 
+ 
+@@ -762,10 +783,14 @@ sigterm_loop:
+ 
+ 	/*
+ 	 * Now that all other processes have been terminated, suspend init
++	 * (hakios: unless it exited on its own after its SIGTERM: there is no task to suspend then)
+ 	 */
+-	task_suspend_internal(proc_task(initproc));
++	extern uint32_t hakios_init_exited_in_shutdown;
++	if (!hakios_init_exited_in_shutdown) {
++		task_suspend_internal(proc_task(initproc));
+ 
+-	/* drop the ref on initproc */
+-	proc_rele(initproc);
++		/* drop the ref on initproc */
++		proc_rele(initproc);
++	}
+ 	printf("continuing\n");
+ }
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c

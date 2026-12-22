@@ -67,6 +67,7 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_SYSTEM_RESET       0x84000009u
 #define PSCI_AFFINITY_OFF       1
 
@@ -137,6 +138,15 @@ psci_system_reset(void)
 	int64_t status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
 
 	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
+}
+
+/* The phone switched off by its firmware. Returns only if the firmware refuses. */
+void
+psci_system_off(void)
+{
+	int64_t status = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+
+	printf("psci: SYSTEM_OFF was refused: %s\n", psci_error(status));
 }
 
 static const char *

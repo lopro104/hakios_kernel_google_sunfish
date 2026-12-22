@@ -615,6 +615,48 @@ halt_note_init(void)
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, halt_note_init);
 
+/*
+ * A shutdown that does not end: twice the Pixel 4a stayed dark and got hot, held by an unmount that did not come back.
+ * SHUTDOWN_LIMIT_S after reboot(2) began, the firmware is asked for the restart (or to switch off) directly, past
+ * whatever is stuck; the volumes were synced long before. Boot-arg shutdown_limit=N: other seconds, 0: never.
+ */
+#define SHUTDOWN_LIMIT_S        25
+
+static void
+shutdown_limit_reached(thread_call_param_t halt, __unused thread_call_param_t p1)
+{
+	extern void psci_system_off(void), psci_system_reset(void);
+
+	loader_log_line("\n--- the shutdown did not end in time: the firmware is asked directly ---\n");
+	if (halt != NULL) {
+		psci_system_off();
+	}
+	psci_system_reset();
+}
+
+void hakios_shutdown_limit(bool halt);
+
+void
+hakios_shutdown_limit(bool halt)
+{
+	uint32_t seconds = SHUTDOWN_LIMIT_S, hang = 0;
+	uint64_t deadline;
+	thread_call_t call;
+
+	(void)PE_parse_boot_argn("shutdown_limit", &seconds, sizeof(seconds));
+	if (seconds == 0 || (call = thread_call_allocate(shutdown_limit_reached, (thread_call_param_t)(uintptr_t)halt)) == NULL) {
+		return;
+	}
+	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(call, deadline);
+	/* (shutdown_hang=1: a shutdown that hangs here, to see that the above ends it) */
+	if (PE_parse_boot_argn("shutdown_hang", &hang, sizeof(hang)) && hang != 0) {
+		for (;;) {
+			delay_for_interval(1000, NSEC_PER_MSEC);
+		}
+	}
+}
+
 void
 loader_return(void)
 {
