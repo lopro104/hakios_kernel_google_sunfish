@@ -97,6 +97,10 @@ efi_main(efi_handle image, efi_system_table *st)
 			print("display: unknown framebuffer; keeping the firmware mode\n");
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
+	/* (a phone whose display is not known is "qemu-virt" here too: told apart by the clock, 19.2 MHz on Qualcomm's) */
+	if (PLAT == &platform_qemu_virt && READ_SYSREG(CNTFRQ_EL0) != 19200000) {
+		console_takes_all = 1;
+	}
 	print("platform %s\n", PLAT->name);
 	{
 		/* the phone's own name, for the screen (the banner above is printed before the board is known) */
@@ -154,6 +158,10 @@ efi_main(efi_handle image, efi_system_table *st)
 			}
 			BS->stall(100000);
 		}
+	}
+	/* Darwin was asked to switch off (the kernel's code 1; 2 is a restart, 0 a timed return): so does the phone */
+	if (!kernel_failed && loader_ctx[CTX_REASON] == 0 && loader_ctx[CTX_ESR] == 1) {
+		power_off();
 	}
 	reboot();
 	return 0;

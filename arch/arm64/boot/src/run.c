@@ -903,7 +903,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		klog = NULL;
 		klog_len = 0;
 	} else {
-		print("kernel returned: log at %x, %d bytes\n", (uint64_t)(uintptr_t)klog, klog_len);
+		print("kernel returned: log at %x, %d bytes; code %d (1 switched off, 2 a restart)\n", (uint64_t)(uintptr_t)klog, klog_len,
+		    reason == 0 ? loader_ctx[CTX_ESR] : 0);
 		if (reason == 2) {
 			print("STOPPED AT CHECKPOINT %d\n", loader_ctx[CTX_ESR]);
 			set_result("checkpoint", loader_ctx[CTX_ESR], 0);
@@ -925,12 +926,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 #undef KERNEL_WORDS
 #undef IN_RAM
-	/* a panic's text (panic_spin_forever's "== PANIC ==") or an early exception: one-shot mode holds it on the screen */
+	/* a panic's text ("== PANIC: why ==") or an early exception: one-shot mode holds it on the screen */
 	if (reason == 1) {
 		kernel_failed = 1;
 	}
-	for (uint64_t i = 0; klog != NULL && i + 11 <= klog_len && !kernel_failed; i++) {
-		kernel_failed = memcmp(klog + i, "== PANIC ==", 11) == 0;
+	for (uint64_t i = 0; klog != NULL && i + 8 <= klog_len && !kernel_failed; i++) {
+		kernel_failed = memcmp(klog + i, "== PANIC", 8) == 0;
 	}
 	write_logs(klog, klog_len);
 	return 1;

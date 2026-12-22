@@ -280,14 +280,36 @@ the_log_goes_into_logdump(void)
 	CHECK(handles_given == 0, "the handles' list is given back");
 }
 
-/* no logdump: nothing is written anywhere (the kernel's log goes onto the console) */
+/* no logdump, on a phone: an orderly end says nothing on the (slow) screen, a panic its last 4096 characters */
+static void
+no_logdump_on_a_phone(void)
+{
+	size_t before;
+
+	phone();
+	parts[LOGDUMP].info.name[7] = 'x';
+	kernel_said();
+	before = strlen(said);
+	write_logs(klog, 100 * 1024);
+	CHECK(strlen(said) == before, "an orderly end: %zu characters on the screen", strlen(said) - before);
+	kernel_failed = 1;
+	write_logs(klog, 100 * 1024);
+	CHECK(strstr(said, "== KERNEL LOG ==") != NULL, "a panic is shown");
+	CHECK(strlen(said) - before > 4096 && strlen(said) - before < 4096 + 64, "its end only: %zu", strlen(said) - before);
+	CHECK(parts[0].writes == 0 && parts[LOGDUMP].writes == 0 && parts[2].writes == 0, "nothing written");
+	kernel_failed = 0;
+}
+
+/* no logdump: nothing is written anywhere (the kernel's log goes onto the emulator's console) */
 static void
 no_logdump(void)
 {
 	phone();
 	parts[LOGDUMP].info.name[7] = 'x';      /* "logdumpx" */
 	kernel_said();
+	console_takes_all = 1;
 	write_logs(klog, 1000);
+	console_takes_all = 0;
 	CHECK(parts[0].writes == 0 && parts[LOGDUMP].writes == 0 && parts[2].writes == 0, "nothing written: %u %u %u", parts[0].writes,
 	    parts[LOGDUMP].writes, parts[2].writes);
 	CHECK(strstr(said, "== KERNEL LOG ==") != NULL, "the kernel's log on the console instead");
@@ -407,6 +429,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "the_log_goes_into_logdump", the_log_goes_into_logdump }, { "no_logdump", no_logdump },
+		{ "no_logdump_on_a_phone", no_logdump_on_a_phone },
 		{ "larger_than_the_partition", larger_than_the_partition }, { "flush_that_fails", flush_that_fails },
 		{ "only_through_uefis_list", only_through_uefis_list }, { "the_end_is_written", the_end_is_written },
 		{ "only_gpt_partitions", only_gpt_partitions }, { "failures_are_not_the_same", failures_are_not_the_same },

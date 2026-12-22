@@ -8,7 +8,24 @@ reboot(void)
 	flush_log();
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
+		__asm__ volatile ("wfi");       /* (not a loop at full speed: nothing limits the heat here) */
 	}
+}
+
+static int64_t psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3);
+
+/*
+ * The phone switched off (PSCI SYSTEM_OFF, which Qualcomm's TrustZone does through the PMIC). Not the firmware's
+ * EfiResetShutdown: U-Boot built without the poweroff command answers that with an endless loop. Returns only if the
+ * firmware cannot, and the caller then resets instead. (The 16.5 loader's.)
+ */
+static void
+power_off(void)
+{
+	hc_take_back("before the power off");
+	flush_log();
+	(void)psci_call(0x84000008u /* PSCI SYSTEM_OFF */, 0, 0, 0);
+	print("the firmware did not switch the phone off: a restart instead\n");
 }
 
 /*

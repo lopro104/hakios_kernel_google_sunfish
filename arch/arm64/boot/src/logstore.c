@@ -103,6 +103,15 @@ static int hc_log_skips;                /* logs not written this run (said twice
 static void hc_print_state(const char *when);
 static void hc_take_back(const char *when);
 
+/*
+ * Without a log partition the kernel's log goes onto the console: all of it in the emulator, whose console is a serial
+ * port. On a phone the console is the screen, which scrolls ~10 MB for a line: 2 MB of log kept a processor busy for
+ * minutes after an orderly restart, with the panel dark and nothing limiting the heat. There only a panic's end is shown.
+ */
+#define PANIC_TAIL      4096
+static int console_takes_all;   /* the emulator (loader.c) */
+static int kernel_failed;       /* (run.c) */
+
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
@@ -111,9 +120,12 @@ write_logs(const char *klog, uint64_t klog_len)
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
-		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
-		if (klog != NULL) {
+		if (klog != NULL && (console_takes_all || kernel_failed)) {
+			uint64_t from = console_takes_all || klog_len <= PANIC_TAIL ? 0 : klog_len - PANIC_TAIL;
+
 			print("\n== KERNEL LOG ==\n");
+			klog += from;
+			klog_len -= from;
 			for (uint64_t i = 0; i < klog_len && i < sizeof(out_buf); i++) {      /* (as much as is staged, no more) */
 				put_char(klog[i]);
 			}

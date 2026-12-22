@@ -25,6 +25,7 @@
 #include <arm64/proc_reg.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
+#include <IOKit/IOPlatformExpert.h>    /* PE_halt_restart, kPEHaltCPU */
 #include <vm/vm_page.h>
 #include <vm/vm_compressor_xnu.h>  /* xnu-12377 split */
 
@@ -587,6 +588,33 @@ loader_log_append_msgbuf(void)
 	}
 }
 
+/*
+ * What Darwin asked for when it shut down (halt_all_cpus() -> PEHaltRestart()): 1 switched off, 2 a restart, 0 nothing (a
+ * timed return, a panic). It goes to the loader as the return's "code": one that runs without a computer switches the
+ * phone off for 1. No platform driver does either, so the hook answers -1 and halt_all_cpus() goes on to loader_return().
+ * (After the 16.5 port's.)
+ */
+static uint64_t halt_kind;
+
+static int
+halt_note(unsigned int type)
+{
+	if (type == kPEHaltCPU) {
+		halt_kind = 1;
+	} else if (type == kPERestartCPU) {
+		halt_kind = 2;
+	}
+	return -1;
+}
+
+__startup_func
+static void
+halt_note_init(void)
+{
+	PE_halt_restart = halt_note;
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, halt_note_init);
+
 void
 loader_return(void)
 {
@@ -660,7 +688,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
-	loader_jump(0, 0);
+	loader_jump(0, halt_kind);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
