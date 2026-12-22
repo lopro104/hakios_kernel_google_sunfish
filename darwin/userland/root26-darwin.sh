@@ -546,6 +546,17 @@ for name in com.apple.imdsmsrecordstore.plist ByHost/com.apple.imdsmsrecordstore
 	rel=mobile/Library/Preferences/$name
 	printf 'f\t600\t501\t501\t/private/var/%s\t/var/%s\n' "$rel" "$rel"
 done >> "$T/etc/var.skel"
+# The language and the region a new phone starts with, Apple's own file (System/Library/Templates/User). Its setup
+# assistant, which does not run here, writes the chosen ones over it. Without it there is no AppleLocale, the region is
+# "World" (001), and GeoServices has no country until geod has stored one: the Maps widget ended itself 70-150 s after
+# a start (countryCode nil). Only where there is no such file yet, as every line of var.skel.
+template=$IOS/rootfs/System/Library/Templates/User/Library/Preferences/.GlobalPreferences.plist
+if [ -f "$template" ]; then
+	rel=mobile/Library/Preferences/.GlobalPreferences.plist
+	cp "$template" "$T/var/$rel"
+	chmod u+w "$T/var/$rel"
+	printf 'f\t600\t501\t501\t/private/var/%s\t/var/%s\n' "$rel" "$rel" >> "$T/etc/var.skel"
+fi
 # APPSTORED_NO_MIGRATION=1: appstored says "[Migrate] [Daemon] Migrations needed" at every launch and
 # then "Attempting to load bag"; two of its own Swift jobs then deadlock on one of its own unfair locks
 # (measured: two threads in __os_unfair_lock_lock_slow whose frames land inside appstored itself), and
