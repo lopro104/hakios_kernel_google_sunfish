@@ -22,7 +22,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CM_SEND_CONFIGURATION_AT        0x1a8787f08UL   /* in CLOrientationNotifier::sendConfiguration(), unslid */
+/* in CLOrientationNotifier::sendConfiguration(), unslid */
+#if defined(HAKIOS_24C65)
+#define CM_SEND_CONFIGURATION_AT        0x1a8d7001cUL
+#else
+#define CM_SEND_CONFIGURATION_AT        0x1a8787f08UL
+#endif
 
 static void
 coremotion_orientation_fix(uintptr_t cache_slide, void (*tell)(const char *format, ...))

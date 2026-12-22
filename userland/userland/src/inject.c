@@ -1658,6 +1658,8 @@ micros(uint64_t absolute)
 #include "hid_motion.h"
 /* ... and the gyroscope's rates, for the same, as a third */
 #include "hid_gyro.h"
+/* ... and the compass, the barometer and the proximity sensor, from a sensor hub read in userland */
+#include "hid_environment.h"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a
@@ -2022,6 +2024,7 @@ input_thread(__unused void *arg)
 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
 		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
+		environment_start(client);      /* (the compass, the barometer, the proximity: hid_environment.h) */
 		/* (boot-arg sensors=1 with a sensor hub: the motion sensors and the orientation from it, sys/board/motion.h;
 		 * beside the touches, which wait for nothing) */
 		dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), client, ssc_motion_start_f);

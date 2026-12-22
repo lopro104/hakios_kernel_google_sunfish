@@ -156,6 +156,7 @@ typedef IOHIDEventRef (*motion_event_fn)(CFAllocatorRef allocator, uint64_t time
     uint32_t options);
 
 static motion_event_fn motion_event_create;
+static volatile bool motion_service_there;     /* the accelerometer's service is made (hid_environment.h waits for it) */
 
 /* One sample as the kernel says it (hw.sensors.sample). */
 struct motion_sample {
@@ -251,6 +252,7 @@ motion_thread(void *client)
 	if (service == NULL) {
 		return NULL;
 	}
+	motion_service_there = true;
 	motion_want_tell(MOTION_WANT_ACCEL, kept->report_interval);
 	while (motion_for_darwin()) {
 		long long asked = kept->report_interval;

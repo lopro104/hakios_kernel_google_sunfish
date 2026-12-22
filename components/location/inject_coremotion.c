@@ -16,7 +16,12 @@
  * in the SPU-only CLCompass7 and 6-axis service, and showDeviceMovementDisplay; none is for hardware we have. A test
  * further on (as the fusion's own, 77 instructions after its call) is not ruled out by that.
  *
- * So both bits are cleared in the value the getter (0x1a8d3b5bc) keeps after its first call, once, at load. Bit 5
+ * Bit 7 is the processor's device motion with the compass in it ({0xff0c, 8} where bit 6's is {0xff0c, 4}). It has two
+ * readers: CLCompass7 itself, and the choice of compass (0x1a8d3b3e8: bit 7 or bit 6), which makes CLCompass7 and not
+ * CLCompass6, the one on the raw accelerometer, gyroscope and magnetometer. CLCompass7 asserts bit 6: with only 5 and 6
+ * cleared, whoever wanted a heading was aborted ("CLCompass7 requires deviceMotionService": Compass.app, 12-22).
+ *
+ * So the three bits are cleared in the value the getter (0x1a8d3b5bc) keeps after its first call, once, at load. Bit 5
  * alone is not enough: bit 6's path needs a service we do not have either (measured 12-18: with bit 5 alone, 0
  * device-motion updates; with both, 85 in 6 s and gravity right). locationd's own copy of the choice is changed in
  * its text (inject_locationd_gnss.c, fusion6/fusion9); this is the same fact for everyone else's CoreMotion.
@@ -31,7 +36,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SPU_CAPS        ((1ULL << 5) | (1ULL << 6))
+#define SPU_CAPS        ((1ULL << 5) | (1ULL << 6) | (1ULL << 7))
 
 #if defined(HAKIOS_24C65)
 #define CAPS_GETTER     0x1a8d3b5bcULL  /* CLPlatformInfo's motion capabilities: (x0 the mask, w1 a flag) */
