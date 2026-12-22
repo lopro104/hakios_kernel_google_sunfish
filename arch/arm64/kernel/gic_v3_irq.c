@@ -128,6 +128,7 @@ struct gic_spi {
 	void    *context;
 	uint32_t busy;                      /* handlers of it running now */
 	bool     wakes;                     /* the system wakes for it (gic_v3_spi_wakes()) */
+	bool     (*wants)(void);            /* ... if this says so */
 	uint64_t count;
 };
 static struct gic_spi gic_spi[GIC_SPI_MOST];
@@ -145,7 +146,7 @@ void gic_v3_irq_cpu_resume(void);
 kern_return_t gic_v3_spi_route_cpu(uint32_t intid, int cpu);
 void gic_v3_irq_sleep_enter(void);
 void gic_v3_irq_sleep_exit(void);
-void gic_v3_spi_wakes(uint32_t intid);
+void gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void));
 uint32_t gic_v3_irq_sleep_pending(void);
 uint32_t gic_v3_vtimer_intid(void);
 void gic_v3_irq_signal(uint32_t phys_id);
@@ -295,6 +296,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	slot->context = context;
 	slot->count = 0;
 	slot->wakes = false;
+	slot->wants = NULL;
 	os_atomic_store(&slot->intid, intid, release);
 
 	/*
@@ -522,12 +524,17 @@ gic_v3_vtimer_intid(void)
 	return GIC_INTID_VTIMER;
 }
 
-/* The system is to wake from its sleep for an attached SPI (the modem has something to say): its driver says so once. */
+/*
+ * The system is to wake from its sleep for an attached SPI (the modem has something to say): its driver says so once.
+ * WANTS, where there is one, is asked instead of the distributor, ten times a second by the last processor with
+ * interrupts off: whether what the device has is worth waking for, or can wait for the next wake.
+ */
 void
-gic_v3_spi_wakes(uint32_t intid)
+gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void))
 {
 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
 		if (gic_spi[i].intid == intid) {
+			gic_spi[i].wants = wants;
 			gic_spi[i].wakes = true;
 		}
 	}
@@ -544,6 +551,12 @@ gic_v3_irq_sleep_pending(void)
 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
 		uint32_t intid = gic_spi[i].intid, bit = 1u << (intid % 32);
 
+		if (intid != 0 && gic_spi[i].wakes && gic_spi[i].wants != NULL) {
+			if (gic_spi[i].wants()) {
+				return intid;
+			}
+			continue;
+		}
 		if (intid != 0 && gic_spi[i].wakes && (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & bit) &&
 		    (gic_read32(gicd_base + GICD_ISPENDR(intid / 32)) & bit)) {
 			return intid;

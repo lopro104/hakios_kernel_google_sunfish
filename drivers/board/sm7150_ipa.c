@@ -208,7 +208,7 @@ events(uint32_t channel)
  * 50 ms tick looks, as it did before.
  */
 #define GSI_INTID       (32 + 432)
-extern void gic_v3_spi_wakes(uint32_t intid);
+extern void gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void));
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
@@ -233,7 +233,7 @@ sm7150_ipa_wait(void)
 	}
 	if (g_gsi_irq == 0) {
 		g_gsi_irq = gic_v3_spi_attach(GSI_INTID, false, gsi_ring, NULL) == KERN_SUCCESS ? 1 : -1;
-		gic_v3_spi_wakes(GSI_INTID);            /* (mobile data that arrives wakes the system) */
+		gic_v3_spi_wakes(GSI_INTID, NULL);            /* (mobile data that arrives wakes the system) */
 		printf("ipa data: the GSI's interrupt %u %s\n", GSI_INTID, g_gsi_irq > 0 ? "attached" : "NOT attached: looked at every 50 ms");
 	} else if (g_gsi_irq > 0 && g_gsi_rung) {
 		g_gsi_rung = 0;

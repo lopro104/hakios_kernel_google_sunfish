@@ -1001,7 +1001,8 @@ struct smp2p_smem_item {
 #define GLINK_MODEM_INTID       (32 + 449)
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern uint64_t gic_v3_spi_count(uint32_t intid);
-extern void gic_v3_spi_wakes(uint32_t intid);
+extern void gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void));
+static bool glink_wants_the_system(void);
 static int glink_ring_chan;
 static int glink_ring_state;            /* 0 not tried, 1 attached, -1 could not be */
 static volatile uint32_t glink_rung;
@@ -1028,7 +1029,7 @@ glink_ring_wait(uint64_t deadline)
 		kern_return_t kr = gic_v3_spi_attach(GLINK_MODEM_INTID, true, glink_ring, NULL);
 
 		glink_ring_state = kr == KERN_SUCCESS ? 1 : -1;
-		gic_v3_spi_wakes(GLINK_MODEM_INTID);    /* (a message or a call wakes the system) */
+		gic_v3_spi_wakes(GLINK_MODEM_INTID, glink_wants_the_system);    /* (a message or a call wakes the system) */
 		hakios_say("mpss: the modem's GLINK interrupt %u %s\n", GLINK_MODEM_INTID,
 		    kr == KERN_SUCCESS ? "attached: the service loop sleeps until it rings" : "NOT attached: looked at every 50 ms");
 	}
@@ -9537,6 +9538,96 @@ ipa_qmi(bool client, uint32_t node, uint32_t port, const uint8_t *p, uint32_t le
 	}
 	ipa_step();
 }
+
+/*
+ * While the system sleeps (osfmk/arm64/psci_smp.c, its last processor, interrupts off): whether what the modem has sent
+ * and nobody has read yet is worth waking for. It talks all the time, without a SIM too. What can wait for the next wake:
+ * the network's state (NAS indications: signal, cells), an answer to a question of ours, and GLINK's own bookkeeping.
+ * Everything else wakes: a message (WMS), a call (voice), what is not known. So does the eighth message that waits: the
+ * modem has some dozen receive buffers, and one that ran out of them could not say that there is a call.
+ * Only reads: awake, sweet_glink_poll() takes it all as ever.
+ */
+#define GLINK_ASLEEP_MOST       8
+#define QMI_NAS                 3
+static uint32_t g_asleep_wakes, g_asleep_service, g_asleep_message, g_asleep_type, g_asleep_unread;
+
+static bool
+glink_wants_the_system(void)
+{
+	uint32_t head, at, left, unread = 0;
+
+	if (!g_glink.ready || g_glink.rx_size == 0) {
+		return false;
+	}
+	head = g_glink.descs[3];
+	at = g_glink.descs[2];
+	if (head >= g_glink.rx_size || at >= g_glink.rx_size) {
+		return false;
+	}
+	left = head >= at ? head - at : g_glink.rx_size - at + head;
+	while (left >= sizeof(struct glink_msg)) {
+		struct glink_msg msg;
+		struct glink_msg_tx_data data;
+		struct { struct qrtr_hdr_v1 q; uint8_t qmi[8]; } __attribute__((packed)) p = { 0 };
+		uint32_t size = sizeof(msg), service = 0, message = 0, type = 0xff;
+		bool wake = false;
+
+		sweet_glink_rx_peek(&g_glink, at, &msg, sizeof(msg));
+		if (msg.cmd == GLINK_CMD_TX_DATA || msg.cmd == GLINK_CMD_TX_DATA_CONT) {
+			if (left < sizeof(data)) {
+				break;
+			}
+			sweet_glink_rx_peek(&g_glink, at, &data, sizeof(data));
+			if (data.chunk_size > left || (size = (uint32_t)((sizeof(data) + data.chunk_size + 7) & ~7u)) > left) {
+				break;          /* (not all of it is there yet) */
+			}
+			sweet_glink_rx_peek(&g_glink, (at + (uint32_t)sizeof(data)) % g_glink.rx_size, &p, MIN(data.chunk_size, sizeof(p)));
+			unread++;
+			if (p.q.type == QRTR_TYPE_DATA) {
+				service = qrtr_service_at(p.q.src_node_id, p.q.src_port_id);
+				type = p.qmi[0];                /* 2 an answer, 4 an indication */
+				message = p.qmi[3] | (uint32_t)p.qmi[4] << 8;
+				wake = !(type == 2 || (type == 4 && service == QMI_NAS));
+			}
+		} else if (msg.cmd == GLINK_CMD_INTENT) {
+			if (msg.param2 > left / 8) {
+				break;
+			}
+			size += msg.param2 * 8;
+		} else if (msg.cmd != GLINK_CMD_RX_DONE && msg.cmd != GLINK_CMD_RX_DONE_W_REUSE) {
+			wake = true;            /* (a channel opened or closed, a version: rare, and not to be kept waiting) */
+		}
+		if (wake || unread >= GLINK_ASLEEP_MOST) {
+			g_asleep_wakes++;
+			g_asleep_service = service;
+			g_asleep_message = message;
+			g_asleep_type = type;
+			g_asleep_unread = unread;
+			return true;
+		}
+		if (size > left) {
+			break;
+		}
+		at = (at + size) % g_glink.rx_size;
+		left -= size;
+	}
+	return false;
+}
+
+static int
+sysctl_sleep_modem SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	char text[200];
+
+	snprintf(text, sizeof(text), "the modem has woken the system %u times; the last: %s, service %u, message %#x, type %u, %u unread",
+	    g_asleep_wakes, g_asleep_unread >= GLINK_ASLEEP_MOST ? "too many waiting" : "worth it", g_asleep_service, g_asleep_message,
+	    g_asleep_type, g_asleep_unread);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_modem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_modem, "A",
+    "what the modem last woke the system for");
 
 static void
 sweet_glink_poll(void)

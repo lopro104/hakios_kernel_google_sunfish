@@ -117,6 +117,22 @@ run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"
 # process 1 (init/init.c), the same way, its files under a directory of the test's and its children only noted
 run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
+# the rule for what the modem may wake the system for: the function and the structures it reads, cut out of the driver
+python3 - "$HERE/../drivers/board/sm7150_mpss.c" > "$WORK/glink_asleep.inc" <<'CUT' || failed=1
+import re, sys
+source = open(sys.argv[1]).read()
+def cut(pattern):
+    found = re.search(pattern, source, re.S | re.M)
+    if not found:
+        sys.exit('glink_asleep_test: not in the driver any more: ' + pattern)
+    print(found.group(0))
+cut(r'^#define GLINK_CMD_VERSION .*?^struct sweet_glink_state \{.*?^\};$')
+print('static struct sweet_glink_state g_glink;')
+print('static uint32_t qrtr_service_at(uint32_t node, uint32_t port) { (void)node; return port < 64 ? port : 0; }')
+cut(r'^static void\nsweet_glink_rx_peek\(.*?^\}$')
+cut(r'^#define GLINK_ASLEEP_MOST .*?^glink_wants_the_system\(void\)\n\{.*?^\}$')
+CUT
+run glink_asleep_test -I"$WORK" "$HERE/glink_asleep_test.c"
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
