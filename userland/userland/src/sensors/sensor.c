@@ -3,6 +3,7 @@
  * Copyright (c) 2026 dipa-studio, MIT License (see LICENSE.redfin). Sunfish changes are marked "sunfish".
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "sns_link.h"	/* sunfish: the shim over adspboot's QRTR, instead of rqrtr.h */
@@ -147,6 +148,11 @@ static void sample(struct sensor_env *e, struct sensor *s, uint32_t msg_id, uint
 			v[0] = (float)near;
 			v[1] = (float)raw;
 			nv = 2;
+			static int told = -1;
+			if (told < 0)
+				told = getenv("SNS_PROX_LOG") != NULL;
+			if (told)	/* HakiOS: every reading, for a look at the sensor by hand */
+				printf("sensd: prox: %s, reading %u, status %d, %.3f s\n", near ? "NEAR" : "far", raw, status, sensor_now_ms() / 1000.0);
 		} else if ((nd = sns_parse_sensor_event(p, n, d, 16, &status)) > 0) {
 			v[0] = d[0] >= 0.5f ? 1.0f : 0.0f;	/* assumption: a std event's [0] is 1 near / 0 far */
 			v[1] = nd > 1 ? d[1] : d[0];
@@ -361,6 +367,8 @@ int sensor_start(struct sensor_env *e, struct sensor *s, float hz)
 	uint8_t pl[8];
 	int on_change = s->k->on_change || (s->have_attrs && s->attrs.have_stream_type &&
 	    s->attrs.stream_type == SNS_STREAM_ON_CHANGE);
+	s->count_at_start = s->count;	/* (before the request: the first sample may come with its answer) */
+	s->started_ms = sensor_now_ms();
 	if (on_change) {
 		if (request(e, s, SNS_MSG_ONCHANGE_CONFIG, NULL, 0))
 			return -1;

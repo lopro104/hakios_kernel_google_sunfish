@@ -721,6 +721,35 @@ static int follow(void)
 	return 0;
 }
 
+/*
+ * HakiOS: a sensor that reports on change says its state as soon as it is switched on. The Pixel 4a's light and proximity
+ * sensor (one chip) now and then does not: proximity on, not a word from it, and the light silent too until proximity
+ * was off again (12-22: none of 50 with the phone at rest, 7 of 24 while applications start; why is not known). iOS then goes by an old "near" or never puts the screen out at the ear. So: no
+ * first word in FIRST_WORD_MS, and it is switched off and on again; after FIRST_WORD_TRIES of that, every 2 s.
+ */
+#define FIRST_WORD_MS   500
+#define FIRST_WORD_TRIES 5
+static void first_word_check(long now)
+{
+	static int tries[sizeof(ss) / sizeof(ss[0])], said;
+
+	for (int i = 0; i < nss; i++) {
+		struct sensor *s = &ss[i];
+
+		if (!s->active || !s->k->on_change || s->k->motion_index < 0 || s->count != s->count_at_start) {
+			tries[i] = 0;
+			continue;
+		}
+		if (now - s->started_ms < (tries[i] < FIRST_WORD_TRIES ? FIRST_WORD_MS : 2000))
+			continue;
+		tries[i]++;
+		if (said++ < 20)
+			printf("sns: %s: silent since it was switched on: off and on again (%d)\n", s->k->alias, tries[i]);
+		(void)sensor_stop(&env, s);
+		(void)sensor_start(&env, s, 0);
+	}
+}
+
 /* o12: poll the blanked state (a shared-memory check); 1 on a change. */
 static int dark_check(void)
 {
@@ -784,6 +813,8 @@ void sns_tick(const struct sns_link_ops *ops)
 		if (ss[i].active)
 			sensor_poll(&env, &ss[i], 0);
 	now = sensor_now_ms();
+	if (mode == M_MOTION)
+		first_word_check(now);
 	if (mode == M_MOTION && orient_clients_seen)
 		orient_repost(now);
 	static long last_acc;	/* u10: raw accel once a second, to check the 4a's axes against the orientation posted */

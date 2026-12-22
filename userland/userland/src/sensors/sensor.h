@@ -37,7 +37,8 @@ struct sensor {
 	/* last sample */
 	float v[4];
 	int nv, status;
-	uint64_t ts, count, count_at_print;
+	uint64_t ts, count, count_at_print, count_at_start;
+	long started_ms;
 	long last_data_ms;
 	int last_error;
 	int raw_logged;			/* sunfish B46 dm5: cal events printed raw so far */
