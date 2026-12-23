@@ -210,14 +210,74 @@ setup_activation_state(id self, __unused SEL selector)
 	LOCKDOWN_STATE(self) = LOCKDOWN_ACTIVATED;
 }
 
+/*
+ * Refusing the setup assistant is not enough: every other program asks BYSetupAssistantNeedsToRun() itself, and its answer is
+ * a named semaphore, purplebuddy.sentinel, that SpringBoard creates at each start if nothing is left for Setup.app to show
+ * (BYSetupAssistantPrepareLaunchSentinel). An update leaves something: its BuddyMigrator asks for the short "what is new"
+ * round (ShouldRunStandardMiniBuddy; the others below likewise), and com.apple.purplebuddy's ForceNoBuddy is only read on
+ * Apple's internal installs. Without Setup.app the round never ends: CommCenter then refuses every call but emergency ones
+ * ("Device is in setup assistant, emergency calls only", 27.3.1 on the Pixel 4a, 12-23), and Bluetooth, Reminders and the
+ * background activities that wait for a finished setup wait for ever. So the rounds nobody can be shown count as shown.
+ */
+static void
+setup_rounds_shown(void)
+{
+	static const char *const rounds[] = { "Standard", "KeychainSync", "Mesa", "Payment", "Diagnostics",
+	    "CombinedDiagnosticsMismatch", "HSA2", "StoreDemoDevice", "RestoreSIMSetup", "StolenDeviceProtection",
+	    "MDMMigrationAfterSoftwareUpdate" };
+	CFStringRef domain = CFSTR("com.apple.purplebuddy.notbackedup");
+	bool changed = false;
+
+	for (size_t i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++) {
+		CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("ShouldRun%sMiniBuddy"), rounds[i]);
+
+		if (key != NULL && CFPreferencesGetAppBooleanValue(key, domain, NULL)) {
+			CFPreferencesSetAppValue(key, kCFBooleanFalse, domain);
+			say("hakios: SpringBoard: setup's round \"%s\" counts as shown\n", rounds[i]);
+			changed = true;
+		}
+		if (key != NULL) {
+			CFRelease(key);
+		}
+	}
+	if (changed) {
+		CFPreferencesAppSynchronize(domain);
+	}
+}
+
+/* SpringBoard still asked for setup (a round asked for after our start): the decision anew, and what Setup.app says as it ends */
+static void
+setup_left(__unused void *context)
+{
+	void (*prepare)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "BYSetupAssistantPrepareLaunchSentinel");
+	signed char (*needed)(void) = (signed char (*)(void))dlsym(RTLD_DEFAULT, "BYSetupAssistantNeedsToRun");
+
+	setup_rounds_shown();
+	if (prepare == NULL || needed == NULL) {
+		return;
+	}
+	prepare();
+	if (needed()) {
+		say("hakios: SpringBoard: setup is still needed for the other programs: no calls\n");
+		return;
+	}
+	notify_post("com.apple.purplebuddy.setupexited");
+}
+
 /* -[SBSetupManager _setSetupRequiredReason:]: 0 = no need for the setup assistant */
 static void (*original_set_setup_required_reason)(id self, SEL selector, long reason);
 
 static void
 set_setup_required_reason(id self, SEL selector, long reason)
 {
+	static dispatch_once_t once;
+
 	if (reason != 0) {
 		say("hakios: SpringBoard wants the setup assistant (reason %ld); not here\n", reason);
+		/* once: what is posted there makes SpringBoard decide again */
+		dispatch_once(&once, ^{
+			dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, setup_left);
+		});
 	}
 	original_set_setup_required_reason(self, selector, 0);
 }
@@ -2197,6 +2257,7 @@ hakios_springboard_init(void)
 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
+	setup_rounds_shown();
 	replace_method("SBSetupManager", "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason,
 	    (IMP *)&original_set_setup_required_reason);
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
