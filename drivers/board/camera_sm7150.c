@@ -898,10 +898,10 @@ camcc_rcg_set(uint32_t cmd_off, uint32_t src_sel, uint32_t div_field)
  * titan_top GDSC is already on (camcc_mclk0_on). */
 /* camss "top": the register/AXI fabric every camss block sits behind (camss.c powers these with VFE0).
  * Without cpas_ahb (from slow_ahb) the CSIPHY/CSID/VFE registers read 0 and writes are dropped. */
+static vm_offset_t gcc_cam;                                  /* GCC camera branches (mapped once: the I/O map space) */
 static void
 camss_top_on(void)
 {
-    static vm_offset_t gcc_cam;                              /* GCC camera branches (mapped once: the I/O map space) */
 
     if (gcc_cam == 0) {
         gcc_cam = ml_io_map(0x10b000UL, 0x1000);
@@ -1195,7 +1195,9 @@ csid0_init(void)
         RD(camcc + 0xa004), RD(camcc + 0xa008), RD(camcc + 0xa054), RD(camcc + 0xa07c), RD(camcc + 0xa028), RD(camcc + 0xa080));
     camlog(line);
 
-    csid0 = ml_io_map(0xacb3000UL, 0x1000);
+    if (csid0 == 0) {
+        csid0 = ml_io_map(0xacb3000UL, 0x1000);
+    }
     if (csid0 == 0) {
         camlog("camera: CSID0 map failed\n");
         return;
@@ -1363,7 +1365,9 @@ vfe0_init(void)
     WR(camcc + 0xa028, RD(camcc + 0xa028) | 1u);
     __asm__ volatile ("dsb sy" ::: "memory");
 
-    vfe0 = ml_io_map(0xacaf000UL, 0x4000);
+    if (vfe0 == 0) {
+        vfe0 = ml_io_map(0xacaf000UL, 0x4000);
+    }
     if (vfe0 == 0) {
         camlog("camera: VFE0 map failed\n");
         return;
@@ -1381,7 +1385,9 @@ vfe0_init(void)
     VFE_WR(0x064, 1u << 31);
     VFE_WR(0x058, 1u);
 
-    if (cam_level >= CAM_SERVE) {
+    if (cam_level >= CAM_SERVE && cam_smmu_bank >= 0) {
+        /* (up again after a rest: the ring's memory and its SMMU context are still there) */
+    } else if (cam_level >= CAM_SERVE) {
         uint64_t pas[CAM_NBUF];
         static const uint32_t sids[3]  = { 0x900, 0x880, 0x820 };
         static const uint32_t masks[3] = { 0x460, 0x460, 0x440 };
@@ -1614,6 +1620,7 @@ static struct i2c cam_cci = { 17, 18 };        /* (the chosen camera's pins: set
 static uint64_t ring_seq, ring_given, ring_read_seq, ring_last_done, ring_misses;
 static uint32_t ring_hw;                        /* buffers in the write master's FIFO */
 static bool ring_on, cam_fault;
+static bool camss_on;                           /* the block is powered: its registers may be touched (cam_mtx) */
 static uint32_t line_ns = 10515;                /* measured from the frames' spacing; ~30 frames a second at first */
 /* the exposure now in the sensor (as written: frames from ring_eff_seq on carry it) and the one before */
 static uint32_t cur_lines = 0x0c52, cur_gain = IMX_GAIN_UNITY, cur_flines = 3170;    /* (set from hw at stream-on) */
@@ -1630,6 +1637,7 @@ static uint32_t cam_on, cam_want, cam_choice = 1;
 static uint64_t cam_last_read;
 static bool sensor_up(const struct cam_hw *want);
 static void sensor_down(void);
+static void camss_down(void);
 
 #define CANARY_AT   (CAM_FRAME_BYTES - 64)      /* the frame's last 64 bytes: 0xa5 until the write master gets there */
 
@@ -1802,6 +1810,14 @@ ring_thread(__unused void *parameter, __unused wait_result_t result)
             }
             continue;
         }
+        if (cam_on == 0) {
+            if (camss_on) {
+                camss_down();
+            }
+            cam_ask.pending = false;            /* (no sensor to write it to; the next one starts from its own) */
+            (void)msleep(&ring_on, &cam_mtx, PZERO, "hakios-camera-off", NULL);     /* until a read wants frames */
+            continue;
+        }
         st0 = VFE_RD(0x205c);
         st1 = VFE_RD(0x2060);
 
@@ -1956,7 +1972,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
             newer |= slot[i].state == SLOT_READY && slot[i].seq > slot[b].seq;
         }
         slot[b].state = newer ? SLOT_FREE : SLOT_READY;
-        if (vfe0 != 0) {
+        if (camss_on) {
             ring_fill();                        /* (should the FIFO have run short while this one was read) */
         }
     }
@@ -2148,13 +2164,15 @@ rear_sensor_probe(struct i2c *slg)
     if (cam_level >= CAM_SERVE) {
         /*
          * cam=5: everything but a sensor now -- the power domain, PLLs, the camss fabric, a PHY, the CSID, the VFE and
-         * its ring, the ring thread. The sensors are powered by the thread, on demand (sensor_up, sensor_down).
+         * its ring, the ring thread. The sensors are powered by the thread, on demand (sensor_up, sensor_down), and so is
+         * all of this from then on (camss_up, camss_down).
          */
         titan_gdsc_on();
         camss_csiphy_clocks_on();
         csiphy0_init();
         csid0_init();
         vfe0_init();
+        camss_on = true;                        /* (until the ring thread's first look: nobody reads yet) */
         cam_choice = hw->header_sensor;         /* the first camera reads get: cam_sensor's, else the back one */
         ring_start();
         return;
@@ -2200,6 +2218,98 @@ rear_sensor_probe(struct i2c *slg)
 
 
 /*
+ * cam=5: the camera block's power, held only while a sensor is wanted (it was on from the boot on: a power domain, three
+ * PLLs and the camera's bus at 150 MHz, day and night). The way down is the way up in reverse: the write master and
+ * the PHYs quiet, the root clocks back on the crystal while their PLLs still run (a root clock whose source has stopped
+ * does not switch any more), the branches, IFE0's domain, the PLLs, the bus, the block's own domain. The clock
+ * controller itself is outside that domain and keeps its registers. Both from the ring thread.
+ */
+static void
+cam_domain_off(volatile uint32_t *gdscr)
+{
+    *gdscr |= 1u;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    for (int i = 0; i < 100 && (*gdscr & 0x80000000u); i++) { delay(50); }
+}
+
+static void
+camss_down(void)
+{
+    static const uint32_t roots[] = { 0xa010, 0xa03c, 0xa064, 0x6004, 0x604c, 0xc12c };
+    static const uint32_t branches[] = { 0xa080, 0xa028, 0xa07c, 0xa054, 0x6020, 0x6068, 0x601c, 0x6064, 0xc148, 0xc124 };
+    static const uint32_t plls[] = { PLL0, 0x3000 };
+    char line[160];
+
+    VFE_WR(0x2208, 0);                          /* WM0 off; what it was given is ours again */
+    __asm__ volatile ("dsb sy" ::: "memory");
+    VFE_WR(0x4ac, 1u << 1);
+    CSID_WR(0x308, 0);
+    if (csiphy0 != 0) {
+        WR(CSP_CTRL(5), 0);
+        WR(CSP_CTRL(6), 0);
+    }
+    __asm__ volatile ("dsb sy" ::: "memory");
+    delay(1000);
+    camss_on = false;
+    for (int i = 0; i < CAM_NBUF; i++) {
+        /* (nor is the last frame kept: the next reader, minutes later, would get it as its first) */
+        slot[i].state = slot[i].state == SLOT_READING ? SLOT_READING : SLOT_FREE;
+    }
+    ring_hw = 0;
+    ring_last_done = 0;
+    for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        camcc_rcg_set(roots[i], 0, 1);
+    }
+    for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+        WR(camcc + branches[i], RD(camcc + branches[i]) & ~1u);
+    }
+    __asm__ volatile ("dsb sy" ::: "memory");
+    cam_domain_off((volatile uint32_t *)(camcc + 0xa004));
+    for (unsigned i = 0; i < sizeof(plls) / sizeof(plls[0]); i++) {     /* clk_alpha_pll_fabia_disable */
+        vm_offset_t b = camcc + plls[i];
+
+        WR(b + PLL2_MODE, RD(b + PLL2_MODE) & ~1u);
+        WR(b + PLL2_USER_CTL, RD(b + PLL2_USER_CTL) & ~0x7u);
+        WR(b + PLL2_OPMODE, 0);
+    }
+    WR(camcc + PLL2 + PLL2_MODE, RD(camcc + PLL2 + PLL2_MODE) & ~1u);   /* clk_alpha_pll_disable */
+    __asm__ volatile ("dsb sy" ::: "memory");
+    delay(10);
+    WR(camcc + PLL2 + PLL2_MODE, RD(camcc + PLL2 + PLL2_MODE) & ~6u);
+    if (gcc_cam != 0) {
+        WR(gcc_cam + 0x020, RD(gcc_cam + 0x020) & ~1u);
+        WR(gcc_cam + 0x06c, RD(gcc_cam + 0x06c) & ~1u);
+    }
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (titan != 0) {
+        cam_domain_off((volatile uint32_t *)titan);
+    }
+    snprintf(line, sizeof(line), "camera: the block down: domains %#x %#x (bit31=on), PLLs %#x %#x %#x\n",
+        titan != 0 ? *(volatile uint32_t *)titan : 0, RD(camcc + 0xa004), RD(camcc + PLL0), RD(camcc + PLL2), RD(camcc + 0x3000));
+    camlog(line);
+}
+
+/* (`hw' is the camera wanted: the PHY and the CSID are set up for it) */
+static bool
+camss_up(void)
+{
+    bool up;
+
+    lck_mtx_lock(&cam_mtx);
+    if (!camss_on) {
+        titan_gdsc_on();
+        camss_csiphy_clocks_on();
+        csiphy0_init();
+        csid0_init();
+        vfe0_init();
+        camss_on = ring_hw != 0;
+    }
+    up = camss_on;
+    lck_mtx_unlock(&cam_mtx);
+    return up;
+}
+
+/*
  * cam=5, from the ring thread: one camera powered up and streaming into the ring (rails, MCLK, its PHY, the CSID's PHY
  * select, reset, chip id, tables, stream on), or down again. False, with the camera left down, if it does not answer.
  */
@@ -2234,6 +2344,11 @@ sensor_up(const struct cam_hw *want)
     }
     (void)i2c_write_reg16(&slg, SLG_ADDR, SLG_MATRIX_CONF_A, hw->ldo_mask);
     delay(5000);
+    if (!camss_up()) {
+        camlog("camera: the block did not come up again: left down\n");
+        (void)i2c_write_reg16(&slg, SLG_ADDR, SLG_MATRIX_CONF_A, 0x00);
+        return false;
+    }
     camcc_mclk0_on();
     phy_clocks_on();
     csiphy0_init();
@@ -2370,7 +2485,7 @@ void hakios_camera_sm7150_quiesce(void);
 void
 hakios_camera_sm7150_quiesce(void)
 {
-    if (vfe0 != 0) {
+    if (vfe0 != 0 && (cam_level < CAM_SERVE || camss_on)) {     /* (a read or write without its clocks hangs the bus) */
         VFE_WR(0x2208, 0);                      /* WM0 off */
         __asm__ volatile ("dsb sy" ::: "memory");
         VFE_WR(0x4ac, 1u << 1);
