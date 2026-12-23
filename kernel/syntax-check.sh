@@ -80,7 +80,9 @@ fresh=()
 [ ! -f "$gen/kconfig.h" ] || fresh=(-include "$gen/kconfig.h")
 
 export IPHONEOS_DEPLOYMENT_TARGET=16.5   # (the generic Darwin target, for this version of the SDK)
+# (Apple's own mbuf.h hands an mbuf_t on as a struct mbuf *, which are two types here: a warning to clang 18, an error to 22)
 flags=(--target=arm64-apple-darwin -fsyntax-only -ferror-limit=5 -nostdinc
+	-Wno-error=incompatible-pointer-types
 	-isystem "$(clang -print-resource-dir)/include"
 	-include "$KERNEL_DIR/deps/hostinc/xnu_clang_compat.h" -mkernel
 	-DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DBSD_KERNEL_PRIVATE -DPRIVATE -D__arm64__

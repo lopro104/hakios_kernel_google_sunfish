@@ -1397,11 +1397,11 @@ class Generate(Sandbox):
 
     def test_user_space_gets_what_it_is_told_of_each_board(self):
         text = boards.user_boards_text(*boards.load())
-        self.assertIn('\t{ "phone", 0 },', text)        # a board that says nothing of its screen: no shift
+        self.assertIn('\t{ "phone", 0, 0 },', text)        # a board that says nothing of its screen: no shift
         path = self.dir / 'devices/phone/board.dts'
         path.write_text(path.read_text() + '/ {\n\tscreen {\n\t\tstatusbar-leading-shift = <24>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
-        self.assertIn('\t{ "phone", 24 },', boards.user_boards_text(*boards.load()))
+        self.assertIn('\t{ "phone", 24, 0 },', boards.user_boards_text(*boards.load()))
         path.write_text(path.read_text().replace('<24>', '<2400>'))
         self.assertIn('some tens, not hundreds', self.problems())
 
@@ -2090,9 +2090,10 @@ class Repository(unittest.TestCase):
     def test_the_repository_names_no_phone(self):
         # phones are device packages, kept on the devices branch: what the repository tracks under
         # arch/arm64/boot/dts/ is the emulator's board and the templates
+        # (and in this fork the Redmi Note 10 JE's package, which came merged with its port)
         import files                    # (tools/, on the path: git's list, or a release's)
         tracked = files.listed(['arch/arm64/boot/dts'], root=ROOT)
-        self.assertEqual(sorted({name.split('/')[4] for name in tracked}), ['README.md', '_template', 'qemu-virt'])
+        self.assertEqual(sorted({name.split('/')[4] for name in tracked}), ['README.md', '_template', 'qemu-virt', 'redmi-note-10-je'])
 
     def test_the_tests_phones_are_valid_packages(self):
         boards.MORE_DEVICES.append(ROOT / 'workbench/devices')

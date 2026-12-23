@@ -33,6 +33,9 @@ F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
 F:	components/audio/
 F:	include/board/audio.h
+F:	drivers/board/cs35l41.c
+F:	drivers/board/rt5514.c
+F:	drivers/board/sm7150_adsp.c
 T:	workbench/audio_device_test.c
 T:	workbench/audio_plugin_test.c
 T:	workbench/record_analysis_test.c
@@ -59,6 +62,7 @@ F:	drivers/board/battery.c
 F:	drivers/board/battery_core.h
 F:	drivers/board/plug_watch_core.h
 F:	drivers/iokit/BoardBattery.cpp
+F:	drivers/board/pm6150_battery.c
 T:	workbench/battery_driver_test.c
 T:	workbench/plug_watch_test.c
 K:	battery-uefi; battery=
@@ -121,6 +125,7 @@ F:	drivers/board/camera.c
 F:	drivers/board/torch.c
 F:	components/camera/
 F:	include/board/camera.h
+F:	drivers/board/camera_sm7150.c
 T:	workbench/camera_device_test.c
 T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
@@ -176,6 +181,10 @@ F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	components/metal/
+F:	drivers/board/adreno_a618.c
+F:	drivers/board/cmdpanel.c
+F:	drivers/board/sm7150_venus.c
+F:	drivers/iokit/BoardVideo.cpp
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
 T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
@@ -186,6 +195,7 @@ K:	gpu-a660; gpu=, metal=
 HAPTICS
 F:	drivers/board/haptic.c
 F:	drivers/iokit/BoardHaptics.cpp
+F:	drivers/board/haptic_drv2624.c
 T:	workbench/haptic_driver_test.c
 K:	haptic-aw86927; haptic=
 
@@ -273,11 +283,19 @@ F:	drivers/board/loc.c
 F:	include/board/ipa.h
 F:	include/board/loc.h
 F:	include/board/nas.h
+F:	drivers/board/sm7150_mpss.c
+F:	drivers/board/sm7150_ipa.c
+F:	drivers/board/sm7150_ipa.h
+F:	drivers/board/ipa_v42_*
+F:	drivers/iokit/QcomBaseband.cpp
+F:	drivers/iokit/QcomBaseband.h
+F:	drivers/iokit/coachz_bb_*
 T:	workbench/cell_driver_test.c
 T:	workbench/mpss_driver_test.c
 T:	workbench/nas_test.c
 T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
+T:	workbench/glink_asleep_test.c
 K:	mpss=; modem=; gnss
 
 ORIENTATION AND SENSORS
@@ -290,6 +308,7 @@ F:	drivers/board/bmi160_core.h
 F:	drivers/board/ssc.c
 F:	drivers/board/fastrpc.c
 F:	include/board/motion.h
+F:	drivers/iokit/BoardLightSensor.cpp
 T:	workbench/imu_driver_test.c
 T:	workbench/orientation_test.c
 T:	workbench/sensor_axes_test.c
@@ -298,6 +317,16 @@ T:	workbench/lsm6dso_test.c
 T:	workbench/bmi160_test.c
 T:	workbench/backboard_input_test.c
 K:	orient_; imu-lsm6dso; imu-bmi160; sensors=; orientation_hid=; motion_hid=; gyro_hid=
+
+POWER AND SLEEP
+F:	drivers/board/cpuidle.c
+F:	drivers/board/sleep_stats.c
+F:	drivers/board/sm7150_clocks.h
+F:	drivers/board/sm7150_rpmh.c
+F:	drivers/iokit/MiniPPM.cpp
+T:	workbench/psci_smp_test.c
+D:	Documentation/boot-args.md
+K:	cpuidle=, sleep_deep=, sleep_save=, sleep_wake_after=
 
 QEMU
 F:	tools/qemu-kernel.sh
@@ -406,6 +435,7 @@ F:	workbench/mutants.py
 F:	workbench/fakekernel/
 F:	.github/
 F:	MAINTAINERS
+F:	tools/stacksym.py
 T:	workbench/maintainers_test.py
 T:	workbench/tools_test.py
 T:	workbench/logcheck_test.py
@@ -425,6 +455,7 @@ F:	drivers/board/fts_protocol.h
 F:	drivers/board/ft5x06.c
 F:	drivers/board/ft5x06_report.h
 F:	drivers/board/synaptics_report.h
+F:	drivers/board/ftm5.c
 T:	workbench/touch_goodix_wiring_test.c
 T:	workbench/touch_goodix_poll_test.c
 T:	workbench/touch_reports_test.c
@@ -435,6 +466,13 @@ T:	workbench/touch_fts_thread_test.c
 T:	workbench/touch_ft5x06_test.c
 T:	workbench/synaptics_report_test.c
 K:	touch-goodix, touch-ft3658u, touch-ft5x06; touchscreen=
+
+USB
+F:	drivers/board/sm7150_usb.c
+F:	drivers/board/usbmux_core.h
+F:	drivers/iokit/BoardUSB.cpp
+D:	Documentation/drivers.md
+K:	usb_device=, usb_id=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
@@ -451,6 +489,8 @@ F:	include/board/sta.h
 F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
+F:	drivers/board/sm7150_wlan_util.c
+F:	drivers/board/sm7150_wlan_util.h
 T:	workbench/wifi_driver_test.c
 T:	workbench/apple80211_test.c
 T:	workbench/station_test.c

@@ -247,7 +247,7 @@ class Tree(unittest.TestCase):
         self.assertGreater(len(used), 20)
         self.assertTrue(used <= set(k.symbols), used - set(k.symbols))
         calls = set(re.findall(r'^\t(hakios_[a-z0-9_]+)\(\);', drivers, re.M))
-        self.assertEqual(calls, {'hakios_input_init', 'hakios_board_init', 'hakios_net_init', 'hakios_audio_init'},
+        self.assertEqual(calls, {'hakios_input_init', 'hakios_board_init', 'hakios_net_init', 'hakios_audio_init', 'hakios_cpuidle_start'},
                          'started unasked: only what is not a choice')
 
     def test_each_fragment(self):

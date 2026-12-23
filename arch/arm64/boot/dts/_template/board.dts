@@ -26,7 +26,7 @@
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750; the Pixel 4a's (SM7150):
-	// touch-ftm5, battery-pm6150, wifi-wcn3990, gpu-a618, torch-pm6150l, haptic-drv2624
+	// touch-ftm5, battery-pm6150, wifi-wcn3990, gpu-a618, torch-pm6150l, haptic-drv2624, camera-sm7150
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -42,6 +42,7 @@
 		// max = <2047>;                // qcom,mdss-dsi-bl-max-level (without the panel's high-brightness range)
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
+		// als-gain = <300>;            // optional: percent, what the light sensor reads made up for the glass over it
 		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
 	};
 
@@ -53,7 +54,8 @@
 		// cpu-sensors = <0x7e 0x1e00>; // optional: each group's own sensors, a mask each (bit N: sensor N % 16 of
 		//                              // controller N / 16); without it every group follows the hottest of all
 		// phone-trip = <500 450>; // optional: each group held back from, by the phone's own warmth (hakios_thermal_phone())
-		// trip = <700>; clear = <620>; // optional: held back from, given back at (tenths of a degree)
+		// trip = <700>;           // optional: held back from (tenths of a degree)
+		// clear = <620>;          // optional: given back at, below trip
 	// };
 
 	// The keys, for the feature "buttons-pmic". A peripheral is SPMI slave << 8 | the high byte of its

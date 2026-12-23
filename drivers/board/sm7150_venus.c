@@ -269,7 +269,7 @@ static bool
 vcc_rd(uint32_t offset, uint32_t *value)
 {
 	if (!ahb_on()) {
-		say("venus: STOP: gcc_video_ahb is off (%#010x): the video clock controller is not read\n", rd(gcc + GCC_VIDEO_AHB));
+		say("venus: STOP: gcc_video_ahb is off (0x%08x): the video clock controller is not read\n", rd(gcc + GCC_VIDEO_AHB));
 		return false;
 	}
 	*value = rd(vcc + offset);
@@ -345,9 +345,9 @@ step_probe(void)
 	for (unsigned i = 0; i < 3; i++) {
 		uint32_t v = rd(gcc + gccs[i].offset);
 
-		say("venus: %s %#010x: %s, enable %u, hw_ctl %u\n", gccs[i].name, v, clock_state(v), v & 1, (v >> 1) & 1);
+		say("venus: %s 0x%08x: %s, enable %u, hw_ctl %u\n", gccs[i].name, v, clock_state(v), v & 1, (v >> 1) & 1);
 	}
-	say("venus: mnoc_sf_0_tbu vote %#010x (power %s); efuse %#010x (multipipe %s)\n", rd(gcc + GCC_TBU_SF_VOTE),
+	say("venus: mnoc_sf_0_tbu vote 0x%08x (power %s); efuse 0x%08x (multipipe %s)\n", rd(gcc + GCC_TBU_SF_VOTE),
 	    (rd(gcc + GCC_TBU_SF_VOTE) >> 31) ? "on" : "OFF", rd(efuse), (rd(efuse) & EFUSE_NO_MPIPE) ? "disabled" : "allowed");
 	smrs = rd(smmu + 0x20) & 0xff;
 	for (uint32_t i = 0; i < smrs && i < 128; i++) {
@@ -361,7 +361,7 @@ step_probe(void)
 			if (((id ^ sid) & ~mask & 0x7fff) == 0) {
 				uint32_t s2cr = rd(smmu + SMMU_S2CR(i));
 
-				say("venus: SMMU SMR%u %#010x matches the video SID %#x: S2CR %#010x (type %u, bank %u)\n", i, smr, sid,
+				say("venus: SMMU SMR%u 0x%08x matches the video SID %#x: S2CR 0x%08x (type %u, bank %u)\n", i, smr, sid,
 				    s2cr, (s2cr >> 16) & 3, s2cr & 0xff);
 				matched++;
 				break;
@@ -381,21 +381,21 @@ step_probe(void)
 		(void)vcc_rd(PLL_OPMODE, &op);
 		(void)vcc_rd(IRIS_RCG, &rcg);
 		(void)vcc_rd(IRIS_CFG, &cfg);
-		say("venus: PLL0 mode %#010x (lock %u, out %u, fsm %u), L %#x, opmode %u; iris clock cmd %#010x cfg %#010x "
+		say("venus: PLL0 mode 0x%08x (lock %u, out %u, fsm %u), L %#x, opmode %u; iris clock cmd 0x%08x cfg 0x%08x "
 		    "(source %u, divider field %u)\n", mode, mode >> 31, mode & 1, (mode >> 20) & 1, l & 0xffff, op, rcg, cfg,
 		    (cfg >> 8) & 7, cfg & 0x1f);
 		(void)vcc_rd(GDSC_MVSC, &v);
-		say("venus: GDSC mvsc %#010x", v);
+		say("venus: GDSC mvsc 0x%08x", v);
 		(void)vcc_rd(GDSC_MVS0, &v);
-		say(", mvs0 %#010x", v);
+		say(", mvs0 0x%08x", v);
 		(void)vcc_rd(GDSC_MVS1, &v);
-		say(", mvs1 %#010x\n", v);
+		say(", mvs1 0x%08x\n", v);
 		for (unsigned i = 0; i < BRANCHES; i++) {
 			(void)vcc_rd(branches[i].offset, &v);
-			say("venus: clock %s %#010x: %s\n", branches[i].name, v, clock_state(v));
+			say("venus: clock %s 0x%08x: %s\n", branches[i].name, v, clock_state(v));
 		}
 		(void)vcc_rd(VIDEO_CC_XO, &v);
-		say("venus: clock xo %#010x: %s\n", v, clock_state(v));
+		say("venus: clock xo 0x%08x: %s\n", v, clock_state(v));
 	}
 }
 
@@ -409,13 +409,13 @@ gcc_clock_on(uint32_t offset, const char *name, bool quiet)
 	}
 	for (int i = 0; i < 100; i++) {
 		if (!(rd(gcc + offset) & CLK_OFF)) {
-			note("venus: %s on (%#010x)\n", name, rd(gcc + offset));
+			note("venus: %s on (0x%08x)\n", name, rd(gcc + offset));
 			return true;
 		}
 		sleep_ms(1);
 	}
 	if (!quiet) {
-		say("venus: %s still off after 100 ms (%#010x)\n", name, rd(gcc + offset));
+		say("venus: %s still off after 100 ms (0x%08x)\n", name, rd(gcc + offset));
 	}
 	return false;
 }
@@ -430,7 +430,7 @@ branch_on(const struct branch *b)
 	}
 	if (!vcc_wait(b->offset, CLK_OFF, 0, 100)) {
 		(void)vcc_rd(b->offset, &v);
-		say("venus: STOP: clock %s still off after 100 ms (%#010x)\n", b->name, v);
+		say("venus: STOP: clock %s still off after 100 ms (0x%08x)\n", b->name, v);
 		return false;
 	}
 	return true;
@@ -463,7 +463,7 @@ gdsc_on(uint32_t offset, const char *name)
 	if (v & GDSC_HW_CONTROL) {      /* in hardware mode the domain may collapse under us: software mode, as downstream */
 		(void)vcc_update(offset, GDSC_HW_CONTROL, 0);
 		if (!vcc_rd(offset, &v) || (v & GDSC_HW_CONTROL)) {
-			say("venus: STOP: GDSC %s stays in hardware control (%#010x)\n", name, v);
+			say("venus: STOP: GDSC %s stays in hardware control (0x%08x)\n", name, v);
 			return false;
 		}
 	}
@@ -472,11 +472,11 @@ gdsc_on(uint32_t offset, const char *name)
 	}
 	if (!vcc_wait(offset, GDSC_PWR_ON, GDSC_PWR_ON, 100)) {
 		(void)vcc_rd(offset, &v);
-		say("venus: STOP: GDSC %s not on after 100 ms (%#010x)\n", name, v);
+		say("venus: STOP: GDSC %s not on after 100 ms (0x%08x)\n", name, v);
 		return false;
 	}
 	(void)vcc_rd(offset, &v);
-	note("venus: GDSC %s on (%#010x)\n", name, v);
+	note("venus: GDSC %s on (0x%08x)\n", name, v);
 	return true;
 }
 
@@ -504,7 +504,7 @@ pll_on(uint32_t l)
 		return false;
 	}
 	if (mode & PLL_VOTE_FSM) {
-		say("venus: STOP: PLL0 is in vote mode (%#010x)\n", mode);
+		say("venus: STOP: PLL0 is in vote mode (0x%08x)\n", mode);
 		return false;
 	}
 	if ((op & PLL_RUN) && (mode & PLL_OUTCTRL)) {
@@ -516,7 +516,7 @@ pll_on(uint32_t l)
 		return false;
 	}
 	if (mode & ~(PLL_RESET_N | PLL_UPDATE_BYPASS | PLL_LOCK)) {
-		say("venus: STOP: PLL0 neither in reset nor in standby (mode %#010x)\n", mode);
+		say("venus: STOP: PLL0 neither in reset nor in standby (mode 0x%08x)\n", mode);
 		return false;
 	}
 	wr(vcc + PLL_L, l);
@@ -533,14 +533,14 @@ pll_on(uint32_t l)
 	wr(vcc + PLL_OPMODE, PLL_RUN);
 	if (!vcc_wait(PLL_MODE, PLL_LOCK, PLL_LOCK, 100)) {
 		(void)vcc_rd(PLL_MODE, &mode);
-		say("venus: STOP: PLL0 did not lock in 100 ms (mode %#010x): back to standby\n", mode);
+		say("venus: STOP: PLL0 did not lock in 100 ms (mode 0x%08x): back to standby\n", mode);
 		wr(vcc + PLL_OPMODE, 0);
 		return false;
 	}
 	(void)vcc_update(PLL_USER, PLL_OUTPUTS, PLL_OUTPUTS);
 	(void)vcc_update(PLL_MODE, PLL_OUTCTRL, PLL_OUTCTRL);
 	(void)vcc_rd(PLL_MODE, &mode);
-	note("venus: PLL0 locked, L %#x (%u MHz; mode %#010x)\n", l, l * 192 / 10, mode);
+	note("venus: PLL0 locked, L %#x (%u MHz; mode 0x%08x)\n", l, l * 192 / 10, mode);
 	return true;
 }
 
@@ -572,7 +572,7 @@ iris_clock(uint32_t source, uint32_t divider_field)
 	(void)vcc_update(IRIS_RCG, 1, 1);
 	if (!vcc_wait(IRIS_RCG, 1, 0, 100)) {
 		(void)vcc_rd(IRIS_RCG, &cmd);
-		say("venus: STOP: the iris clock did not take its new source (cmd %#010x)\n", cmd);
+		say("venus: STOP: the iris clock did not take its new source (cmd 0x%08x)\n", cmd);
 		return false;
 	}
 	return true;
@@ -602,7 +602,7 @@ power_off(void)
 		ahb_hw_ctl_was = false;
 	}
 	(void)vote(false, 0);
-	note("venus: powered off (gcc_video_ahb %#010x, gcc_video_axi %#010x)\n", rd(gcc + GCC_VIDEO_AHB), rd(gcc + GCC_VIDEO_AXI));
+	note("venus: powered off (gcc_video_ahb 0x%08x, gcc_video_axi 0x%08x)\n", rd(gcc + GCC_VIDEO_AHB), rd(gcc + GCC_VIDEO_AXI));
 }
 
 static bool
@@ -640,7 +640,7 @@ power_on(void)
 		power_off();
 		return false;
 	}
-	note("venus: POWERED: the wrapper's HW version %#010x\n", rd(core + WRAP_HW_VERSION));
+	note("venus: POWERED: the wrapper's HW version 0x%08x\n", rd(core + WRAP_HW_VERSION));
 	return true;
 }
 
@@ -700,7 +700,7 @@ core_status(const char *when)
 		say("venus: %s: the core not read (a clock or GDSC is off)\n", when);
 		return;
 	}
-	say("venus: %s: CTRL_STATUS %#010x, VERSION_INFO %#010x, CPU_STATUS %#010x, INTR_STATUS %#010x\n", when,
+	say("venus: %s: CTRL_STATUS 0x%08x, VERSION_INFO 0x%08x, CPU_STATUS 0x%08x, INTR_STATUS 0x%08x\n", when,
 	    rd(core + CTRL_STATUS), rd(core + VERSION_INFO), rd(core + WRAP_CPU_STATUS), rd(core + WRAP_INTR_STATUS));
 }
 
@@ -1067,7 +1067,7 @@ hfi_start(void)
 		}
 		sleep_ms(1);
 	}
-	note("venus: CTRL_STATUS %#010x after %u ms (queues at %#llx, seen at %#x)\n", status, waited, qb_pa, q_iova(0));
+	note("venus: CTRL_STATUS 0x%08x after %u ms (queues at %#llx, seen at %#x)\n", status, waited, qb_pa, q_iova(0));
 	if (!(status & ST_INIT) || (status & ST_ERROR)) {
 		say_fault();
 		say_sfr();
@@ -1242,7 +1242,7 @@ balloc(uint32_t size)
 	size = (uint32_t)round_page(size);
 	if (size == 0 || nmems == MEMS || (uint64_t)iova + size > (dc.zc ? LENT_IOVA : BUF_IOVA_END)) {
 		say("venus: no room for a buffer of %u bytes (%d buffers, %u MiB used)\n", size, nmems,
-		    (iova_next - BUF_IOVA) >> 20);
+		    (uint32_t)((iova_next - BUF_IOVA) >> 20));
 		return 0;
 	}
 	if (kmem_alloc(kernel_map, &va, size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -2051,7 +2051,7 @@ session_open(uint32_t width, uint32_t height, int zc, int hevc)
 	}
 	say("venus: a %ux%u %s session for VideoToolbox%s, %u KiB of buffers\n", width, height,
 	    hevc ? "HEVC" : "H.264", dc.zc ? " (zero copy)" : "",
-	    (iova_next - BUF_IOVA) >> 10);
+	    (uint32_t)((iova_next - BUF_IOVA) >> 10));
 	memset(&st, 0, sizeof(st));
 	return 0;
 }

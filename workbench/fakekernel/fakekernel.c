@@ -88,6 +88,16 @@ assert_wait_timeout(void *event, int interruptible __unused, uint32_t interval, 
 	pthread_mutex_unlock(&big);
 }
 
+void
+assert_wait_deadline(void *event, int interruptible __unused, uint64_t deadline)
+{
+	pthread_mutex_lock(&big);
+	wait_event = event;
+	wait_until_ns = deadline;
+	wait_generation = wake_generation;
+	pthread_mutex_unlock(&big);
+}
+
 wait_result_t
 thread_block(thread_continue_t continuation __unused)
 {

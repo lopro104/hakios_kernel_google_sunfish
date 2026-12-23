@@ -438,6 +438,7 @@ done
 # asks whenever an application looks for playback devices. Without the job audiomxd connected again without a pause, holding
 # the queue its other clients wait for: YouTube and TikTok hung at their icons, then audiomxd ended itself (RPCTimeout,
 # routediscoverer .set DiscoveryMode). Found first by the davinci port (485cf451).
+# shellcheck disable=SC2043  # (a list with one job left on it)
 for job in com.apple.PerfPowerServices; do
 	case " ${ALLOW-} " in *" ${job#com.apple.} "*) continue ;; esac      # (ALLOW="PerfPowerServices", boot-arg exec_deny=none: to try it)
 	rm -f "$J/$job.plist" && echo "  no job $job"

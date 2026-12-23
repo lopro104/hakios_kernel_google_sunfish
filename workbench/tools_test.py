@@ -243,7 +243,7 @@ class Repository(unittest.TestCase):
             count = len(re.findall(r'->write_blocks\(', path.read_text()))
             if count:
                 places[path.relative_to(ROOT / 'arch/arm64/boot').as_posix()] = count
-        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1})
+        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/dsu_place.c': 1, 'src/ufs_service.c': 2})
         section = (ROOT / 'arch/arm64/boot/README.md').read_text().split('## What it writes to the phone\'s storage')[1]
         for place in places:
             self.assertIn(f'`{place}`', section, f'arch/arm64/boot/README.md does not say that {place} writes to the storage')
@@ -251,9 +251,16 @@ class Repository(unittest.TestCase):
     def test_no_driver_has_an_address_of_a_chip(self):
         # Where a block of the SoC is comes from the board's data: a driver that names an address is one
         # phone's. (Offsets inside a block, which are the block's own, are not addresses of a chip.)
+        # This fork's drivers of the Pixel 4a are of one chip, and Documentation/drivers.md says so of each ("phone"): by
+        # name, so that an address in any other driver, or in a new one, is still found.
+        one_chip = {'adreno_a618.c', 'camera_sm7150.c', 'cpufreq.c', 'cpuidle.c', 'cs35l41.c', 'ftm5.c', 'ipa_v42_proto.h',
+                    'pm6150_battery.c', 'rt5514.c', 'sleep_stats.c', 'sm7150_adsp.c', 'sm7150_mpss.c', 'sm7150_rpmh.c',
+                    'sm7150_usb.c', 'sm7150_venus.c'}
         named = []
         for path in sorted((ROOT / 'drivers/board').glob('*.[ch]')):
             text = path.read_text()
+            if path.name in one_chip:
+                continue
             named += [f'{path.name}: {line.strip()}' for line in text.split('\n')
                       if re.search(r'#define\s+\w*(PHYS|_PA|_BASE)\s+\(?0x[0-9a-fA-F]{6,}', line) or
                       re.search(r'ml_io_map(_wcomb)?\(\s*0x', line)]

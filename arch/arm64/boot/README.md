@@ -110,16 +110,17 @@ port), stock firmware under QEMU.
 
 ## What it writes to the phone's storage
 
-On a phone as it comes: nothing. The loader has three places where it writes, and each exists only
+On a phone as it comes: nothing. The loader has four places where it writes, and each exists only
 if you made it:
 
 | Where | When | The code |
 | --- | --- | --- |
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
+| The data image of an Android DSU install (`userdata_gsi`) | Only if such an install made one, and only for a kernel that writes to it as its data volume: into the image's own extents. | `src/dsu_place.c`, `src/ufs_service.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
 
-Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fourth place appears
+Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fifth place appears
 without a row here. No partition table is touched, nothing is erased, and no tool in this repository
 flashes anything.
 

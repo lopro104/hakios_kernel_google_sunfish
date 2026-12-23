@@ -1861,7 +1861,7 @@ ring_thread(__unused void *parameter, __unused wait_result_t result)
             hakios_sm7150_smmu_status(&fsr, &far, &gfsr, &gfsynr1);
             snprintf(line, sizeof(line),
                 "camera: frame %llu, line %u ns (%u.%u fps), exposure %u lines gain %u/256, misses %llu, smmu fsr %#x\n",
-                ring_seq, line_ns, 1000000000u / (line_ns * cur_flines), (10000000000ull / ((uint64_t)line_ns * cur_flines)) % 10,
+                ring_seq, line_ns, 1000000000u / (line_ns * cur_flines), (uint32_t)(10000000000ull / ((uint64_t)line_ns * cur_flines) % 10),
                 cur_lines, cur_gain, ring_misses, fsr);
             camlog(line);
         }

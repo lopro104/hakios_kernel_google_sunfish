@@ -442,6 +442,18 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 }
 
 /* the side Darwin talks to (board/bt_host.c): what it was handed, and an error to give back when asked to */
+/* no interrupt controller here: the driver polls its FIFO, as it does where the line cannot be had */
+kern_return_t
+gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused, void *context __unused)
+{
+	return KERN_FAILURE;
+}
+void gic_v3_spi_detach(uint32_t intid __unused) {}
+void gic_v3_spi_mask(uint32_t intid __unused) {}
+void gic_v3_spi_unmask(uint32_t intid __unused) {}
+int board_bt_publish(void) { return 0; }
+void board_bt_unpublish(void) {}
+
 static const struct board_bt_controller *handed;
 static int start_error;
 
