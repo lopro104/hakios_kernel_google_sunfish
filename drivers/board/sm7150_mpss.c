@@ -136,6 +136,7 @@ note(const char *format, ...)
 
 /* Events with the second of the modem's life they happened at (read with sysctl kern.sweet_mpss_events). */
 static char g_events[16384];
+static char g_events_before[4096];       /* its end as the modem was last restarted: what led to the crash */
 static volatile bool g_modem_crashed;      /* the modem reported a crash: do not touch its memory any more */
 static volatile bool g_wlan_crashed;       /* the WLAN protection domain crashed: the modem as a whole is restarted (it escalates the crash) */
 static volatile uint32_t g_wlan_thread_running;   /* set by wlan_start_thread (compare-and-swap), so a second start cannot run a second service thread */
@@ -8346,6 +8347,9 @@ sm7150_wlan_sleep(bool asleep)
 	}
 }
 
+SYSCTL_STRING(_kern_hakios, OID_AUTO, wlan_before_crash, CTLFLAG_RD | CTLFLAG_LOCKED, g_events_before, sizeof(g_events_before),
+    "the end of the event log before the modem's last restart");
+
 static int
 sysctl_wlan_awake_test SYSCTL_HANDLER_ARGS
 {
@@ -9034,6 +9038,23 @@ wlan_tx_pump(void)
 
 /* tear the station down (VDEV_DOWN, PEER_DELETE, VDEV_STOP as ath10k does) so that the next join starts clean */
 static void
+jn_vdev_stop(void)
+{
+	uint8_t c[32];
+	uint32_t v[1] = { 0 };
+
+	if (!jn.vdev_started) {
+		return;
+	}
+	jn.stopped = false;
+	(void)wp_wmi("vdev stop", c, wp_cmd(c, 0x5006, 93, v, 4));
+	for (unsigned t = 0; t < 2000 && !jn.stopped && !wlan_gone(); t += 5) {
+		wp_poll();
+		sleep_ms(5);
+	}
+}
+
+static void
 jn_cleanup(void)
 {
 	const bool old = (hakios_wlan_wake_how & 16) != 0;
@@ -9044,8 +9065,10 @@ jn_cleanup(void)
 		return;
 	}
 	/*
-	 * In mac80211's order (ieee80211_set_disassoc, ath10k): power save off while the peer is still there, our goodbye to the AP,
-	 * the peer, the vdev down, the vdev stopped, power save on again for the idle vdev.
+	 * As qcacld does (wma_delete_bss, wma_remove_bss_peer), which this firmware was made with: the frames on their way are waited
+	 * for, the vdev is stopped, then the peer's queues are flushed, the peer deleted, the vdev taken down. With the peer
+	 * deleted before the stop (mac80211's order) the firmware crashed about there ("EX:wlan_process", PC=0xb00ca484) when the
+	 * AP had thrown us off while the system slept. Before it power save off and, unless the AP ended it, our goodbye.
 	 */
 	if (jn.vdev_up && !old) {
 		(void)wp_wmi("power save off", c, wp_cmd(c, 0x9001, 108, v, 8));
@@ -9064,12 +9087,28 @@ jn_cleanup(void)
 			}
 		}
 	}
+	if (!old) {
+		for (unsigned t = 0; t < 200 && jn.tx_inflight != 0; t += 5) {
+			wp_poll();
+			sleep_ms(5);
+		}
+		jn_vdev_stop();
+	}
 	if (jn.vdev_up && old) {
 		(void)wp_wmi("vdev down", c, wp_cmd(c, 0x5007, 94, v, 4));
 	}
 	if (jn.peer) {
 		v[0] = 0;
 		memcpy(&v[1], jn.bssid, 6);
+		if (!old) {
+			/*
+			 * PEER_FLUSH_TIDS: what is still queued for the peer goes first, all but the management TID (17), as
+			 * qcacld does before it deletes a peer (unless the firmware says it need not; not looked at here).
+			 */
+			uint32_t flush[4] = { v[0], v[1], v[2], ~(1u << 17) };
+
+			(void)wp_wmi("peer flush", c, wp_cmd(c, 0x6003, 99, flush, 16));
+		}
 		jn.peer_mapped = true;                  /* cleared by HTT PEER_UNMAP */
 		(void)wp_wmi("peer delete", c, wp_cmd(c, 0x6002, 98, v, 12));
 		for (unsigned t = 0; t < 1000 && jn.peer_mapped; t += 5) {
@@ -9081,13 +9120,8 @@ jn_cleanup(void)
 	if (jn.vdev_up && !old) {
 		(void)wp_wmi("vdev down", c, wp_cmd(c, 0x5007, 94, v, 4));
 	}
-	if (jn.vdev_started) {
-		jn.stopped = false;
-		(void)wp_wmi("vdev stop", c, wp_cmd(c, 0x5006, 93, v, 4));
-		for (unsigned t = 0; t < 2000 && !jn.stopped; t += 5) {
-			wp_poll();
-			sleep_ms(5);
-		}
+	if (old) {
+		jn_vdev_stop();
 	}
 	if (jn.vdev_started && !old) {
 		/* (ath10k_mac_vif_setup_ps: with it off on a vdev not started the firmware uses more than it need) */
@@ -11257,6 +11291,12 @@ mpss_restart_cleanup(void)
 	g_crash_seen = false;
 	g_modem_crashed = false;
 	g_wlan_crashed = false;
+	{
+		const size_t most = sizeof(g_events_before) - 1, n = MIN(g_events_length, most);
+
+		memcpy(g_events_before, g_events + g_events_length - n, n);
+		g_events_before[n] = 0;
+	}
 	g_events_length = 0;                    /* the 16 KB log was full: keep the story of this restart */
 	g_events[0] = 0;
 	if (g_wlan_probe >= 8) {
