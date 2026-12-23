@@ -140,10 +140,24 @@ written_samples(void)
 	    "and let go: the last of the types, written");
 }
 
-/* five of a driver's fingers held for a second and a half end the run: the GPU first, then back to the loader */
+/* without the boot-arg touch_exit=1 five fingers are five fingers: nothing ends */
+static void
+no_way_out_unasked(void)
+{
+	hakios_input_init();
+	fake_delay_divisor = 2;                 /* the hold: 750 ms here */
+	for (unsigned f = 0; f < 5; f++) {
+		hakios_touch_post(HAKIOS_TOUCH_DOWN, f, 100 * f, 100);
+	}
+	usleep(1200 * 1000);
+	CHECK(returned == 0 && gpu_stopped == 0, "held long after the time: nothing ended: %u", returned);
+}
+
+/* with it five of a driver's fingers held for a second and a half end the run: the GPU first, then back to the loader */
 static void
 five_fingers_end_the_run(void)
 {
+	boot_args = "touch_exit=1";
 	hakios_input_init();
 	fake_delay_divisor = 2;                 /* 1.5 s: 750 ms here (wide: a busy machine's sleeps overrun) */
 	for (unsigned f = 0; f < 5; f++) {
@@ -157,6 +171,7 @@ five_fingers_end_the_run(void)
 static void
 lifted_in_time(void)
 {
+	boot_args = "touch_exit=1";
 	hakios_input_init();
 	fake_delay_divisor = 2;                 /* the hold: 750 ms here */
 	for (unsigned f = 0; f < 5; f++) {
@@ -177,6 +192,7 @@ lifted_in_time(void)
 static void
 a_sixth_finger_changes_nothing(void)
 {
+	boot_args = "touch_exit=1";
 	hakios_input_init();                    /* (the hold: 1.5 s) */
 	for (unsigned f = 0; f < 5; f++) {
 		hakios_touch_post(HAKIOS_TOUCH_DOWN, f, 0, 0);
@@ -191,6 +207,7 @@ a_sixth_finger_changes_nothing(void)
 static void
 six_and_one_lifted(void)
 {
+	boot_args = "touch_exit=1";
 	hakios_input_init();
 	fake_delay_divisor = 2;                 /* the hold: 750 ms here */
 	for (unsigned f = 0; f < 6; f++) {
@@ -204,6 +221,7 @@ six_and_one_lifted(void)
 static void
 finger_32_is_none(void)
 {
+	boot_args = "touch_exit=1";
 	hakios_input_init();
 	fake_delay_divisor = 2;
 	for (unsigned f = 1; f < 5; f++) {
@@ -335,7 +353,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "in_order", in_order }, { "nobody_reads", nobody_reads }, { "written_samples", written_samples },
-		{ "five_fingers_end_the_run", five_fingers_end_the_run }, { "lifted_in_time", lifted_in_time },
+		{ "no_way_out_unasked", no_way_out_unasked }, { "five_fingers_end_the_run", five_fingers_end_the_run }, { "lifted_in_time", lifted_in_time },
 		{ "written_fingers_do_not_count", written_fingers_do_not_count }, { "latency_lines_on", latency_lines_on },
 		{ "a_sixth_finger_changes_nothing", a_sixth_finger_changes_nothing }, { "a_fault_halfway", a_fault_halfway },
 		{ "six_and_one_lifted", six_and_one_lifted }, { "finger_32_is_none", finger_32_is_none },
