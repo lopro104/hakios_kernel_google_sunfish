@@ -243,6 +243,9 @@ extern bool hakios_sleep_parked(void);
 extern void hakios_sleep_parks(uint64_t *parks, uint64_t *misses, int64_t *rc);
 extern void hakios_sleep_loader(bool asleep);
 extern void gic_v3_spi_route_mpidr(uint32_t intid, uint32_t mpidr);
+#define SLEEP_GROUP             0x01000000u     /* a power state's: of the group of cores, not of the core alone */
+#define PSCI_DENIED             (-3)
+static uint32_t group_downs, group_denied;
 static bool loader_parked;
 static uint32_t loader_late;            /* wakes after which it still held the frame, 100 ms on */
 
@@ -295,13 +298,13 @@ static int
 sysctl_sleep_loader SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char out[160];
+	char out[240];
 	uint64_t parks, misses;
 	int64_t rc;
 
 	hakios_sleep_parks(&parks, &misses, &rc);
-	snprintf(out, sizeof(out), "the loader's core: powered down %llu times, not %llu (the last answer then %lld); late back %u times",
-	    parks, misses, rc, loader_late);
+	snprintf(out, sizeof(out), "the loader's core: powered down %llu times, not %llu (the last answer then %lld); late back %u times; "
+	    "the group asked down %u times, denied %u", parks, misses, rc, loader_late, group_downs, group_denied);
 	return SYSCTL_OUT(req, out, strlen(out) + 1);
 }
 
@@ -309,6 +312,7 @@ static int64_t
 sleep_core(uint64_t ticks)
 {
 	struct idle_core *c = &idle_cores[SLEEP_CORE];
+	const uint32_t state = hakios_sleep_deep & ~SLEEP_LOADER_TOO;
 	int64_t rc;
 
 	if (ticks == 0) {
@@ -334,7 +338,17 @@ sleep_core(uint64_t ticks)
 	*(volatile uint32_t *)(c->frame + CNTP_CTL) = CNTP_CTL_ENABLE;
 	sleep_is_down = true;
 	__builtin_arm_dsb(15);   /* dsb sy */
-	rc = hakios_sleep_suspend(sleep_context, hakios_sleep_deep & ~SLEEP_LOADER_TOO);
+	rc = hakios_sleep_suspend(sleep_context, state);
+	if (rc == PSCI_DENIED && (state & SLEEP_GROUP)) {
+		/*
+		 * The group's state is for the last core up only, and the loader's is up for a look, or not yet down: this
+		 * one alone then, and the group the next time.
+		 */
+		group_denied++;
+		rc = hakios_sleep_suspend(sleep_context, POWER_COLLAPSE + 1);
+	} else if (rc == 1 && (state & SLEEP_GROUP)) {
+		group_downs++;
+	}
 	sleep_is_down = false;
 	frame_disarm(c);
 	return rc;
@@ -481,7 +495,9 @@ sysctl_sleep_deep SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (value != 0 && (value & ~SLEEP_LOADER_TOO) != 0x40000003u && (value & ~SLEEP_LOADER_TOO) != 0x40000004u) {
+	/* (0x41000044: the group's L3 cache too, "l3-pc"; only with the loader's core down as well) */
+	if (value != 0 && (value & ~SLEEP_LOADER_TOO) != 0x40000003u && (value & ~SLEEP_LOADER_TOO) != 0x40000004u &&
+	    value != (0x41000044u | SLEEP_LOADER_TOO)) {
 		return EINVAL;
 	}
 	if (value != 0 && hakios_sleep_core == NULL) {
@@ -492,7 +508,7 @@ sysctl_sleep_deep SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_deep, "IU",
-    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail; + 256 the loader's core too");
+    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail; + 256 the loader's core too; 1090519364 all of them and the L3 cache");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep_loader, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_loader, "A",
     "how the loader's core did in the system's sleeps");
 
