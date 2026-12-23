@@ -959,7 +959,7 @@ struct hakios_fastrpc_heap {
  * among them, and wants for that memory of its own and a session with a file server (Android's `adsprpcd audiopd':
  * FASTRPC_INIT_CREATE_STATIC with 2 MiB). The memory is given away for good: TrustZone takes it from us and gives it to the
  * two owners of dt qcom,adsp-remoteheap-vmid, and nothing here may touch it again.
- * boot-arg audiopd: 0 nothing, 1 the memory kept ready, 2 the program told to start the session at once (the default with voice_call=1);
+ * boot-arg audiopd: 0 nothing, 1 the memory kept ready, 2 the program told to start the session at once (the default while calls are on);
  * with 1, sysctl kern.hakios.audiopd=2 and a SIGINFO to the program do it later.
  */
 #define RPC_HEAP_SIZE           0x200000u

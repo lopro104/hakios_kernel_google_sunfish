@@ -14,8 +14,8 @@
  * asks the DSP for them, and nothing here is touched unless it said yes.
  *
  * boot-arg jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the
- * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin is told of the plug (HAKIOS_AUDIO_WAIT_JACK;
- * jack_darwin=0: it is not) once the headphones play, and before they stop. The volume here is jack_volume, the most there is; while
+ * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin is told of the plug (HAKIOS_AUDIO_WAIT_JACK)
+ * once the headphones play, and before they stop. jack_darwin=0: Darwin is never told, and only its sound moves. The volume here is jack_volume, the most there is; while
  * Darwin's route is the headphones theirs is under that, else its speaker's (which only the speaker's amplifiers have) is.
  *
  * By hand (with jack=0, or after jack_check=0): sysctl kern.hakios.jack_check=N

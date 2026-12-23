@@ -13,6 +13,7 @@
  *  - mpss, adsp, cdsp, slpi: the other processors', SMEM items 605 to 608 (rpmh_master_stat.c), a version instead of the
  *    letters. Entered later than left: asleep now.
  */
+#include <kern/clock.h>            /* delay() */
 #include <kern/kalloc.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
