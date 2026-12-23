@@ -338,6 +338,15 @@ gic_v3_spi_route_cpu(uint32_t intid, int cpu)
 	return KERN_SUCCESS;
 }
 
+/* ... or to the core of that MPIDR that the kernel does not run on (the loader's), for the system's sleep */
+void gic_v3_spi_route_mpidr(uint32_t intid, uint32_t mpidr);
+void
+gic_v3_spi_route_mpidr(uint32_t intid, uint32_t mpidr)
+{
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = mpidr & 0xffffff;
+	gic_distributor_settle();
+}
+
 /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */
 void
 gic_v3_spi_detach(uint32_t intid)
@@ -520,7 +529,8 @@ gic_v3_irq_sleep_exit(void)
 
 /*
  * A processor that is powered down asleep is woken by any enabled SPI routed to it, whatever the priority mask was: so
- * only INTID stays enabled meanwhile, the others are as if masked. What they were is what gic_v3_irq_sleep_pending()
+ * only INTID and the one after it stay enabled meanwhile (the timers of the two cores that go down; the same 32), the
+ * others are as if masked. What they were is what gic_v3_irq_sleep_pending()
  * goes by. gic_v3_irq_sleep_all() puts them back. (No other processor runs then.)
  */
 static uint32_t gic_sleep_was[32];
@@ -530,7 +540,7 @@ void
 gic_v3_irq_sleep_only(uint32_t intid)
 {
 	for (uint32_t n = 1; n < 32 && 32 * n <= gic_intid_most; n++) {
-		uint32_t keep = intid / 32 == n ? 1u << (intid % 32) : 0;
+		uint32_t keep = intid / 32 == n ? 3u << (intid % 32) : 0;
 
 		gic_sleep_was[n] = gic_read32(gicd_base + GICD_ISENABLER(n));
 		gic_write32(gicd_base + GICD_ICENABLER(n), gic_sleep_was[n] & ~keep);

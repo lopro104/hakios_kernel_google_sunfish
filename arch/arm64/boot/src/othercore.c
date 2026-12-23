@@ -241,6 +241,83 @@ __asm__ (
         "  b 1b\n"
         );
 
+/*
+ * This core powered down by the firmware (PSCI CPU_SUSPEND) and back: what the code around it takes for granted -- the
+ * translation, the vectors, the stack, the registers a call leaves alone -- is put into memory and written back to it (the
+ * way back starts with the caches off), and core_resume_entry, where the firmware starts the core again, takes it from
+ * there. The loader's addresses are physical ones: the MMU goes on in the middle of it. Returns 1 when the core was down,
+ * the firmware's answer when it never was. x0 = the context (aligned to 64), x1 = the power state. EL1 only.
+ */
+#define PSCI_CPU_SUSPEND   0xC4000001u
+int64_t core_suspend(uint64_t *context, uint64_t state);
+void core_resume_entry(void);
+__asm__ (
+        ".text\n"
+        ".balign 64\n"
+        ".globl core_suspend\n"
+        "core_suspend:\n"
+        "  stp x18, x19, [x0, #0]\n"
+        "  stp x20, x21, [x0, #16]\n"
+        "  stp x22, x23, [x0, #32]\n"
+        "  stp x24, x25, [x0, #48]\n"
+        "  stp x26, x27, [x0, #64]\n"
+        "  stp x28, x29, [x0, #80]\n"
+        "  mov x9, sp\n"
+        "  stp x30, x9, [x0, #96]\n"
+        "  mrs x9, sctlr_el1\n  mrs x10, tcr_el1\n  stp x9, x10, [x0, #112]\n"
+        "  mrs x9, mair_el1\n  mrs x10, ttbr0_el1\n  stp x9, x10, [x0, #128]\n"
+        "  mrs x9, ttbr1_el1\n  mrs x10, vbar_el1\n  stp x9, x10, [x0, #144]\n"
+        "  mrs x9, cpacr_el1\n  mrs x10, cntkctl_el1\n  stp x9, x10, [x0, #160]\n"
+        "  mrs x9, tpidr_el1\n  mrs x10, tpidr_el0\n  stp x9, x10, [x0, #176]\n"
+        "  mrs x9, spsel\n  mrs x10, tpidrro_el0\n  stp x9, x10, [x0, #192]\n"
+        "  mov x9, #0\n"
+        "1: add x10, x0, x9\n"
+        "  dc civac, x10\n"
+        "  add x9, x9, #64\n"
+        "  cmp x9, #256\n"
+        "  b.lo 1b\n"
+        "  dsb sy\n"
+        "  mov x3, x0\n"
+        "  adrp x9, psci_by_hvc\n"
+        "  ldr x9, [x9, :lo12:psci_by_hvc]\n"
+        "  adrp x2, core_resume_entry\n"
+        "  add  x2, x2, :lo12:core_resume_entry\n"
+        "  movz x0, #0x0001\n"
+        "  movk x0, #0xc400, lsl #16\n"
+        "  cbnz x9, 2f\n"
+        "  smc #0\n"
+        "  ret\n"                              /* (x18-x30 are the caller's still: the firmware leaves them alone) */
+        "2: hvc #0\n"
+        "  ret\n"
+        ".balign 64\n"
+        ".globl core_resume_entry\n"
+        "core_resume_entry:\n"                 /* x0 = the context; MMU and caches are off */
+        "  msr daifset, #0xf\n"
+        "  ic iallu\n"
+        "  tlbi vmalle1\n"
+        "  dsb nsh\n"
+        "  isb\n"
+        "  ldp x9, x10, [x0, #128]\n  msr mair_el1, x9\n  msr ttbr0_el1, x10\n"
+        "  ldp x9, x10, [x0, #144]\n  msr ttbr1_el1, x9\n  msr vbar_el1, x10\n"
+        "  ldp x9, x10, [x0, #160]\n  msr cpacr_el1, x9\n  msr cntkctl_el1, x10\n"
+        "  ldp x9, x10, [x0, #176]\n  msr tpidr_el1, x9\n  msr tpidr_el0, x10\n"
+        "  ldp x9, x10, [x0, #112]\n  msr tcr_el1, x10\n"
+        "  isb\n"
+        "  msr sctlr_el1, x9\n"
+        "  isb\n"
+        "  ldp x9, x10, [x0, #192]\n  msr tpidrro_el0, x10\n  msr spsel, x9\n"
+        "  ldp x30, x9, [x0, #96]\n"
+        "  mov sp, x9\n"
+        "  ldp x18, x19, [x0, #0]\n"
+        "  ldp x20, x21, [x0, #16]\n"
+        "  ldp x22, x23, [x0, #32]\n"
+        "  ldp x24, x25, [x0, #48]\n"
+        "  ldp x26, x27, [x0, #64]\n"
+        "  ldp x28, x29, [x0, #80]\n"
+        "  mov x0, #1\n"
+        "  ret\n"
+);
+
 static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2);
 static uint64_t smc_x3;
 static const struct platform *PLAT;
@@ -265,7 +342,14 @@ struct kernel_live {
 	uint64_t screen_geometry;       /* width | height << 16 | bytes per row << 32 of the frame at SCREEN; 0: SCREEN's own */
 	uint64_t magic5;                /* "XNULIVE5": the kernel is new enough to have what follows */
 	uint64_t asleep;                /* the system sleeps: nothing is asked of this core until it is 0 again */
+	uint64_t magic6;                /* "XNULIVE6": the kernel is new enough to have what follows */
+	uint64_t park_timer;            /* asleep, this core may be powered down: the frame (physical) of the memory-mapped timer that wakes it, its interrupt routed here; 0: it may not */
+	uint64_t park_state;            /* ... and the firmware's power state for that */
+	uint64_t parked;                /* ours to write: 1 while the frame is ours, 0 once we are done with it */
+	uint64_t parks, park_misses;    /* ours: how often it was powered down, and how often it was asked for and was not */
+	int64_t  park_rc;               /* ours: the firmware's last answer when it was not */
 };
+#define KERNEL_LIVE_MAGIC6      0x364556494c554e58ULL
 #define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC4      0x344556494c554e58ULL
 #define KERNEL_LIVE_MAGIC5      0x354556494c554e58ULL

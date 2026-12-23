@@ -230,9 +230,80 @@ extern void gic_v3_irq_sleep_all(void);
 #define SLEEP_CORE              0
 #define SLEEP_INTID             (32 + 8 + SLEEP_CORE)
 
+/*
+ * And the core the loader watches from (sleep_deep's SLEEP_LOADER_TOO): it powers itself down, every five seconds up again
+ * for a look at this kernel's signs of life. Its timer is the frame of cpu 1, which is switched off then; the frame's
+ * interrupt goes to that core for as long. Run out early, the frame brings the core back at once.
+ */
+#define SLEEP_LOADER_TOO        0x00000100u     /* (not a bit of any power state here) */
+#define LOADER_FRAME            1
+#define LOADER_MPIDR            0
+extern void hakios_sleep_park(uint64_t timer, uint64_t state);
+extern bool hakios_sleep_parked(void);
+extern void hakios_sleep_parks(uint64_t *parks, uint64_t *misses, int64_t *rc);
+extern void hakios_sleep_loader(bool asleep);
+extern void gic_v3_spi_route_mpidr(uint32_t intid, uint32_t mpidr);
+static bool loader_parked;
+static uint32_t loader_late;            /* wakes after which it still held the frame, 100 ms on */
+
 static uint64_t sleep_context[22] __attribute__((aligned(16)));
 static volatile bool sleep_is_down;
 static bool sleep_begun;
+
+static void
+loader_park(void)
+{
+	if (!(hakios_sleep_deep & SLEEP_LOADER_TOO) || !idle_cores[LOADER_FRAME].ready) {
+		return;
+	}
+	frame_disarm(&idle_cores[LOADER_FRAME]);
+	gic_v3_spi_route_mpidr(SLEEP_INTID + LOADER_FRAME, LOADER_MPIDR);
+	hakios_sleep_park(TIMER_FRAME(LOADER_FRAME), POWER_COLLAPSE + 1);       /* (with its rail) */
+	hakios_sleep_loader(true);
+	loader_parked = true;
+}
+
+static void
+loader_unpark(void)
+{
+	struct idle_core *c = &idle_cores[LOADER_FRAME];
+	uint64_t until;
+
+	if (!loader_parked) {
+		return;
+	}
+	loader_parked = false;
+	hakios_sleep_loader(false);
+	__builtin_arm_dsb(15);
+	*(volatile uint32_t *)(c->frame + CNTP_TVAL) = 0;
+	*(volatile uint32_t *)(c->frame + CNTP_CTL) = CNTP_CTL_ENABLE;
+	__builtin_arm_dsb(15);
+	until = __builtin_arm_rsr64("CNTVCT_EL0") + FRAME_HZ / 10;
+	while (hakios_sleep_parked() && __builtin_arm_rsr64("CNTVCT_EL0") < until) {
+		__builtin_arm_isb(15);
+	}
+	if (hakios_sleep_parked()) {
+		loader_late++;
+	}
+	hakios_sleep_park(0, 0);
+	frame_disarm(c);
+	(void)gic_v3_spi_route_cpu(SLEEP_INTID + LOADER_FRAME, LOADER_FRAME);
+}
+
+/* for kern.hakios.sleep_deep_loader */
+static int
+sysctl_sleep_loader SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char out[160];
+	uint64_t parks, misses;
+	int64_t rc;
+
+	hakios_sleep_parks(&parks, &misses, &rc);
+	snprintf(out, sizeof(out), "the loader's core: powered down %llu times, not %llu (the last answer then %lld); late back %u times",
+	    parks, misses, rc, loader_late);
+	return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
 
 static int64_t
 sleep_core(uint64_t ticks)
@@ -243,6 +314,7 @@ sleep_core(uint64_t ticks)
 	if (ticks == 0) {
 		if (sleep_begun) {
 			sleep_begun = false;
+			loader_unpark();
 			frame_disarm(c);
 			gic_v3_irq_sleep_all();
 			hakios_sleep_reset_handler(false);
@@ -253,6 +325,7 @@ sleep_core(uint64_t ticks)
 		sleep_begun = true;
 		gic_v3_irq_sleep_only(SLEEP_INTID);
 		hakios_sleep_reset_handler(true);
+		loader_park();
 	}
 	/* (the processor's own timer quiet: the way back switches it on again, and what it was last set for is long past) */
 	__builtin_arm_wsr64("CNTV_CTL_EL0", 2);
@@ -261,7 +334,7 @@ sleep_core(uint64_t ticks)
 	*(volatile uint32_t *)(c->frame + CNTP_CTL) = CNTP_CTL_ENABLE;
 	sleep_is_down = true;
 	__builtin_arm_dsb(15);   /* dsb sy */
-	rc = hakios_sleep_suspend(sleep_context, hakios_sleep_deep);
+	rc = hakios_sleep_suspend(sleep_context, hakios_sleep_deep & ~SLEEP_LOADER_TOO);
 	sleep_is_down = false;
 	frame_disarm(c);
 	return rc;
@@ -408,7 +481,7 @@ sysctl_sleep_deep SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (value != 0 && value != 0x40000003u && value != 0x40000004u) {
+	if (value != 0 && (value & ~SLEEP_LOADER_TOO) != 0x40000003u && (value & ~SLEEP_LOADER_TOO) != 0x40000004u) {
 		return EINVAL;
 	}
 	if (value != 0 && hakios_sleep_core == NULL) {
@@ -419,7 +492,9 @@ sysctl_sleep_deep SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_deep, "IU",
-    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail");
+    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail; + 256 the loader's core too");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep_loader, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_loader, "A",
+    "how the loader's core did in the system's sleeps");
 
 extern size_t hakios_wakewho_print(char *out, size_t size);     /* osfmk/kern/timer_call.c, boot-arg wakewho=1 */
 

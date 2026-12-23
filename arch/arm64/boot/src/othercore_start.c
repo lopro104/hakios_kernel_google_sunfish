@@ -52,6 +52,68 @@ event_stream_on(uint64_t evnti)         /* an event each 2^(evnti + 1) counts: 9
 	}
 }
 
+/*
+ * The system sleeps and its kernel lets this core be powered down (kernel_live's park_timer): down until its timer's
+ * frame has run out, PARK_SECONDS from now or at once when the kernel wants this core back, and then one round of the watch
+ * loop -- so that a kernel that hangs asleep is still found out (SILENCE_SECONDS; it beats every ten seconds). The frame is
+ * one of a core that the kernel has switched off; the kernel takes it back once `parked' says 0. The interrupt is only to
+ * bring the core up: it is never taken, this core has them masked and the group is off again before the loop goes on.
+ */
+#define PARK_SECONDS            5
+#define PARK_MISSES_MOST        20
+#define FRAME_CNTP_TVAL         0x28
+#define FRAME_CNTP_CTL          0x2c
+
+static int
+may_park(const struct kernel_live *live)
+{
+	uint64_t el;
+
+	__asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
+	return live->magic6 == KERNEL_LIVE_MAGIC6 && live->park_timer != 0 && ((el >> 2) & 3) == 1;
+}
+
+/* false: the firmware does not do it, or something pending keeps bringing the core back: not again in this sleep */
+static int
+park_core(struct kernel_live *live)
+{
+	static uint64_t context[32] __attribute__((aligned(64)));
+	static unsigned misses;
+	const uint64_t frame = live->park_timer;
+	uint64_t pmr;
+	int64_t rc = 0;
+
+	live->parked = 1;
+	*(volatile uint32_t *)(frame + FRAME_CNTP_TVAL) = (uint32_t)(PARK_SECONDS * READ_SYSREG(CNTFRQ_EL0));
+	*(volatile uint32_t *)(frame + FRAME_CNTP_CTL) = 1;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	/* (looked at after the frame is set: a kernel that is waking has written this first, and then the frame) */
+	if (*(volatile uint64_t *)&live->asleep != 0) {
+		pmr = READ_SYSREG(S3_0_C4_C6_0);                /* ICC_PMR_EL1 */
+		__asm__ volatile ("msr S3_0_C4_C6_0, %0" : : "r" ((uint64_t)0xff));
+		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)1));         /* ICC_IGRPEN1_EL1 */
+		rc = core_suspend(context, live->park_state);
+		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+		__asm__ volatile ("msr S3_0_C4_C6_0, %0\nisb" : : "r" (pmr));
+		if (rc == 1) {
+			live->parks++;
+			misses = 0;
+		} else {
+			live->park_misses++;
+			live->park_rc = rc;
+			misses++;
+		}
+	}
+	*(volatile uint32_t *)(frame + FRAME_CNTP_CTL) = 0;
+	(void)*(volatile uint32_t *)(frame + FRAME_CNTP_CTL);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (rc < 0 || misses >= PARK_MISSES_MOST) {
+		misses = 0;
+		return 0;
+	}
+	return 1;
+}
+
 /* A call of the firmware's power interface, the way this platform makes them. */
 static int64_t
 psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
@@ -89,7 +151,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
-	int arrived = 0, watching_only = 0, asleep = 0;
+	int arrived = 0, watching_only = 0, asleep = 0, parks = 0;
 
 	running_live = live;
 	running_slide = slide;
@@ -213,8 +275,14 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		if (watching_only && live != NULL && asleep != (live->magic5 == KERNEL_LIVE_MAGIC5 && live->asleep != 0)) {
 			asleep = !asleep;
 			event_stream_on(asleep ? 15 : 9);
+			parks = asleep && may_park(live);
+			if (!asleep && live->magic6 == KERNEL_LIVE_MAGIC6) {
+				((struct kernel_live *)(uintptr_t)live)->parked = 0;    /* (the frame is the kernel's again) */
+			}
 		}
-		if (asleep) {
+		if (asleep && parks) {
+			parks = park_core((struct kernel_live *)(uintptr_t)live);
+		} else if (asleep) {
 			__asm__ volatile ("wfe" ::: "memory");
 		} else if (block_enabled) {
 			/*

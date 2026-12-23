@@ -410,6 +410,13 @@ struct loader_live {
 	volatile uint64_t screen_geometry;
 	uint64_t magic5;                /* "XNULIVE5": what follows is there */
 	volatile uint64_t asleep;       /* not 0: the system sleeps, nothing is asked of the loader until it is 0 again */
+	uint64_t magic6;                /* "XNULIVE6": what follows is there */
+	/* asleep, the loader's core may be powered down (PARK_STATE, the firmware's power state) and wakes by this frame of the
+	 * memory-mapped timer (physical), whose interrupt is routed to it meanwhile; 0: it may not. The rest is the loader's
+	 * to write: PARKED while the frame is its, how often it was down, how often not, and the firmware's answer then */
+	volatile uint64_t park_timer, park_state;
+	volatile uint64_t parked, parks, park_misses;
+	volatile int64_t park_rc;
 };
 
 /*
@@ -428,6 +435,7 @@ struct loader_live loader_live = {
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
 	.magic5 = 0x354556494c554e58ULL,
+	.magic6 = 0x364556494c554e58ULL,
 };
 
 void loader_screen_shown(uint64_t phys);
@@ -1117,6 +1125,31 @@ hakios_sleep_alive(bool feed)
 
 /* The same processor, on the way in and out: a loader that serves the storage on its core may look for requests seldom. */
 void hakios_sleep_loader(bool asleep);
+void hakios_sleep_park(uint64_t timer, uint64_t state);
+bool hakios_sleep_parked(void);
+void hakios_sleep_parks(uint64_t *parks, uint64_t *misses, int64_t *rc);
+
+/* Before that, when its core may be powered down: how, and by what it wakes (bsd/dev/board/cpuidle.c). */
+void
+hakios_sleep_park(uint64_t timer, uint64_t state)
+{
+	loader_live.park_state = state;
+	loader_live.park_timer = timer;
+}
+
+bool
+hakios_sleep_parked(void)
+{
+	return loader_live.parked != 0;
+}
+
+void
+hakios_sleep_parks(uint64_t *parks, uint64_t *misses, int64_t *rc)
+{
+	*parks = loader_live.parks;
+	*misses = loader_live.park_misses;
+	*rc = loader_live.park_rc;
+}
 
 void
 hakios_sleep_loader(bool asleep)
