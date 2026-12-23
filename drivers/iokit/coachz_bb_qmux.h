@@ -117,7 +117,8 @@ static inline int cbq_bind_message(uint32_t service, uint32_t message)
 }
 
 struct cbq_server { uint32_t service, version, instance, node, port; uint8_t present; };
-struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending; uint32_t bind; uint8_t sub; };
+struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending; uint32_t bind; uint8_t sub, refused; };
+/* refused: the modem would not bind this client to its SIM (cbq_voice_bound) */
 /* sub: the bind request's first TLV value + 1 (0: not bound). NAS/WMS: 1 = primary, 2 = secondary; DMS: 2 = 1st, 3 = 2nd */
 struct cbq_shared { uint8_t used, channel, service, release_pending; uint16_t next_txn; uint32_t bind; uint8_t sub;
                     uint8_t ind_on[0x40]; };   /* NAS Register Indications: the TLVs (0x10..0x3f) a client turned on */
@@ -515,6 +516,38 @@ static inline struct cbq_result cbq_from_modem(struct cbq_bridge *b, uint32_t lo
     for (uint32_t i = 0; i < n; i++) out[CBQ_HDR + i] = sdu[i];
     r.kind = CBQ_TO_HOST; r.len = CBQ_HDR + n; r.channel = c->channel; r.service = c->service; r.cid = c->cid;
     return r;
+}
+
+/*
+ * Calls of a SIM the modem does not know. CommCenter has a VOICE client for each of its two SIM slots and binds each to its own
+ * (Bind Subscription, 0x44, TLV 0x01: 0 or 1). This modem takes the first and refuses the second (0x5e, every start), and a client
+ * bound to nothing hears of every call: iOS had each incoming call twice, one per slot, the second one "waiting", and answering
+ * ("hold one, take the other") ended the only real one as busy (12-23). So a client whose bind was refused has no calls: its
+ * indications are dropped and its Get All Call Info (0x2f) is answered with none. A bind the modem takes changes nothing, so with
+ * two SIMs it knows each slot has its own calls.
+ *
+ * A message from the modem for the client at `local_port`: 0 = pass it on, CBQ_NOT_ITS_CALL = drop it, else `out` holds that many
+ * bytes to pass on instead.
+ */
+#define CBQ_NOT_ITS_CALL 0xffffffffu
+static inline uint32_t cbq_voice_bound(struct cbq_bridge *b, uint32_t local_port, const uint8_t *sdu, uint32_t n, uint8_t *out, uint32_t room)
+{
+    const uint32_t slot = local_port - CBQ_PORT_BASE;
+    if (local_port < CBQ_PORT_BASE || slot >= CBQ_MAX_CLIENTS || !b->client[slot].used || b->client[slot].service != 9u || n < CBQ_SDU_HDR)
+        return 0;
+    struct cbq_client *c = &b->client[slot];
+    const uint32_t message = cbq_rd16(sdu + 3);
+    if (sdu[0] == CBQ_QMI_RESPONSE && message == 0x44u) {
+        for (uint32_t at = CBQ_SDU_HDR; at + 3u <= n; at += 3u + cbq_rd16(sdu + at + 1))   /* TLV 0x02: result, error */
+            if (sdu[at] == 0x02u && cbq_rd16(sdu + at + 1) == 4u && at + 7u <= n) { c->refused = cbq_rd16(sdu + at + 3) != 0; break; }
+        return 0;
+    }
+    if (!c->refused) return 0;
+    if (sdu[0] == CBQ_QMI_INDICATION) return CBQ_NOT_ITS_CALL;
+    if (sdu[0] != CBQ_QMI_RESPONSE || message != 0x2fu || room < CBQ_SDU_HDR + 7u) return 0;
+    for (uint32_t i = 0; i < 5u; i++) out[i] = sdu[i];
+    cbq_wr16(out + 5, 7u);
+    return CBQ_SDU_HDR + cbq_tlv_result(out + CBQ_SDU_HDR, 0);
 }
 
 /* A private-service message from the bridge: `type` CBQ_QMI_RESPONSE (result `error`, then `tlvs`) or CBQ_QMI_INDICATION (`tlvs` only,

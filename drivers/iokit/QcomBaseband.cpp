@@ -1855,6 +1855,15 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
     bb_format_note(r.service, static_cast<const uint8_t *>(body), size);
     bb_calls(r.service, static_cast<const uint8_t *>(body), size);
+    // Another SIM's calls are not this client's (cbq_voice_bound)
+    const uint32_t instead = cbq_voice_bound(&bb_qmux, dst_port, static_cast<const uint8_t *>(body), size, bb_fix, sizeof bb_fix);
+    if (instead == CBQ_NOT_ITS_CALL) return;
+    if (instead) {
+      cbq_frame_header(bb_out, instead, r.service, r.cid);
+      memcpy(bb_out + CBQ_HDR, bb_fix, instead);
+      bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, CBQ_HDR + instead);
+      return;
+    }
     // A temporary eUICC card-status indication is not the restored logical SIM.
     const uint8_t *sdu = static_cast<const uint8_t *>(body);
     if (bb_esim.freeze && r.service == CBE_SVC_UIM && size >= 7 &&
