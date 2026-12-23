@@ -3115,6 +3115,9 @@ darwin_fill(int16_t *p)
 }
 
 static bool darwin_mode, period_had_sound;
+extern volatile uint32_t hakios_jack_tone;
+volatile uint32_t hakios_jack_tone;
+static struct { bool port, path, routed; uint32_t path_id, speaker_id; } headphones;    /* headphones_up() */
 
 /* A period of 1 kHz at -20 dBFS in both channels (or of silence), where the DSP reads it, and the write that says so. */
 static bool
@@ -3127,6 +3130,20 @@ tone_write(uint32_t period, bool sound)
 
 	if (darwin_mode) {
 		period_had_sound = darwin_fill(p);
+		if (headphones.routed) {
+			period_had_sound = false;       /* the speakers' amplifiers rest: nothing goes to them */
+		}
+		if (hakios_jack_tone != 0 && headphones.routed) {       /* the jack's test: 1 kHz at -20 dBFS, a second left, a second right */
+			uint32_t left = hakios_jack_tone--;
+
+			for (uint32_t f = 0; f < PERIOD_FRAMES; f++) {
+				uint32_t k = tone_at++ % 48, q = k % 24;
+				int16_t v = k < 24 ? quarter[q <= 12 ? q : 24 - q] : (int16_t)-quarter[q <= 12 ? q : 24 - q];
+
+				p[2 * f] = left > 100 ? v : 0;
+				p[2 * f + 1] = left > 100 ? 0 : v;
+			}
+		}
 	}
 	for (uint32_t f = 0; f < PERIOD_FRAMES && !darwin_mode; f++) {
 		uint32_t k = tone_at++ % 48, q = k % 24;
@@ -3791,6 +3808,7 @@ step_tone(bool darwin)
 	}
 	if (path_open) {
 		route.path[0] = (uint16_t)path_id;
+		headphones.speaker_id = path_id;
 		stream_open = basic_ok("the stream opened for writing", APR_SVC_ASM, STREAM_PORT, ASM_OPEN_WRITE, &open, sizeof(open));
 	}
 	if (stream_open && basic_ok("the stream routed to the path", APR_SVC_ADM, 0, ADM_ROUTE, &route, sizeof(route)) &&
@@ -4144,6 +4162,59 @@ macro_clock(uint32_t id, uint32_t hz, bool enable)
 	return afe_do(what, 0, AFE_SVC_SET_PARAM, body, sizeof(body));
 }
 
+/* Darwin's stream moved from the speaker's path to the headphones': the codec's DMA port and a path of its own, and back */
+#define AFE_PORT_HEADPHONES     0xb030          /* RX_CDC_DMA_RX_0 */
+
+static bool
+playback_route(uint32_t path)
+{
+	struct { uint32_t matrix, sessions; uint16_t session, paths, path[2]; } __attribute__((packed)) route = { 0, 1, 1, 1, { (uint16_t)path, 0 } };
+
+	return basic_ok("the sound's stream moved to another path", APR_SVC_ADM, 0, ADM_ROUTE, &route, sizeof(route));
+}
+
+static void
+headphones_down(void)
+{
+	uint16_t stop[2] = { AFE_PORT_HEADPHONES, 0 };
+
+	if (headphones.routed) {
+		(void)playback_route(headphones.speaker_id);
+		headphones.routed = false;
+	}
+	if (headphones.path) {
+		(void)basic_ok("the headphones' path closed", APR_SVC_ADM, (uint16_t)headphones.path_id, ADM_CLOSE, NULL, 0);
+		headphones.path = false;
+	}
+	if (headphones.port) {
+		(void)afe_do("the headphones' port stopped", AFE_PORT_HEADPHONES, AFE_PORT_STOP, stop, sizeof(stop));
+		headphones.port = false;
+	}
+}
+
+static bool
+headphones_up(void)
+{
+	struct { uint32_t version, rate; uint16_t bits, format, channels, mask; } __attribute__((packed)) port = { 1, 48000, 16, 0, 2, 3 };
+	struct { uint16_t flags, mode, endpoint1, endpoint2; uint32_t topology; uint16_t channels, bits; uint32_t rate; uint8_t channel_map[8]; }
+	__attribute__((packed)) path = { 0, 1 /* playback */, AFE_PORT_HEADPHONES, 0xffff, 0x00010312 /* no processing */, 2, 16, 48000, { 1, 2 } };
+	uint16_t start[2] = { AFE_PORT_HEADPHONES, 0 };
+
+	headphones.port = afe_port_param("the headphones' port: 48 kHz, 16 bits, stereo", AFE_PORT_HEADPHONES, 0x0001020C, 0x000102B8, &port,
+	    sizeof(port)) && afe_do("the headphones' port started", AFE_PORT_HEADPHONES, AFE_PORT_START, start, sizeof(start));
+	if (headphones.port && apr_call(APR_SVC_ADM, AFE_PORT_HEADPHONES, ADM_OPEN, &path, sizeof(path)) && apr.last_opcode == 0x00010329u &&
+	    apr.last_words[0] == 0) {
+		headphones.path = true;
+		headphones.path_id = apr.last_words[1] & 0xffff;
+	}
+	headphones.routed = headphones.path && playback_route(headphones.path_id);
+	say("adsp: sound: %s\n", headphones.routed ? "to the headphones" : "NOT to the headphones");
+	if (!headphones.routed) {
+		headphones_down();
+	}
+	return headphones.routed;
+}
+
 static void
 macros_poll(void)
 {
@@ -4158,6 +4229,9 @@ macros_poll(void)
 	}
 	__asm__ volatile ("dmb ish" ::: "memory");
 	macros_ok = true;
+	if (!(wanted & 4)) {
+		headphones_down();              /* (before the clocks its port runs on) */
+	}
 	if (wanted != 0 && !macros_voted) {
 		struct { uint32_t block; char name[8]; } vote = { 3, "hakjack" };
 
@@ -4177,6 +4251,9 @@ macros_poll(void)
 			macros_on &= ~(1u << i);
 		}
 	}
+	if ((wanted & 4) && macros_ok && !headphones.routed) {
+		macros_ok = headphones_up();
+	}
 	if (wanted == 0 && macros_voted) {
 		uint32_t devote[2] = { 3, macros_handle };
 
@@ -4188,7 +4265,7 @@ macros_poll(void)
 }
 
 bool hakios_lpass_macros(uint32_t which);
-/* one caller at a time (the jack's thread): bit 0 the TX macro, bit 1 the RX macro, 0 neither; false when not all were given */
+/* one caller at a time (the jack's thread): bit 0 the TX macro, bit 1 the RX macro, bit 2 the sound to the headphones, 0 nothing; false when not all were given */
 bool
 hakios_lpass_macros(uint32_t which)
 {

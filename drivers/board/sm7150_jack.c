@@ -17,7 +17,14 @@
  *   1   the TX bus up, the codec out of reset, its ID read; all undone
  *   2   ... and the plug detector watched for kern.hakios.jack_secs (60): kern.hakios.jack is 0 empty, 1 headphones, 2 headset
  *   3   the RX macro's registers read and the RX bus up, the codec's second device looked for; all undone. No sound.
+ *   4   as 2, and while a plug is in, the sound goes to it instead of the speaker: first two seconds of a tone, left then right, then
+ *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-40; Android's is -10).
  * What a run found: kern.hakios.jack_log.
+ *
+ * The way of the samples: the DSP's stream -> AFE port 0xb030 (RX_CDC_DMA_RX_0) -> the RX macro's inputs RX0 and RX1 -> its two
+ * interpolators (volume, compander, class H) -> the RX bus's ports 1 (samples), 2 (class H) and 3 (compander) -> the codec's two
+ * DACs and amplifiers. Everything as Android's mixer path "headphones" sets it (CLS_H_LOHIFI, both companders on). At 48 kHz the RX
+ * macro runs on the TX macro's clock (bolero_mclk_mux_tbl); its own 22.5792 MHz one is for 44.1 kHz and is not used.
  */
 #include <sys/param.h>
 #include <stdarg.h>
@@ -35,7 +42,11 @@ extern kern_return_t thread_terminate(thread_t);
 
 SYSCTL_DECL(_kern_hakios);
 
-extern bool hakios_lpass_macros(uint32_t which);        /* sm7150_adsp.c: bit 0 the TX macro's clocks, bit 1 the RX macro's; 0 all given back */
+/* sm7150_adsp.c: bit 0 the TX macro's clocks, bit 1 the RX macro's own, bit 2 Darwin's stream to the headphones' port; 0 all given back */
+extern bool hakios_lpass_macros(uint32_t which);
+extern volatile uint32_t hakios_jack_tone;      /* sm7150_adsp.c: periods (10 ms) of the test tone still to play, the first half left */
+extern int hakios_rpmh_vreg_set(const char *res, unsigned mv);  /* sm7150_rpmh.c */
+extern int hakios_rpmh_vreg_off(const char *res);
 
 #define TX_MACRO_PA     0x62ec0000ul
 #define TX_SWR_PA       0x62ed0000ul
@@ -53,6 +64,8 @@ static uint32_t jack_log_used;
 static uint32_t jack_secs = 60;
 static int jack_state = -1;
 static uint32_t jack_running;           /* one run at a time */
+static int jack_volume = -40;
+static bool lax;                        /* the headphones' steps: what does not read back is said, not a stop */
 static bool broken;                     /* something did not read back: no more steps, only the way back */
 
 static void __printflike(1, 2)
@@ -115,8 +128,8 @@ bits(vm_offset_t at, uint32_t mask, uint32_t value, const char *what)
 	wr(at, (before & ~mask) | (value & mask));
 	after = rd(at);
 	if ((after & mask) != (value & mask)) {
-		say("%s: %#x written over %#x, but it reads %#x: stopping", what, value, before, after);
-		broken = true;
+		say("%s: %#x written over %#x, but it reads %#x: %s", what, value, before, after, lax ? "going on" : "stopping");
+		broken = !lax;
 	}
 	return !broken;
 }
@@ -406,9 +419,11 @@ codec_bits(uint16_t reg, uint8_t mask, uint8_t value)
 		return true;
 	}
 	bus_write(&tx_bus, reg, (uint8_t)((before & ~mask) | (value & mask)));
-	if (!bus_read(&tx_bus, reg, &after) || (after & mask) != (value & mask)) {
-		say("the codec's %#x: %#x written over %#x, but it reads %#x: stopping", reg, value, before, after);
+	if (!bus_read(&tx_bus, reg, &after)) {
 		broken = true;
+	} else if ((after & mask) != (value & mask)) {
+		say("the codec's %#x: %#x written over %#x, but it reads %#x: %s", reg, value, before, after, lax ? "going on" : "stopping");
+		broken = !lax;
 	}
 	return !broken;
 }
@@ -478,11 +493,258 @@ mbhc_measure(void)
 	return read ? (int)((uint32_t)adc * 125u * 2700u / 18000u) : -1;
 }
 
+/* ---- the sound: the RX macro, the RX bus's ports, the codec's amplifiers ---- */
+
+struct port { uint8_t channels, interval, offset1, offset2, hstart, hstop, word, pack, lane; };
+#define NONE    0xff
+/* the master's port n + 1 and the codec's port n; swrm_port_config.h rx_frame_params, the tree's port mappings */
+static const struct port rx_ports[3] = {
+	{ 3, 3, 0, 0, NONE, NONE, 1, NONE, 1 },         /* the samples: left, right */
+	{ 1, 31, 0, 0, 3, 6, 7, 0, 0 },                 /* class H */
+	{ 3, 31, 11, 11, NONE, NONE, 4, 1, 0 },         /* the companders' gains: left, right */
+};
+
+/* swrm_copy_data_port_config() */
 static void
-mbhc_watch(void)
+ports_write(uint8_t bank, bool on)
+{
+	struct bus *b = &rx_bus;
+
+	for (uint32_t n = 0; n < 3; n++) {
+		const struct port *p = &rx_ports[n];
+		uint16_t codec = (uint16_t)(0x100 * n + 0x10 * bank);
+		vm_offset_t master = b->swr + 0x100 * n + 0x40 * bank;
+		uint8_t channels = on ? p->channels : 0;
+
+		bus_write(b, codec + 0x120, channels);
+		if (on) {
+			bus_write(b, codec + 0x122, p->interval);
+			bus_write(b, codec + 0x124, p->offset1);
+			bus_write(b, codec + 0x125, p->offset2);
+			if (p->hstart != NONE) {
+				bus_write(b, codec + 0x126, (uint8_t)(p->hstart << 4 | p->hstop));
+			}
+			bus_write(b, (uint16_t)(0x100 * n + 0x103), p->word);
+			if (p->pack != NONE) {
+				bus_write(b, codec + 0x127, p->pack);
+			}
+			bus_write(b, codec + 0x128, p->lane);
+		}
+		wr(master + 0x1124, (uint32_t)channels << 24 | (uint32_t)p->offset2 << 16 | (uint32_t)p->offset1 << 8 | p->interval);
+		if (on) {
+			wr(master + 0x1128, p->lane);
+			wr(b->swr + 0x100 * n + 0x112c, p->word);
+			wr(master + 0x1134, p->hstart != NONE ? (uint32_t)p->hstop << 4 | p->hstart : 0xf0);
+			if (p->pack != NONE) {
+				wr(master + 0x1138, p->pack);
+			}
+		}
+	}
+}
+
+/* swrm_slvdev_datapath_control(): the ports into the bank not in use, its frame, the switch to it, the ports into the other */
+static bool
+ports_switch(bool on)
+{
+	struct bus *b = &rx_bus;
+	uint8_t bank = rd(b->swr + 0x104c) & 1 ? 0 : 1, columns = on ? 7 : 0;
+	uint32_t ssp = 9600000 * 2 / (50 * (on ? 16 : 2) * 4000), device = b->device;
+	uint32_t frame = (rd(b->swr + SWR_FRAME + 0x40 * bank) & ~0xff00ffu) | 1u << 3 | columns | (ssp - 1) << 16;
+	bool switched;
+
+	b->device = 15;                                 /* to all on the bus: their clock halved in that bank */
+	if (on) {
+		bus_write(b, (uint16_t)(0xe0 + 0x10 * bank), 1);
+	}
+	b->device = (uint8_t)device;
+	ports_write(bank, on);
+	wr(b->swr + SWR_FRAME + 0x40 * bank, frame);
+	/* (the switch is the broadcast with id 15) */
+	wr(b->swr + SWR_WR_CMD, (0x60u + 0x10u * bank) | 15u << 16 | 15u << 20 | (uint32_t)(1u << 3 | columns) << 24);
+	wait_us(2000);
+	switched = (rd(b->swr + 0x104c) & 1) == bank;
+	say("the RX bus %s bank %u (frame %#x, interrupts %#x)", switched ? "is in" : "DID NOT SWITCH to", bank, frame, rd(b->swr + SWR_INT_STATUS));
+	ports_write(bank ? 0 : 1, on);
+	return switched;
+}
+
+#define RX(n)   (rx_bus.macro + 0x400 + 0x80 * (n))     /* interpolator n: 0 left, 1 right */
+static int volume_now;
+
+static void
+volume_set(int db)
+{
+	volume_now = MIN(MAX(db, -84), 0);
+	for (uint32_t n = 0; n < 2; n++) {
+		wr(RX(n) + 0x14, (uint8_t)(int8_t)volume_now);
+	}
+}
+
+/* rx_macro_init(), the mixer path's routes, rx_macro_enable_interp_clk(): muted */
+static bool
+macro_sound_on(void)
+{
+	vm_offset_t m = rx_bus.macro;
+
+	for (uint32_t n = 0; n < 2; n++) {
+		vm_offset_t path = RX(n), comp = m + 0x800 + 0x40 * n;
+
+		if (!bits(path + 0x34, 0x07, 0x02, "SEC7") || !bits(path + 0x10, 0x03, 0x02, "CFG3") ||
+		    !bits(m + 0x180 + 8 * n, 0xff, 5 + n, "the interpolator's input: RX0, RX1") ||
+		    !bits(path + 0x08, 0x01, 0x01, "class H's output") || !bits(path + 0x04, 0x08, 0x08, "its look-ahead") ||
+		    !bits(path, 0x1f, 0x14, "48 kHz, muted") || !bits(path + 0x40, 0x01, 0x01, "DSM_CTL") ||
+		    !bits(path + 0x0c, 0x03, 0x03, "CFG2") || !bits(m + (n ? 0x3c : 0x28), 0x80, 0x80, "the compander's table passed by") ||
+		    !bits(comp + 0x1c, 0x20, 0x00, "the compander's CTL7") || !bits(comp, 0x01, 0x01, "the compander's clock") ||
+		    !bits(comp, 0x02, 0x02, "the compander's reset") || !bits(comp, 0x02, 0x00, "the compander's reset over") ||
+		    !bits(path + 0x04, 0x02, 0x02, "the compander on")) {
+			return false;
+		}
+	}
+	/* rx_macro_config_classh(): for 16 ohm */
+	if (!bits(m + 0x200, 0x01, 0x01, "class H") || !bits(m + 0x220, 0xff, 0xc0, "K1_LSB") || !bits(m + 0x21c, 0x0f, 0x00, "K1_MSB") ||
+	    !bits(m + 0x20c, 0x3f, 0x1c, "HPH_V_PA") || !bits(m + 0x208, 0x07, 0x00, "DECAY_CTRL") ||
+	    !bits(RX(0) + 0x04, 0x40, 0x40, "class H, left") || !bits(RX(1) + 0x04, 0x40, 0x40, "class H, right")) {
+		return false;
+	}
+	volume_set(jack_volume);
+	return true;
+}
+
+static void
+macro_sound_off(void)
+{
+	vm_offset_t m = rx_bus.macro;
+
+	for (uint32_t n = 0; n < 2; n++) {
+		vm_offset_t path = RX(n), comp = m + 0x800 + 0x40 * n;
+
+		wr(path + 0x40, rd(path + 0x40) & ~1u);
+		wr(path, rd(path) & ~0x20u);
+		wr(path, rd(path) | 0x40);
+		wr(path, rd(path) & ~0x40u);
+		wr(comp, rd(comp) | 0x04);
+		wr(path + 0x04, rd(path + 0x04) & ~0x02u);
+		wr(comp, rd(comp) & ~0x05u);
+		wr(m + 0x180 + 8 * n, 0);
+	}
+	wr(m + 0x200, rd(m + 0x200) & ~1u);
+}
+
+/* wcd937x_rx_clk_enable(), _hphl_dac_event(), _hphr_dac_event() */
+static const struct set dac_on[] = {
+	{ 0x3409, 0x08, 0x08 }, { 0x3408, 0x01, 0x01 }, { 0x3008, 0x01, 0x01 }, { 0x340d, 0x40, 0x00 }, { 0x340e, 0x40, 0x00 },
+	{ 0x340f, 0x40, 0x00 }, { 0x3408, 0x02, 0x02 }, { 0x3409, 0x03, 0x03 }, { 0x344e, 0x0c, 0x0c }, { 0x30d9, 0x80, 0x00 },
+	{ 0x3133, 0x0f, 0x06 }, { 0x3136, 0x0f, 0x06 }, { 0x3414, 0x03, 0x03 }, { 0x30d3, 0x20, 0x00 }, { 0x30d6, 0x20, 0x00, 6 },
+	{ 0x313a, 0x02, 0x00 },
+};
+/* wcd_clsh_state_hph_l() for CLS_H_LOHIFI: the amplifiers' own supplies, then the DACs and the amplifiers */
+static const struct set amp_on[] = {
+	{ 0x3008, 0x02, 0x00 }, { 0x3008, 0x04, 0x04 }, { 0x30a8, 0xf0, 0x80 }, { 0x30af, 0xe0, 0xa0, 1 }, { 0x3099, 0x02, 0x02 },
+	{ 0x3098, 0xff, 0x1c }, { 0x3138, 0x20, 0x20 }, { 0x30bf, 0xf0, 0xc0 }, { 0x30d1, 0x0e, 0x02 },
+	{ 0x30a5, 0xe0, 0xe0 }, { 0x3008, 0x40, 0x40, 1 }, { 0x30af, 0xe0, 0xe0, 1 }, { 0x30c7, 0x0f, 0x0a }, { 0x30c7, 0xf0, 0xa0, 1 },
+	{ 0x3008, 0x08, 0x08 }, { 0x3008, 0x80, 0x80, 1 }, { 0x3099, 0x02, 0x00 }, { 0x3098, 0xff, 0x3a, 1 }, { 0x3009, 0x0c, 0x04 },
+	{ 0x3009, 0x30, 0x30, 1 }, { 0x3009, 0xc0, 0xc0, 20 }, { 0x313a, 0x02, 0x02 }, { 0x30d4, 0x01, 0x01 }, { 0x30d7, 0x01, 0x01 },
+};
+static const struct set amp_off[] = {
+	{ 0x30d4, 0x01, 0x00 }, { 0x30d7, 0x01, 0x00 }, { 0x3009, 0xc0, 0x00, 20 }, { 0x3465, 0x17, 0x00 }, { 0x3466, 0x17, 0x00 },
+	{ 0x3009, 0x30, 0x00 }, { 0x3009, 0x0c, 0x00 }, { 0x3008, 0x40, 0x00, 1 }, { 0x30af, 0xe0, 0xe0, 1 }, { 0x3008, 0x80, 0x00, 1 },
+	{ 0x3098, 0xff, 0x3a, 1 }, { 0x3138, 0x20, 0x00 }, { 0x30bf, 0xf0, 0x80 }, { 0x30d1, 0x0e, 0x06 }, { 0x3008, 0x04, 0x00 },
+	{ 0x30a8, 0xf0, 0x70 }, { 0x3008, 0x08, 0x00 }, { 0x3133, 0x0f, 0x01 }, { 0x3136, 0x0f, 0x01 }, { 0x3008, 0x01, 0x00 },
+	{ 0x3408, 0x03, 0x00 }, { 0x3409, 0x0b, 0x00 },
+};
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static bool sound_on, buck_on;
+
+static void
+sound_down(void)
+{
+	bool was = broken;
+
+	hakios_jack_tone = 0;
+	if (sound_on) {
+		broken = false;
+		for (uint32_t n = 0; n < 2; n++) {
+			wr(RX(n), rd(RX(n)) | 0x10);
+		}
+		(void)codec_sets(amp_off, COUNT(amp_off));
+		if (rx_bus.device != 0) {
+			(void)ports_switch(false);
+		}
+		macro_sound_off();
+		bus_down(&rx_bus);
+		say("the headphones are off%s", broken ? " (not all of the codec's steps were taken)" : "");
+	}
+	(void)hakios_lpass_macros(1);                   /* Darwin's sound back to the speaker */
+	if (buck_on) {
+		(void)hakios_rpmh_vreg_off("ldoa15");
+		buck_on = false;
+	}
+	sound_on = false;
+	lax = false;
+	broken = was || broken;
+}
+
+static bool
+sound_up(void)
+{
+	bool up;
+
+	lax = true;
+	buck_on = true;
+	if (hakios_rpmh_vreg_set("ldoa15", 1800) != 0) {
+		say("the amplifier's supply (L15A) was not given");
+		sound_down();
+		return false;
+	}
+	wait_us(1000);
+	sound_on = true;
+	up = bus_up(&rx_bus) && bus_find(&rx_bus) && macro_sound_on();
+	up = up && hakios_lpass_macros(1 | 4);
+	if (!up) {
+		say("the way to the headphones did not come up");
+		sound_down();
+		return false;
+	}
+	for (uint32_t n = 0; n < 2; n++) {
+		wr(RX(n), rd(RX(n)) | 0x20);            /* the interpolator's clock */
+	}
+	if (!codec_sets(dac_on, COUNT(dac_on)) || !ports_switch(true) || !codec_sets(amp_on, COUNT(amp_on))) {
+		say("the codec's sound did not come up");
+		sound_down();
+		return false;
+	}
+	volume_set(jack_volume);
+	for (uint32_t n = 0; n < 2; n++) {
+		wr(RX(n), rd(RX(n)) & ~0x10u);          /* and heard */
+	}
+	hakios_jack_tone = 200;
+	say("THE HEADPHONES ARE ON at %d dB: a tone left, then right, then the phone's sound", volume_now);
+	return true;
+}
+
+static void
+sound_look(void)
+{
+	uint8_t hph = 0, supplies = 0, status = 0, channels[3] = { 0 };
+
+	(void)bus_read(&tx_bus, 0x3009, &hph);
+	(void)bus_read(&tx_bus, 0x3008, &supplies);
+	(void)bus_read(&tx_bus, 0x346e, &status);
+	for (uint16_t n = 0; n < 3; n++) {
+		(void)bus_read(&rx_bus, (uint16_t)(0x120 + 0x100 * n + 0x10 * (rd(rx_bus.swr + 0x104c) & 1)), &channels[n]);
+	}
+	say("the codec: ANA_HPH %#x, RX_SUPPLIES %#x, INTR_STATUS_0 %#x, its ports' channels %u %u %u; the macro: left %#x, right %#x; "
+	    "the RX bus's interrupts %#x", hph, supplies, status, channels[0], channels[1], channels[2], rd(RX(0)), rd(RX(1)),
+	    rd(rx_bus.swr + SWR_INT_STATUS));
+}
+
+static void
+mbhc_watch(bool with_sound)
 {
 	uint8_t last = 0;
 	bool first = true;
+	uint32_t looked = 0;
 
 	if (!codec_sets(mbhc_init, sizeof(mbhc_init) / sizeof(mbhc_init[0]))) {
 		say("the plug detector could not be set up");
@@ -499,6 +761,9 @@ mbhc_watch(void)
 			if (now & 0x10) {
 				jack_state = 0;
 				say("%u.%u s: the jack is EMPTY (%#x)", ms / 1000, ms / 100 % 10, now);
+				if (sound_on) {
+					sound_down();
+				}
 			} else {
 				int mv;
 
@@ -508,11 +773,25 @@ mbhc_watch(void)
 				jack_state = mv >= 113 && mv <= 2650 ? 2 : 1;
 				say("%u.%u s: A PLUG IS IN (%#x), %d mV on its microphone ring: %s", ms / 1000, ms / 100 % 10, now, mv,
 				    jack_state == 2 ? "a headset" : "headphones");
+				if (with_sound && !broken && sound_up()) {
+					looked = ms + 500;
+				}
 			}
 			first = false;
 		}
 		last = now;
+		if (sound_on && volume_now != MIN(MAX(jack_volume, -84), 0)) {
+			volume_set(jack_volume);
+			say("the headphones' volume is %d dB now", volume_now);
+		}
+		if (sound_on && looked != 0 && ms >= looked) {
+			looked = 0;
+			sound_look();
+		}
 		wait_us(100000);
+	}
+	if (sound_on) {
+		sound_down();
 	}
 	jack_state = -1;
 	say("the plug detector is no longer watched");
@@ -528,7 +807,7 @@ jack_thread(void *parameter, __unused wait_result_t result)
 		{ 0x3401, "CHIP_ID0" }, { 0x3402, "CHIP_ID1" }, { 0x3403, "CHIP_ID2" }, { 0x3404, "CHIP_ID3" }, { 0x34b0, "EFUSE_REG_0" },
 	};
 
-	broken = false;
+	broken = lax = false;
 	say("run %u: the DSP is asked for the macros' clocks", level);
 	if (!hakios_lpass_macros(level == 3 ? 3 : 1)) {
 		say("the clocks were not given: nothing is touched");
@@ -560,8 +839,8 @@ jack_thread(void *parameter, __unused wait_result_t result)
 	if (level >= 2 && !codec_sets(codec_init, sizeof(codec_init) / sizeof(codec_init[0]))) {
 		goto back;
 	}
-	if (level == 2) {
-		mbhc_watch();
+	if (level == 2 || level == 4) {
+		mbhc_watch(level == 4);
 	} else if (level == 3 && bus_up(&rx_bus)) {
 		(void)bus_find(&rx_bus);
 	}
@@ -592,7 +871,7 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
 		return ENODEV;          /* (the Pixel 4a's parts, as in sm7150_adsp.c) */
 	}
-	if (value < 1 || value > 3) {
+	if (value < 1 || value > 4) {
 		return EINVAL;
 	}
 	if (__atomic_exchange_n(&jack_running, 1, __ATOMIC_ACQUIRE) != 0) {
@@ -608,7 +887,8 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, jack_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_jack_check, "I",
-    "the headphone jack by hand: 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus");
+    "the headphone jack by hand: 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus, 4 the sound too");
+SYSCTL_INT(_kern_hakios, OID_AUTO, jack_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_volume, 0, "jack_check=4: the headphones' volume, -84 to 0 dB (Android's: -10)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_secs, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_secs, 0, "jack_check=2: how long the detector is watched");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack, CTLFLAG_RD | CTLFLAG_LOCKED, &jack_state, 0, "-1 not watched, 0 empty, 1 headphones, 2 a headset");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, jack_log, CTLFLAG_RD | CTLFLAG_LOCKED, jack_log, 0, "what the last jack_check found");
