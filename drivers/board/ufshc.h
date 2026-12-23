@@ -35,5 +35,10 @@ int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
 int ufshc_flush(uint8_t lun);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
+void ufshc_rest_setup(uint64_t pa);             /* the link's rests (kern.hakios.ufs_rest_ms, sleep_ufs) */
+void ufshc_rest_start(void);
+bool ufs_present(void);                         /* ufs.c: the loader serves the storage */
+bool ufs_idle(void);                            /* ufs.c: nothing is asked of the loader */
+void ufs_hold(bool hold);                       /* ufs.c: nothing is asked while held */
 
 #endif

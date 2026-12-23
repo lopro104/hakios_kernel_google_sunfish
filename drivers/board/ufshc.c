@@ -1552,6 +1552,214 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_flushes, CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_write_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_write_errors,
     "writes that failed");
 
+/* ---- the link at rest ---- */
+
+/*
+ * The link to the flash ran all the time, its lanes, the PHY and all clocks. Two ways to rest it (JESD223's hibernation, "hibern8"),
+ * both off by default until proven, and the same whoever drives the controller, this kernel or the loader (ufs.c says when nothing is asked):
+ *   kern.hakios.ufs_rest_ms / boot-arg ufs_rest_ms=N: the controller itself, after N ms without a request, as the vendor's
+ *     driver has it (1 ms); the next doorbell wakes it. Asleep the phone drew 306 mA without, 154 with 10 ms (2026-12-23, in turn).
+ *   kern.hakios.sleep_ufs / boot-arg sleep_ufs=1: told to by the last processor as the system sleeps; 2: and then its clocks off.
+ */
+#define UFSHC_UICCMD        0x90
+#define UFSHC_UICARG1       0x94
+#define CAP_AUTOH8          (1u << 23)
+#define AHIT_SCALE_MS       (3u << 10)
+#define AHIT_MOST           1023u
+#define HCS_UCRDY           (1u << 3)
+#define HCS_UPMCRS(h)       (((h) >> 8) & 7)
+#define UPMCRS_LOCAL        1
+#define IS_HIBERNATE_EXIT   (1u << 5)
+#define IS_HIBERNATE_ENTER  (1u << 6)
+#define IS_UIC_DONE         (1u << 10)
+#define DME_HIBERNATE_ENTER 0x17
+#define DME_HIBERNATE_EXIT  0x18
+#define HIBERNATE_MOST_US   100000u
+
+static uint32_t hc_rest_ms, hc_sleep_rest;
+static bool hc_rest_ready;                      /* the controller's registers are mapped, wherever the requests come from */
+static uint32_t hc_rests, hc_rests_busy, hc_rests_failed, hc_rest_enter_us, hc_rest_exit_us, hc_rest_said;
+extern void (*hakios_ufs_clocks)(bool on);              /* the SoC's part: the controller's clocks but for its registers' */
+void (*hakios_ufs_clocks)(bool on);
+extern void (*hakios_sleep_storage)(bool asleep);       /* arch/arm64/kernel/psci_smp.c */
+
+static uint32_t
+hc_ahit(uint32_t ms)
+{
+	return ms != 0 ? AHIT_SCALE_MS | ms : 0;
+}
+
+/* with no request in flight, and none rung meanwhile (the storage's lock, and hc_lock for this kernel's own list) */
+static int
+hc_rest_set(uint32_t ms)
+{
+	int error = EBUSY;
+
+	if (ms > AHIT_MOST) {
+		return EINVAL;
+	}
+	if (ms != 0 && !(hc_read(UFSHC_CAP) & CAP_AUTOH8)) {
+		return ENOTSUP;
+	}
+	for (unsigned tries = 0; tries < 200 && error == EBUSY; tries++) {
+		ufs_hold(true);
+		lck_mtx_lock(&hc_lock);
+		if (ufs_idle() && hc_read(UFSHC_UTRLDBR) == 0) {
+			hc_write(UFSHC_AHIT, hc_ahit(ms));
+			hc_rest_ms = ms;
+			error = 0;
+		}
+		lck_mtx_unlock(&hc_lock);
+		ufs_hold(false);
+		if (error == EBUSY) {
+			delay(1000);
+		}
+	}
+	return error;
+}
+
+static int
+sysctl_ufs_rest_ms SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int ms = (int)hc_rest_ms, error = sysctl_handle_int(oidp, &ms, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return !hc_rest_ready ? ENXIO : ms < 0 ? EINVAL : hc_rest_set((uint32_t)ms);
+}
+
+static bool
+hc_hibernate(bool enter, uint32_t *took_us)
+{
+	const uint32_t done = enter ? IS_HIBERNATE_ENTER : IS_HIBERNATE_EXIT, ours = IS_UIC_DONE | IS_HIBERNATE_ENTER | IS_HIBERNATE_EXIT;
+	const uint64_t started = mach_absolute_time();
+	uint32_t is = 0, hcs;
+
+	while (!(hc_read(UFSHC_HCS) & HCS_UCRDY)) {
+		if (hc_us_since(started) > HIBERNATE_MOST_US) {
+			hc_rest_said = hc_read(UFSHC_HCS);
+			return false;
+		}
+	}
+	hc_write(UFSHC_IS, ours);
+	for (uint32_t i = 0; i < 3; i++) {
+		hc_write(UFSHC_UICARG1 + 4 * i, 0);
+	}
+	hc_write(UFSHC_UICCMD, enter ? DME_HIBERNATE_ENTER : DME_HIBERNATE_EXIT);
+	while (!((is = hc_read(UFSHC_IS)) & done) && hc_us_since(started) < HIBERNATE_MOST_US) {
+		__builtin_arm_yield();
+	}
+	hcs = hc_read(UFSHC_HCS);
+	hc_write(UFSHC_IS, ours);
+	*took_us = (uint32_t)hc_us_since(started);
+	hc_rest_said = hcs;
+	return (is & done) && HCS_UPMCRS(hcs) == UPMCRS_LOCAL;
+}
+
+/* by the last processor with interrupts off, as the system sleeps and once it is back (no locks: their holders are stopped) */
+static void
+hc_sleep(bool asleep)
+{
+	static bool resting, clocks_off;
+
+	if (!asleep) {
+		if (!resting) {
+			return;
+		}
+		if (clocks_off) {
+			hakios_ufs_clocks(true);
+			clocks_off = false;
+		}
+		if (!hc_hibernate(false, &hc_rest_exit_us) && !hc_hibernate(false, &hc_rest_exit_us)) {
+			panic("ufs: the link to the storage did not come back from its rest (HCS %08x, IS %08x)", hc_rest_said, hc_read(UFSHC_IS));
+		}
+		resting = false;
+		hc_write(UFSHC_AHIT, hc_ahit(hc_rest_ms));
+		return;
+	}
+	if (hc_sleep_rest == 0) {
+		return;
+	}
+	if (!ufs_idle() || hc_read(UFSHC_UTRLDBR) != 0 || hc_read(UFSHC_UTMRLDBR) != 0) {
+		hc_rests_busy++;
+		return;
+	}
+	if (hc_rest_ms != 0) {
+		hc_write(UFSHC_AHIT, 0);        /* (one of the two at a time) */
+		delay(1000);
+	}
+	if (!hc_hibernate(true, &hc_rest_enter_us)) {
+		uint32_t us;
+
+		hc_rests_failed++;
+		(void)hc_hibernate(false, &us);
+		hc_write(UFSHC_AHIT, hc_ahit(hc_rest_ms));
+		return;
+	}
+	hc_rests++;
+	resting = true;
+	if (hc_sleep_rest >= 2 && hakios_ufs_clocks != NULL) {
+		hakios_ufs_clocks(false);
+		clocks_off = true;
+	}
+}
+
+/* kern.hakios.ufs_rests */
+static int
+sysctl_ufs_rests SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[240];
+	int n;
+
+	if (!hc_rest_ready) {
+		return ENXIO;
+	}
+	n = scnprintf(text, sizeof(text), "by itself: %s, after %u ms (AHIT %#x); in the system's sleep: %u, busy %u, failed %u, in %u us, out %u us; "
+	    "HCS %#x (then %#x), IS %#x", (hc_read(UFSHC_CAP) & CAP_AUTOH8) ? "can" : "cannot", hc_rest_ms, hc_read(UFSHC_AHIT), hc_rests,
+	    hc_rests_busy, hc_rests_failed, hc_rest_enter_us, hc_rest_exit_us, hc_read(UFSHC_HCS), hc_rest_said, hc_read(UFSHC_IS));
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+/* boot-arg ufs_rest_ms, once the registers are known here and the loader's page in ufs.c: whichever comes last */
+void
+ufshc_rest_start(void)
+{
+	uint32_t ms = 0;
+
+	if (hc_rest_ready && ufs_present() && hc_rest_ms == 0 && PE_parse_boot_argn("ufs_rest_ms", &ms, sizeof(ms)) && ms != 0) {
+		const int error = hc_rest_set(ms);
+
+		hc_say("ufs: the link to the flash rests after %u ms without a request: %s (errno %d)\n", ms, error ? "NOT SET" : "set", error);
+	}
+}
+
+/* PA: the controller's registers, from the SoC's file (the loader says where they are only for this kernel's own list) */
+void
+ufshc_rest_setup(uint64_t pa)
+{
+	if (hc_rest_ready || pa == 0 || (pa & 0xfff) || pmap_valid_address(pa)) {
+		return;
+	}
+	if (hc == 0) {
+		hc_at = pa;
+		hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	}
+	hc_rest_ready = true;
+	PE_parse_boot_argn("sleep_ufs", &hc_sleep_rest, sizeof(hc_sleep_rest));
+	hakios_sleep_storage = hc_sleep;
+	ufshc_rest_start();
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ufs_rest_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_ufs_rest_ms, "I",
+    "the link to the flash rests after so many ms without a request (0: never)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_ufs, CTLFLAG_RW | CTLFLAG_LOCKED, &hc_sleep_rest, 0,
+    "the link to the flash rests in the system's sleep (1), its clocks off too (2)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ufs_rests, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_ufs_rests, "A",
+    "the rests of the link to the flash");
+
 /* ---- the probe ---- */
 
 /*
@@ -1600,7 +1808,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_say("ufs: native: not used: the loader's area %llx is memory this kernel manages\n", loader->area_pa);
 		return false;
 	}
-	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	if (hc == 0) {
+		hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	}
 	cap = hc_read(UFSHC_CAP);
 	ver = hc_read(UFSHC_VER);
 	hcs = hc_read(UFSHC_HCS);
@@ -1736,6 +1946,9 @@ hakios_ufs_quiesce(void)
 {
 	struct hc_put_back_result r;
 
+	if (hc_rest_ms != 0) {
+		hc_write(UFSHC_AHIT, 0);        /* (the loader's driver knows nothing of it) */
+	}
 	if (hc_kept_count != 0) {
 		hc_say_late("ufs: native: what happened in this run, again:\n");
 		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {

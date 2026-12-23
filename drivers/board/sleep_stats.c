@@ -26,6 +26,7 @@
 #include "mmio.h"
 #include "smem.h"
 #include "sm7150_clocks.h"
+#include "ufshc.h"
 
 #define AOP_RAM         0x0c300000u
 #define AOP_RAM_SIZE    0x00100000u
@@ -363,3 +364,47 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | C
     "the SoC's own records of its sleep and its processors'");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, clocks_on, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_clocks_on, "A",
     "the clocks and power domains of the SoC that are on now");
+
+/*
+ * The storage controller's clocks for its link's rest (ufshc.c), but for the one its registers need (ufs_phy_ahb): off in this order,
+ * the lanes' first, on in the other. Each as it was: bit 0 on, bit 1 the hardware may gate it; bit 31 says it stands still.
+ */
+extern void (*hakios_ufs_clocks)(bool on);
+void sm7150_ufs_clocks_setup(void);
+static vm_offset_t ufs_gcc;
+#define UFS_CONTROLLER  0x01d84000u             /* sm7150.dtsi ufshc@1d84000 */
+
+static void
+ufs_clocks(bool on)
+{
+	static const uint32_t branches[] = { 0x7701c, 0x77018, 0x7708c, 0x77090, 0x77094, 0x77038, 0x82024 };  /* rx, tx symbol, unipro, ice, phy_aux, axi, aggre axi */
+	static uint32_t was[sizeof(branches) / sizeof(branches[0])];
+	const unsigned count = sizeof(branches) / sizeof(branches[0]);
+
+	for (unsigned k = 0; k < count; k++) {
+		const unsigned i = on ? count - 1 - k : k;
+		volatile uint32_t *branch = (volatile uint32_t *)(ufs_gcc + branches[i]);
+
+		if (!on) {
+			was[i] = *branch;
+			*branch = was[i] & ~3u;
+		} else {
+			*branch = was[i] & 0x7fffffffu;
+			for (unsigned looks = 0; i >= 2 && (was[i] & 1u) && (*branch & 0x80000000u) && looks < 1000; looks++) {
+				delay(1);
+			}
+		}
+	}
+	__builtin_arm_dsb(15);
+	delay(10);
+}
+
+void
+sm7150_ufs_clocks_setup(void)
+{
+	if (ufs_gcc == 0) {
+		ufs_gcc = ml_io_map(blocks[CC_GCC].base, blocks[CC_GCC].size);
+		hakios_ufs_clocks = ufs_clocks;
+		ufshc_rest_setup(UFS_CONTROLLER);
+	}
+}

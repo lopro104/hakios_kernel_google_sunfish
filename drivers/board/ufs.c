@@ -2268,6 +2268,7 @@ hakios_ufs_init(void)
 	    ((buffer_pa & (UFS_PAGE - 1)) + ufs_buffer_size + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_DEFAULT) +
 	    (buffer_pa & (UFS_PAGE - 1)));
 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
+	ufshc_rest_start();
 
 	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
 	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
@@ -2490,6 +2491,29 @@ hakios_ufs_init(void)
 		if (kernel_thread_start(ufs_check, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
+	}
+}
+
+/* for the rests of the storage's link (ufshc.c) */
+bool
+ufs_present(void)
+{
+	return ufs_page != NULL;
+}
+
+bool
+ufs_idle(void)
+{
+	return ufs_page != NULL && !ufs_asking && ufs_page->answer.answered == ufs_page->ask.request;
+}
+
+void
+ufs_hold(bool hold)
+{
+	if (hold) {
+		lck_mtx_lock(&ufs_lock);
+	} else {
+		lck_mtx_unlock(&ufs_lock);
 	}
 }
 

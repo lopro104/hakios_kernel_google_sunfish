@@ -640,6 +640,7 @@ out:
 
 static int ddr_voted;           /* the last memory vote sent (kern.hakios.ddr_vote) */
 extern void (*hakios_sleep_memory)(bool asleep);        /* osfmk/arm64/psci_smp.c */
+extern void sm7150_ufs_clocks_setup(void);              /* sleep_stats.c */
 #define DDR_VOTE_ASLEEP 100u    /* what the modem, the storage's core and the sleeping processor ran on (2026-12-23) */
 
 /*
@@ -716,6 +717,7 @@ hakios_rpmh_ddr_vote(uint32_t vote, bool send)
 	if (!error && send) {
 		ddr_voted = (int)vote;
 		hakios_sleep_memory = ddr_vote_sleep;
+		sm7150_ufs_clocks_setup();
 		const uint32_t addresses[3] = {mc0, sh0, acv};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS)};
 		error = rh_send(addresses, values, 3, "DDR bandwidth");

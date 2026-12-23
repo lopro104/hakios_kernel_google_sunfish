@@ -569,6 +569,9 @@ TUNABLE_WRITEABLE(uint32_t, hakios_sleep_save, "sleep_save", 3);
 extern void (*hakios_sleep_memory)(bool asleep);
 void (*hakios_sleep_memory)(bool asleep);
 /* every group of cores at its lowest clock, and back (bsd/dev/board/cpufreq.c sets it) */
+/* the link to the storage at rest while the system sleeps (drivers/board/ufshc.c) */
+extern void (*hakios_sleep_storage)(bool asleep);
+void (*hakios_sleep_storage)(bool asleep);
 extern void (*hakios_sleep_cores)(bool asleep);
 void (*hakios_sleep_cores)(bool asleep);
 /*
@@ -673,6 +676,9 @@ psci_smp_sleep_boot_cpu(void)
 	if (cores_down) {
 		hakios_sleep_cores(true);
 	}
+	if (hakios_sleep_storage != NULL) {
+		hakios_sleep_storage(true);
+	}
 	deep = hakios_sleep_deep != 0 && hakios_sleep_core != NULL;
 	next = now + tick;
 	while (reason == NULL) {
@@ -762,6 +768,9 @@ look:
 	}
 	if (deep) {
 		(void)hakios_sleep_core(0);
+	}
+	if (hakios_sleep_storage != NULL) {
+		hakios_sleep_storage(false);
 	}
 	if (cores_down) {
 		hakios_sleep_cores(false);
