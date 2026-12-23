@@ -154,7 +154,7 @@ static char g_last_crash[128];
 static volatile uint32_t g_mpss_line;
 static volatile uint64_t g_mpss_beat;
 static char g_first_crash[128], g_newest_crash[128];    /* kept over restarts, unlike g_last_crash */
-static uint32_t g_crashes_said;
+static uint32_t g_crashes_said, g_crash_uptime;         /* (the newest crash's, seconds) */
 #define MPSS_AT() do { g_mpss_line = __LINE__; g_mpss_beat = mach_absolute_time(); } while (0)
 static bool g_crash_seen;
 static size_t g_events_length;
@@ -1219,7 +1219,16 @@ sweet_smem_check_crash(struct smem_partition_header *phdr, uint32_t part_size)
 	if (cmsg && cmsg[0]) {
 		if (strncmp(g_last_crash, cmsg, sizeof(g_last_crash) - 1) != 0) {
 			strncpy(g_last_crash, cmsg, sizeof(g_last_crash) - 1);
-			strlcpy(g_crashes_said++ == 0 ? g_first_crash : g_newest_crash, g_last_crash, sizeof(g_first_crash));
+			/* (not the restarted modem's own "SFR Init": it stood in the crash's place some seconds later) */
+			if (g_crashes_said++ == 0) {
+				strlcpy(g_first_crash, g_last_crash, sizeof(g_first_crash));
+			} else if (strncmp(cmsg, "SFR Init", 8) != 0) {
+				uint64_t now_ns;
+
+				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+				g_crash_uptime = (uint32_t)(now_ns / NSEC_PER_SEC);
+				strlcpy(g_newest_crash, g_last_crash, sizeof(g_newest_crash));
+			}
 			static unsigned ncrash;
 
 			hakios_say("SWEET MPSS CRASH: %s\n", cmsg);
@@ -5395,6 +5404,49 @@ jn_read_conf(void)
 }
 
 /* the best scanned BSS with our SSID and a WPA2-PSK/CCMP element */
+static uint32_t hakios_wlan_band;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_band, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_band, 0,
+    "the band of the next join: 0 the better one, 2 only 2.4 GHz, 5 only 5 GHz");
+
+/*
+ * The other band of the network we are on, without the link going down (as between two access points of one network): to 2.4 GHz
+ * for a sleep of the system. The home router loses 80-90 % of what it has for a dozing station on 5 GHz and nothing on 2.4 GHz
+ * (ARP, pings, whoever answers; Android on this phone the same, 2026-12-16 and 12-23): asleep on 5 GHz messages came late or
+ * never. Back to 5 GHz once the system has been awake for a minute.
+ */
+static uint32_t hakios_wlan_sleep_band = 2;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_sleep_band, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_sleep_band, 0,
+    "with wlan_wake: 2 the system sleeps on 2.4 GHz where the network has it, 0 on the band it is on");
+#define ROAM_BACK_US            60000000ull
+static volatile uint32_t g_roam_to;             /* asked for: 2 or 5 */
+static uint32_t g_roaming;                      /* under way: the link stays up */
+static bool g_roam_back;                        /* on 2.4 GHz for a sleep only */
+static uint64_t g_awake_since;
+static uint32_t g_roams, g_roams_failed;
+/* a router that steers its stations to 5 GHz throws them off 2.4 GHz (after 49 and 121 s asleep): then not again until the next start */
+#define BAND_REFUSED_MOST       2u
+static uint32_t g_band_refused;
+
+static uint32_t
+jn_band(void)
+{
+	return g_roaming != 0 ? g_roaming : hakios_wlan_band;
+}
+
+/* is the network we are on heard on that band, and well enough? (the service thread's, which writes the list: no lock) */
+static bool
+jn_band_there(uint32_t band)
+{
+	bool there = false;
+
+	for (unsigned k = 0; k < wp.nbss && !there; k++) {
+		there = strlen(wp.bss[k].ssid) == jn.ssid_len && memcmp(wp.bss[k].ssid, jn.ssid, jn.ssid_len) == 0 &&
+		    (band == 5) == (wp.bss[k].mhz > 4900) && wp.bss[k].rssi >= (band == 5 ? -70 : -75) &&
+		    swu_ie_find(wp.bss[k].ie, wp.bss[k].ie_len, 48) != NULL;
+	}
+	return there;
+}
+
 static bool
 jn_pick(void)
 {
@@ -5408,6 +5460,9 @@ jn_pick(void)
 		}
 		rsn = swu_ie_find(wp.bss[k].ie, wp.bss[k].ie_len, 48);
 		if (!rsn || rsn[1] < 8) {
+			continue;
+		}
+		if (jn_band() != 0 && (jn_band() == 5) != (wp.bss[k].mhz > 4900)) {
 			continue;
 		}
 		/* the same network on both bands: 5 GHz while it is heard well (-70 dBm), though 2.4 GHz is nearly always the louder */
@@ -7807,7 +7862,7 @@ uint32_t hakios_wlan_wake;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
 static uint32_t hakios_wlan_wake_how;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_how, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_how, 0,
-    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP), 4 CE1 interrupts too, 8 neither CE1 nor CE2, 16 networks left the old way");
+    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP), 4 CE1 interrupts too, 8 neither CE1 nor CE2, 16 networks left the old way, 32 the answers' entry as Android fills it, 64 the radio awake all the time");
 static uint32_t hakios_wlan_wake_alive = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_alive, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_alive, 0,
     "asleep, the firmware tells the access point every so many seconds that we are there (0: not)");
@@ -7856,11 +7911,15 @@ wow_event(uint32_t reason, const uint8_t *tlvs, uint32_t length)
 	g_wow_events++;
 	g_wow_reason = (int32_t)reason;
 	if (reason == 1 || reason == 3 || reason == 4) {        /* the network lost, deauthenticated, disassociated */
+		jn.ap_left = reason != 1;       /* (no goodbye to an AP that has thrown us out: twice the firmware crashed about there) */
 		jn.kicked = true;
 	}
 }
 
 /* the addresses the firmware answers for: the IPv4 one, and up to two of IPv6, the newest first, a link-local one last */
+static volatile bool g_wlan_asleep;
+static volatile uint32_t g_wlan_awake_test;
+
 static void
 wow_answer_for_us(bool on)
 {
@@ -7901,6 +7960,10 @@ wow_answer_for_us(bool on)
 						arp[v4].flags = 3;      /* valid, with our address */
 						memcpy(arp[v4].target, &((struct sockaddr_in *)&ss)->sin_addr, 4);
 						memcpy(arp[v4].mac, wp_mac, 6);
+						if (hakios_wlan_wake_how & 32) {
+							arp[v4].flags = 1;
+							memset(arp[v4].mac, 0, sizeof(arp[v4].mac));
+						}
 						v4++;
 					} else if (ss.ss_family == AF_INET6 && v6 < 2 &&
 					    (s6->sin6_addr.s6_addr[0] == 0xfe && (s6->sin6_addr.s6_addr[1] & 0xc0) == 0x80) == (pass == 1)) {
@@ -8215,9 +8278,14 @@ static int
 sysctl_wlan_wakes SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char text[200];
+	char text[400];
 	int n = scnprintf(text, sizeof(text), "armed %u, failed %u, woke the system %u; %u events, the last one's reason %d; ports %u v4, %u v6; %u modem restarts; %s",
 	    g_wow_armed, g_wow_failed, g_wow_woke, g_wow_events, g_wow_reason, wow_ports[0], wow_ports[1], g_mpss_restarts, g_wow_last);
+
+	n += scnprintf(text + n, sizeof(text) - (size_t)n, "; moved to the other band %u times, failed %u, thrown off %u", g_roams, g_roams_failed, g_band_refused);
+	if (g_newest_crash[0] != 0) {
+		n += scnprintf(text + n, sizeof(text) - (size_t)n, "; the newest crash at %u s: %s", g_crash_uptime, g_newest_crash);
+	}
 
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
@@ -8231,10 +8299,23 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_wakes, CTLTYPE_STRING | CTLFLAG_RD | CT
 void
 sm7150_wlan_sleep(bool asleep)
 {
+	g_wlan_asleep = asleep;
 	if (!asleep) {
 		g_wow_wanted = false;
+		g_awake_since = nt_us();
+	} else if (hakios_wlan_wake != 0 && hakios_wlan_sleep_band == 2 && g_band_refused < BAND_REFUSED_MOST && ew.up &&
+	    jn.connected && jn.mhz > 4900) {
+		const uint32_t before = g_roams + g_roams_failed;
+		unsigned ms = 0;
+
+		g_roam_to = 2;
+		thread_wakeup(&wlan_kick_chan);
+		for (; (g_roam_to != 0 || g_roaming != 0) && !wlan_gone() && ms < 5000; ms += 5) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+		}
+		printf("wlan: the system sleeps on %u MHz, %s after %u ms\n", jn.mhz, g_roams + g_roams_failed == before ? "as it was" : "moved", ms);
 	}
-	g_ps_req = asleep || g_wifi_ps > 1 || (g_wifi_ps == 1 && jn.mhz < 4900) ? 1 : 0;
+	g_ps_req = (asleep && !(hakios_wlan_wake_how & 64)) || g_wifi_ps > 1 || (g_wifi_ps == 1 && jn.mhz < 4900) ? 1 : 0;
 	g_ps_req_set = true;
 	sm7150_mpss_wake();
 	thread_wakeup(&wlan_kick_chan);
@@ -8249,6 +8330,10 @@ sm7150_wlan_sleep(bool asleep)
 		if (!g_ps_req_set) {
 			delay_for_interval(50, NSEC_PER_MSEC);
 		}
+		/* a join under way is let finish: asleep in the middle of it there was no link, and nothing could wake us */
+		for (ms = 0; hakios_wlan_wake != 0 && jn.active && !jn.connected && !wlan_gone() && ms < 3000; ms += 10) {
+			delay_for_interval(10, NSEC_PER_MSEC);
+		}
 		if (hakios_wlan_wake != 0 && ew.up && !g_ps_req_set) {
 			g_wow_state = WOW_AWAKE;
 			g_wow_wanted = true;
@@ -8260,6 +8345,26 @@ sm7150_wlan_sleep(bool asleep)
 		}
 	}
 }
+
+static int
+sysctl_wlan_awake_test SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t value = 0;
+	int error = SYSCTL_IN(req, &value, req->newptr != USER_ADDR_NULL ? sizeof(value) : 0);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (value == 4) {
+			g_wow_wanted = false;
+		} else {
+			g_wlan_awake_test = value;
+		}
+		thread_wakeup(&wlan_kick_chan);
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_awake_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_awake_test, "I",
+    "for tests, the system awake: 1 the firmware answers ARP for us too, 2 no more, 3 armed as for a sleep, 4 no more");
 
 /* kern.hakios.wlan_power: asked of the firmware now */
 static int
@@ -9032,6 +9137,10 @@ wlan_station_loop(void)
 			 * at once. A scan of all 38 channels first took ~6 s; wifid gave up on the join at 12 s ("failed to connect",
 			 * and the network's auto-join off) while the link came up at 16 s (the Pixel 4a, 2026-11-25).
 			 */
+			if (att == 0 && g_roaming != 0 && jn_read_conf() && jn_pick()) {
+				found = true;
+				break;
+			}
 			if (att == 0 && g_ujoin_valid && wp.nbss > 0 && wp.scan_setup && jn_read_conf() && jn_pick()) {
 				ev("JOIN: the network asked for is in the last scan: joined without scanning again");
 				found = true;
@@ -9056,6 +9165,15 @@ wlan_station_loop(void)
 			}
 		}
 		if (!found || !jn_join()) {
+			if (g_roaming != 0) {
+				/* the other band did not take us: the link goes down after all, and the next join is any band's */
+				g_roaming = 0;
+				g_roam_back = false;
+				g_roams_failed++;
+				ew.up = false;
+				ew_link_event(false);
+				ew_a80211_link_down();
+			}
 			if (found && g_mode_demote < g_mode_max) {
 				g_mode_demote++;                /* the next try goes one step narrower (VHT80 -> VHT40 -> ... -> HT20) */
 				ev("EW: join failed at %s: the next try is limited to %s", jn_mode_name(jn.plan.mode), wlm_names[g_mode_max - g_mode_demote]);
@@ -9109,7 +9227,16 @@ wlan_station_loop(void)
 		if (g_ujoin_valid && g_join_result == 0) {
 			g_join_result = 1;
 		}
-		if (g_kdhcp) {
+		if (g_roaming != 0) {
+			uint8_t b[28] = { 0 };
+
+			g_roams++;
+			g_roam_back = g_roaming == 2;
+			g_roaming = 0;
+			memcpy(b, jn.bssid, 6);
+			ew_a80211_event(3, b, sizeof(b));       /* BSSID_CHANGED */
+			ev("EW: on the network's other band, %u MHz", jn.mhz);
+		} else if (g_kdhcp) {
 			jn_net_test();                          /* DHCP in the kernel, then en0 gets the address */
 			if (nt.state != 4) {
 				ev("EW: no lease: joining again");      /* otherwise the link sits here for ever without an address */
@@ -9142,6 +9269,22 @@ wlan_station_loop(void)
 					break;
 				}
 			}
+			if (g_roam_back && g_wow_state != WOW_ARMED && !g_wow_wanted && !g_wlan_asleep && nt_us() - g_awake_since > ROAM_BACK_US) {
+				g_roam_back = false;
+				if (jn_band_there(5)) {
+					g_roam_to = 5;
+				}
+			}
+			if (g_roam_to != 0) {
+				const uint32_t band = g_roam_to;
+
+				if ((band == 5) != (jn.mhz > 4900) && jn_band_there(band)) {
+					g_roaming = band;
+					g_roam_to = 0;
+					break;
+				}
+				g_roam_to = 0;
+			}
 			const uint32_t seen_before = wp_rx_seen;
 
 			wp_poll();
@@ -9149,6 +9292,16 @@ wlan_station_loop(void)
 			if (g_ps_req_set) {
 				g_ps_req_set = false;
 				jn_ps_request(g_ps_req);
+			}
+			if (g_wlan_awake_test != 0) {
+				const uint32_t test = g_wlan_awake_test;
+
+				g_wlan_awake_test = 0;
+				if (test == 3) {
+					g_wow_wanted = true;    /* armed though the system stays awake, until 4 */
+				} else if (test < 3) {
+					wow_answer_for_us(test == 1);
+				}
 			}
 			if (g_wow_wanted) {
 				wow_sleep();
@@ -9251,7 +9404,14 @@ wlan_station_loop(void)
 				}
 			}
 		}
-		if (ew.up) {
+		if (g_roam_back && jn.kicked && jn.ap_left && ++g_band_refused == BAND_REFUSED_MOST) {
+			ev("EW: the AP threw us off 2.4 GHz %u times: sleeps stay on 5 GHz", g_band_refused);
+		}
+		if (wlan_gone() || jn.kicked || g_a80211_power == 0) {
+			g_roaming = 0;
+			g_roam_back = false;
+		}
+		if (ew.up && g_roaming == 0) {
 			ew.up = false;
 			ew_link_event(false);
 			ew_a80211_link_down();
@@ -9261,7 +9421,7 @@ wlan_station_loop(void)
 			ev("EW: the %s crashed: link down", g_modem_crashed ? "modem" : "WLAN domain");
 			return;
 		}
-		ev("EW: %s", g_a80211_power == 0 ? "Wi-Fi switched off: network left" : "link lost (kicked by the AP or the firmware): joining again");
+		ev("EW: %s", g_roaming != 0 ? "to the network's other band" : g_a80211_power == 0 ? "Wi-Fi switched off: network left" : "link lost (kicked by the AP or the firmware): joining again");
 		jn_cleanup();
 		memset(&nt, 0, sizeof(nt));
 		{
