@@ -14,7 +14,7 @@
  * asks the DSP for them, and nothing here is touched unless it said yes.
  *
  * boot-arg jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the
- * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin is told of the plug (HAKIOS_AUDIO_WAIT_JACK)
+ * sound goes to it (level 5, below); jack_check=0 ends that until the next start or jack_check=5. Darwin is told of the plug (HAKIOS_AUDIO_WAIT_JACK)
  * once the headphones play, and before they stop. jack_darwin=0: Darwin is never told, and only its sound moves. The volume here is jack_volume, the most there is; while
  * Darwin's route is the headphones theirs is under that, else its speaker's (which only the speaker's amplifiers have) is.
  *
@@ -24,6 +24,7 @@
  *   3   the RX macro's registers read and the RX bus up, the codec's second device looked for; all undone. No sound.
  *   4   as 2, and while a plug is in, the sound goes to it instead of the speaker: first two seconds of a tone, left then right, then
  *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-20; Android's is -10).
+ *   5   the automatic one again, after jack_check=0 (for Darwin the two are a plug pulled and put back)
  * What a run found: kern.hakios.jack_log.
  *
  * The way of the samples: the DSP's stream -> AFE port 0xb030 (RX_CDC_DMA_RX_0) -> the RX macro's inputs RX0 and RX1 -> its two
@@ -930,7 +931,7 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
 		return ENODEV;          /* (the Pixel 4a's parts, as in sm7150_adsp.c) */
 	}
-	if (value > 4) {
+	if (value > 5) {
 		return EINVAL;
 	}
 	if (value == 0) {

@@ -724,7 +724,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `jack` | jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the sound goes to it (level 5, below); jack_check=0 ends that until the next start. |
+| `jack` | jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the sound goes to it (level 5, below); jack_check=0 ends that until the next start or jack_check=5. |
 | `jack_darwin` | jack_darwin=0: Darwin is never told, and only its sound moves. |
 
 ### `bsd/dev/board/sm7150_mpss.c`
