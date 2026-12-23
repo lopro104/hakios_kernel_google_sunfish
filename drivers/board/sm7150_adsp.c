@@ -802,6 +802,8 @@ static uint32_t sns_level;
 #define APR_DOMAIN_ADSP     0x04
 #define APR_DOMAIN_APPS     0x05
 #define AVCS_GET_STATE      0x0001290Cu      /* answered by 0x0001290D: one word, 1 = the audio services are up */
+#define AVCS_REGISTER_TOPOLOGIES 0x00012923u    /* address, its map's handle, size: topologies of the maker's own */
+#define AVCS_MAP            0x00012924u      /* answered by 0x00012925: the handle */
 #define AVCS_LOAD_TOPOLOGY  0x0001296Cu      /* one word, a topology: its modules are brought in */
 #define AVCS_GET_FWK        0x0001292Cu      /* answered by 0x0001292D: the framework's versions and its services */
 
@@ -2110,7 +2112,7 @@ apr_step(uint32_t steps)
 #define AFE_CLK_SEC_MI2S_IBIT   0x102
 #define LPI_PA                  0x62b40000ul    /* LPASS's own pin controller: gpio n at + 0x1000 * n */
 
-#define APR_PAYLOAD_MAX         160
+#define APR_PAYLOAD_MAX         200             /* with the header still inside the DSP's intent of 256 */
 
 /* One APR packet sent with `token' (the DSP's one intent is waited for: one packet in it at a time). */
 static bool
@@ -2303,6 +2305,7 @@ static struct {
 	uint16_t cvp;                           /* a call's path */
 	bool attached, started, running, failed;
 	bool quiet;                             /* a trial: the amplifiers muted */
+	bool tuned;                             /* the path has the maker's topology and settings */
 	bool at_muted;                          /* what the DSP was last told of the mute button */
 	bool loud_set;                          /* the amplifiers' volumes are a call's; what they were: */
 	int before[2];
@@ -2315,7 +2318,13 @@ static volatile uint32_t voice_states;          /* its calls' states, a byte eac
 static volatile bool voice_muted;               /* iOS's mute button, for the call that runs */
 static uint32_t voice_call_on;                  /* boot-arg and sysctl voice_call */
 static int voice_volume = -14, voice_speaker = -1;
-static uint32_t voice_tx_topology = TOPOLOGY_NONE;     /* for trials; 0x10F89 (Qualcomm's echo and noise) wants a calibration */
+/*
+ * What the next call does to the microphone. 0: the maker's (fw/voice-tx.hvt; without the file none). Not the default yet: its
+ * canceller is a library that the DSP's audio process loads (smecns_v2_module.so.1), and nothing serves that process its files
+ * (Android's "adsprpcd audiopd"), so the path's commit is refused (0x1) and its handle is not given back (0x8).
+ */
+static uint32_t voice_tx_topology = TOPOLOGY_NONE;
+static uint32_t voice_rate = 8000;              /* whose settings the microphone's processing gets: 8000, or 16000 for a wideband call */
 static volatile uint32_t voice_check_wanted;
 static char voice_said[1536];
 
@@ -2399,6 +2408,140 @@ voice_param(const char *what, uint32_t module, uint32_t param, const void *data,
 	return voice_do(what, APR_SVC_CVP, voice.cvp, VOICE_SET_PARAM_V3, body, (uint16_t)(32u + size), NULL);
 }
 
+/*
+ * The microphone's processing in a call as the phone's maker has it (echo canceller, noise suppression, levels): fw/voice-tx.hvt,
+ * made from the phone's own acdb files by the device tree's ios27/voicetuning.py, which has the format. Without the file
+ * there is only what the DSP knows by itself.
+ */
+#define VOICE_PAGE_SIZE         0x1000
+#define VOICE_PAGE_ADDRESS      (TONE_DSP_ADDRESS + (PERIODS + 8 /* MIC_PERIODS */) * PERIOD_STRIDE)
+static uint8_t *voice_page;                     /* after the microphone's buffer, in the same mapping */
+
+static struct {
+	const uint8_t *data;
+	uint32_t size, topology, sets, sets_at;
+	bool looked, registered;
+} tuning;
+
+static bool
+tuning_word(uint32_t *at, uint32_t *word)
+{
+	if (tuning.size < 4 || *at > tuning.size - 4) {
+		return false;
+	}
+	memcpy(word, tuning.data + *at, 4);
+	*at += 4;
+	return true;
+}
+
+static bool
+tuning_there(void)
+{
+	extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+	uint64_t whole = 0;
+	uint32_t at = 4, record = 0;
+
+	if (tuning.looked) {
+		return tuning.topology != 0;
+	}
+	tuning.looked = true;
+	tuning.data = hakios_image_file("fw", "voice-tx.hvt", &whole, NULL);
+	if (tuning.data == NULL || whole < 16 || whole > 1u << 20 || memcmp(tuning.data, "HVT1", 4) != 0) {
+		return false;
+	}
+	tuning.size = (uint32_t)whole;
+	if (!tuning_word(&at, &tuning.topology) || !tuning_word(&at, &record) || record > VOICE_PAGE_SIZE || (record & 3) != 0 ||
+	    record > tuning.size - at) {
+		tuning.topology = 0;
+		return false;
+	}
+	tuning.sets_at = at + record;
+	if (!tuning_word(&tuning.sets_at, &tuning.sets)) {
+		tuning.topology = 0;
+	}
+	return tuning.topology != 0;
+}
+
+/* The topology made known to the DSP, once: its audio services keep it. */
+static bool
+tuning_register(void)
+{
+	struct { uint16_t pool, regions; uint32_t property, low, high, size; } __attribute__((packed)) map = { 3 /* pages of 4 KiB */, 1, 0,
+	    (uint32_t)VOICE_PAGE_ADDRESS, (uint32_t)(VOICE_PAGE_ADDRESS >> 32), VOICE_PAGE_SIZE };
+	uint32_t topologies[4] = { map.low, map.high, 0, 0 };
+	const uint32_t size = tuning.sets_at - 4 - 12;
+
+	if (tuning.registered) {
+		return true;
+	}
+	if (voice_page == NULL) {
+		return false;
+	}
+	memcpy(voice_page, tuning.data + 12, size);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (!apr_call(APR_SVC_CORE, 0, AVCS_MAP, &map, sizeof(map)) || apr.last_opcode != 0x00012925u || apr.last_words[0] == 0) {
+		voice_note("tuning's page", false);
+		return false;
+	}
+	topologies[2] = apr.last_words[0];
+	topologies[3] = size;
+	tuning.registered = voice_do("topology made known", APR_SVC_CORE, 0, AVCS_REGISTER_TOPOLOGIES, topologies, sizeof(topologies), NULL);
+	return tuning.registered;
+}
+
+/* The settings for this speaker and rate, given to the path one by one. */
+static void
+tuning_apply(bool speaker)
+{
+	uint32_t at = tuning.sets_at, taken = 0, refused = 0, first[3] = { 0, 0, 0 };
+	size_t n;
+
+	for (uint32_t i = 0; i < tuning.sets; i++) {
+		uint32_t for_speaker, rate, count;
+
+		if (!tuning_word(&at, &for_speaker) || !tuning_word(&at, &rate) || !tuning_word(&at, &count)) {
+			break;
+		}
+		for (uint32_t k = 0; k < count; k++) {
+			uint32_t head[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, module, instance, param, size;
+			uint8_t body[APR_PAYLOAD_MAX];
+
+			if (!tuning_word(&at, &module) || !tuning_word(&at, &instance) || !tuning_word(&at, &param) ||
+			    !tuning_word(&at, &size) || size > sizeof(body) - sizeof(head) || ((size + 3) & ~3u) > tuning.size - at) {
+				say("adsp: voice: the tuning file ends in the middle\n");
+				return;
+			}
+			if (for_speaker == speaker && rate == voice_rate) {
+				const uint32_t padded = (size + 3) & ~3u;
+
+				head[3] = 16u + padded;
+				head[4] = module;
+				head[5] = instance;
+				head[6] = param;
+				head[7] = padded;
+				memcpy(body, head, sizeof(head));
+				memcpy(body + sizeof(head), tuning.data + at, padded);
+				if (apr_call(APR_SVC_CVP, voice.cvp, VOICE_SET_PARAM_V3, body, (uint16_t)(sizeof(head) + padded)) &&
+				    apr.last_opcode == APR_BASIC_RESULT && apr.last_words[1] == 0) {
+					taken++;
+				} else if (refused++ == 0) {
+					first[0] = module;
+					first[1] = param;
+					first[2] = apr.last_words[1];
+				}
+			}
+			at += (size + 3) & ~3u;
+		}
+	}
+	n = strlen(voice_said);
+	(void)snprintf(voice_said + n, sizeof(voice_said) - n, "; tuning (%s, %u Hz): %u taken, %u refused", speaker ? "loudspeaker" :
+	    "earpiece", voice_rate, taken, refused);
+	if (refused != 0) {
+		n = strlen(voice_said);
+		(void)snprintf(voice_said + n, sizeof(voice_said) - n, " (first %#x.%#x: %#x)", first[0], first[1], first[2]);
+	}
+}
+
 static bool
 voice_path_as(uint32_t tx_topology, uint16_t rx_port, uint16_t tx_port)
 {
@@ -2416,6 +2559,9 @@ voice_path_as(uint32_t tx_topology, uint16_t rx_port, uint16_t tx_port)
 	const bool v22 = strncmp(voice.version, "2.2", 3) >= 0, v23 = strncmp(voice.version, "2.3", 3) >= 0;
 
 	if (tx_topology != TOPOLOGY_NONE) {     /* Android's voice_load_topo_modules, for the microphone's way */
+		if (tuning_there() && tx_topology == tuning.topology) {
+			(void)tuning_register();
+		}
 		(void)voice_do("modules", APR_SVC_CORE, 0, AVCS_LOAD_TOPOLOGY, &tx_topology, sizeof(tx_topology), NULL);
 	}
 	if (!voice_do("path", APR_SVC_CVP, 0, v22 ? CVP_CREATE_V3 : CVP_CREATE_V2, &path, sizeof(path), &voice.cvp)) {
@@ -2448,9 +2594,13 @@ voice_path_as(uint32_t tx_topology, uint16_t rx_port, uint16_t tx_port)
 static bool
 voice_path(uint16_t rx_port, uint16_t tx_port)
 {
-	const uint32_t wanted = voice_tx_topology;
+	const uint32_t wanted = voice_tx_topology != 0 ? voice_tx_topology : tuning_there() ? tuning.topology : TOPOLOGY_NONE;
 
 	if (voice_path_as(wanted, rx_port, tx_port)) {
+		if (tuning_there() && wanted == tuning.topology) {
+			voice.tuned = true;
+			tuning_apply(voice.at_speaker != 0);
+		}
 		return true;
 	}
 	if (wanted == TOPOLOGY_NONE) {
@@ -2480,7 +2630,7 @@ voice_down(void)
 		(void)voice_do("path closed", APR_SVC_CVP, voice.cvp, VOICE_DESTROY, NULL, 0, NULL);
 	}
 	voice.cvp = 0;
-	voice.started = voice.attached = voice.running = false;
+	voice.started = voice.attached = voice.running = voice.tuned = false;
 	if (voice.loud_set) {
 		(void)hakios_amp_volume(0x40, voice.before[0], NULL);
 		(void)hakios_amp_volume(0x41, voice.before[1], NULL);
@@ -2511,6 +2661,9 @@ voice_loudness(void)
 	if (!voice.loud_set) {
 		voice.sleep_before = gSleepDisabledFlag;
 		gSleepDisabledFlag = 1;
+	}
+	if (voice.tuned && voice.running && (speaker != 0) != (voice.at_speaker != 0)) {
+		tuning_apply(speaker != 0);     /* ear and loudspeaker have settings of their own */
 	}
 	voice.loud_set = true;
 	voice.at_volume = volume;
@@ -2654,7 +2807,8 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_call, CTLFLAG_RW | CTLFLAG_LOCKED, &vo
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_volume, 0, "a call's loudness in dB, -102 to 0");
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_speaker, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_speaker, 0, "a call on: 0 the earpiece, 1 the loudspeaker, 2 both, -1 what iOS has chosen");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_tx_topology, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_tx_topology, 0,
-    "what the next call does to the microphone: 0x10F70 nothing, 0x10F89 echo and noise (without a calibration)");
+    "what the next call does to the microphone: 0 as the phone's maker has it, 0x10F70 nothing, 0x10F71 the DSP's own echo canceller");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_rate, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_rate, 0, "whose settings that processing gets: 8000 or 16000 (from the next call)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.calls, 0, "calls (and trials) whose sound was started");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_failures, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.failures, 0, "... and whose sound was not");
 
@@ -2777,6 +2931,7 @@ extern void hakios_rt5514_stop(void);
 #define TLMM_WEST_PA            0x03500000ul    /* gpio 53..56 (pinctrl-sdmmagpie.c), function 1 = ter_mi2s */
 #define MIC_PORT                0x0201          /* session 2, stream 1 */
 #define MIC_PERIODS             8
+_Static_assert(VOICE_PAGE_ADDRESS == TONE_DSP_ADDRESS + (PERIODS + MIC_PERIODS) * PERIOD_STRIDE, "the tuning's page is after the microphone's buffer");
 #define MIC_PERIOD_FRAMES       480             /* 10 ms */
 #define MIC_PERIOD_BYTES        (MIC_PERIOD_FRAMES * 2 * MIC_CHANNELS)
 #define MIC_IOVA                (TONE_IOVA + PERIODS * PERIOD_STRIDE)   /* right after the speaker's: one SMMU mapping holds both */
@@ -3274,14 +3429,15 @@ step_tone(bool darwin)
 	 * same stream makes a new page table for it and the first mapping is gone (the DSP stopped answering when the
 	 * microphone's buffer was mapped while the speaker played, logs/202230-run.log).
 	 */
-	if (kmem_alloc_contig(kernel_map, &memory, (PERIODS + MIC_PERIODS) * PERIOD_STRIDE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || !hakios_sm7150_smmu_pages(TONE_SID, TONE_IOVA, kvtophys(memory),
-	    (PERIODS + MIC_PERIODS) * PERIOD_STRIDE >> 12)) {
+	if (kmem_alloc_contig(kernel_map, &memory, (PERIODS + MIC_PERIODS) * PERIOD_STRIDE + VOICE_PAGE_SIZE, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || !hakios_sm7150_smmu_pages(TONE_SID, TONE_IOVA,
+	    kvtophys(memory), ((PERIODS + MIC_PERIODS) * PERIOD_STRIDE + VOICE_PAGE_SIZE) >> 12)) {
 		say("adsp: stream: no buffer the DSP can read (memory or the SMMU)\n");
 		return;
 	}
 	tone_buffer = (int16_t *)memory;
 	mic_buffer = (int16_t *)(memory + PERIODS * PERIOD_STRIDE);
+	voice_page = (uint8_t *)(memory + (PERIODS + MIC_PERIODS) * PERIOD_STRIDE);
 	say("adsp: stream: %u bytes at pa %#llx shown to the DSP as %#llx (stream %#x)\n", PERIODS * PERIOD_STRIDE, kvtophys(memory),
 	    TONE_DSP_ADDRESS, TONE_SID);
 	/* the amplifier configured and read back before anything plays; GLOBAL_EN only once the DSP is taking samples */

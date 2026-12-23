@@ -135,6 +135,10 @@ CUT
 run glink_asleep_test -I"$WORK" "$HERE/glink_asleep_test.c"
 run bb_ims_test -I"$HERE/../drivers/iokit" "$HERE/bb_ims_test.c"
 run bb_voice_test -I"$HERE/../drivers/iokit" "$HERE/bb_voice_test.c"
+# the audio DSP driver's reader of a call's tuning, cut out of it
+awk '/^static uint8_t \*voice_page;/{on=1;next} /^voice_path_as\(uint32_t/{exit} on' "$HERE/../drivers/board/sm7150_adsp.c" | sed -e '$d' \
+	-e 's/__asm__ volatile ("dsb sy" ::: "memory");//' > "$WORK/voice_tuning.inc"
+run voice_tuning_test -I"$WORK" "$HERE/voice_tuning_test.c"
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
