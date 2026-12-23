@@ -802,6 +802,7 @@ static uint32_t sns_level;
 #define APR_DOMAIN_ADSP     0x04
 #define APR_DOMAIN_APPS     0x05
 #define AVCS_GET_STATE      0x0001290Cu      /* answered by 0x0001290D: one word, 1 = the audio services are up */
+#define AVCS_LOAD_TOPOLOGY  0x0001296Cu      /* one word, a topology: its modules are brought in */
 #define AVCS_GET_FWK        0x0001292Cu      /* answered by 0x0001292D: the framework's versions and its services */
 
 static bool
@@ -2399,7 +2400,7 @@ voice_param(const char *what, uint32_t module, uint32_t param, const void *data,
 }
 
 static bool
-voice_path(uint16_t rx_port, uint16_t tx_port)
+voice_path_as(uint32_t tx_topology, uint16_t rx_port, uint16_t tx_port)
 {
 	struct {
 		uint16_t direction, tx_port;
@@ -2408,12 +2409,15 @@ voice_path(uint16_t rx_port, uint16_t tx_port)
 		uint32_t rx_topology, profile, mode;
 		uint16_t echo_port;
 		char name[20];
-	} __attribute__((packed)) path = { 2 /* both */, tx_port, voice_tx_topology, rx_port, TOPOLOGY_RX_DEFAULT,
+	} __attribute__((packed)) path = { 2 /* both */, tx_port, tx_topology, rx_port, TOPOLOGY_RX_DEFAULT,
 	    0x0001135E /* no network's calibration */, 0x00010F7C /* echo reference: from inside */, 0xffff, { 0 } };
 	struct { uint32_t channels, bits; uint8_t map[32]; } channels = { 2, 16, { 1, 2 } }, mic_channels = { MIC_CHANNELS, 16, { CHANNEL_MONO } };
 	struct { uint32_t port; uint16_t channels, bits; uint32_t rate; uint8_t map[32]; } format = { rx_port, 2, 16, 48000, { 1, 2 } };
 	const bool v22 = strncmp(voice.version, "2.2", 3) >= 0, v23 = strncmp(voice.version, "2.3", 3) >= 0;
 
+	if (tx_topology != TOPOLOGY_NONE) {     /* Android's voice_load_topo_modules, for the microphone's way */
+		(void)voice_do("modules", APR_SVC_CORE, 0, AVCS_LOAD_TOPOLOGY, &tx_topology, sizeof(tx_topology), NULL);
+	}
 	if (!voice_do("path", APR_SVC_CVP, 0, v22 ? CVP_CREATE_V3 : CVP_CREATE_V2, &path, sizeof(path), &voice.cvp)) {
 		return false;
 	}
@@ -2438,6 +2442,26 @@ voice_path(uint16_t rx_port, uint16_t tx_port)
 		return voice_do("path committed", APR_SVC_CVP, voice.cvp, CVP_TOPOLOGY_COMMIT, NULL, 0, NULL);
 	}
 	return true;
+}
+
+/* The path with the microphone's processing asked for; where the DSP refuses that, without: a call with an echo, not a silent one. */
+static bool
+voice_path(uint16_t rx_port, uint16_t tx_port)
+{
+	const uint32_t wanted = voice_tx_topology;
+
+	if (voice_path_as(wanted, rx_port, tx_port)) {
+		return true;
+	}
+	if (wanted == TOPOLOGY_NONE) {
+		return false;
+	}
+	if (voice.cvp != 0) {
+		(void)voice_do("path closed", APR_SVC_CVP, voice.cvp, VOICE_DESTROY, NULL, 0, NULL);
+		voice.cvp = 0;
+	}
+	voice_note("WITHOUT the processing", true);
+	return voice_path_as(TOPOLOGY_NONE, rx_port, tx_port);
 }
 
 /* The end of a call, or of a start that failed: back as far as it went. The sessions stay, as Android keeps them. */
