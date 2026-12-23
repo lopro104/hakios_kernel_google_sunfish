@@ -4670,6 +4670,7 @@ wp_send_init(void)
 
 static struct {
 	bool active, hs_done, auth_resp, assoc_resp, kicked, start_resp, stopped, vdev_started, vdev_up, peer, peer_mapped, sec_ind;
+	bool ap_left;                           /* the AP ended it itself: no goodbye */
 	bool svc_mgmt_wmi, mgmt_busy, ptk_installed, key_pending[2], connected;
 	uint8_t ssid[32], ssid_len, pmk[32], bssid[6], dtim, mgmt_rate, group_type, ptk[16], gtk[16], sta_rsn[32];
 	int bss, mgmt_status, eapol_msdu;
@@ -4682,6 +4683,50 @@ static struct {
 	struct { uint32_t mode, center; unsigned bw; bool vht; } plan;
 	struct swu_wpa wpa;
 } jn;
+
+/*
+ * What the firmware says of its chip's own sleep: the answer to GET_CHIP_POWER_STATS (time slept, time on, deep sleeps), and
+ * its complaint that the chip cannot sleep (CHIP_POWER_SAVE_FAILURE_DETECTED: why, and which of its modules object, a bit for
+ * each WLAN_MODULE_ID). It complains only with pdev parameter 0x99 (AUTO_DETECT_POWER_FAILURE) at 1; at 0, the default, it
+ * stops itself instead: "wal_css_handle_sleep_failure".
+ */
+static struct {
+	volatile uint32_t answers, fails;
+	uint32_t stats[6], regs[16], nregs, why, objects[4];
+} g_wlan_power;
+static volatile bool g_wlan_power_ask;
+static volatile uint32_t g_pparam;              /* a pdev parameter to send (id << 16 | value), for tests */
+
+static void
+wp_power_event(uint32_t evid, const uint8_t *t, uint32_t len)
+{
+	uint16_t tl;
+
+	if (len < 4) {
+		return;
+	}
+	memcpy(&tl, t, 2);
+	tl = (uint16_t)MIN(tl, len - 4);
+	if (evid == 0x4014) {
+		memset(g_wlan_power.stats, 0, sizeof(g_wlan_power.stats));
+		memcpy(g_wlan_power.stats, t + 4, MIN(tl, sizeof(g_wlan_power.stats)));
+		g_wlan_power.nregs = 0;
+		if (len >= 8u + tl) {
+			uint32_t n = MIN(len - 8 - tl, (uint32_t)sizeof(g_wlan_power.regs));
+
+			memcpy(g_wlan_power.regs, t + 8 + tl, n);
+			g_wlan_power.nregs = n / 4;
+		}
+		g_wlan_power.answers++;
+	} else {
+		uint32_t v[5] = { 0 };
+
+		memcpy(v, t + 4, MIN(tl, sizeof(v)));
+		g_wlan_power.why = v[0];
+		memcpy(g_wlan_power.objects, &v[1], sizeof(g_wlan_power.objects));
+		g_wlan_power.fails++;
+	}
+}
 
 static bool jn_mgmt(const uint8_t *fr, uint32_t frl);
 static bool jn_wmi_event(uint32_t evid, const uint8_t *t, uint32_t len);
@@ -5156,6 +5201,12 @@ wp_scan_setup(void)
 	{
 		static const struct { uint32_t id, val; } pdev[] = {
 			{ 0x22, 1 }, { 0x0a, 1 }, { 0x2c, 1 }, { 0x23, 0 }, { 0x25, 1 },     /* pmf qos, dynamic bw, idle ps, arp ac override, ani */
+			/*
+			 * AUTO_DETECT_POWER_FAILURE: should the chip not get to sleep, say so (counted in kern.hakios.wlan_power) instead of
+			 * stopping the firmware, its default. That came 30 s into a sleep of the system, in the first run and after every second
+			 * join, though the chip's own counters show it asleep most of the time (2026-12-23; one run: 0 stops, 1 does not).
+			 */
+			{ 0x99, 1 },
 		};
 
 		for (unsigned k = 0; k < sizeof(pdev) / sizeof(pdev[0]); k++) {
@@ -6073,6 +6124,7 @@ jn_mgmt(const uint8_t *fr, uint32_t frl)
 		return true;
 	}
 	if (swu_kicked(fr, frl, jn.bssid, wp_mac, &st) == 0) {
+		jn.ap_left = true;
 		jn.kicked = true;
 		ev("JOIN: %s from the AP, reason %u", fr[0] == 0xc0 ? "deauthentication" : "disassociation", st);
 		return true;
@@ -7755,7 +7807,7 @@ uint32_t hakios_wlan_wake;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
 static uint32_t hakios_wlan_wake_how;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_how, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_how, 0,
-    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP), 4 CE1 interrupts too, 8 neither CE1 nor CE2");
+    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP), 4 CE1 interrupts too, 8 neither CE1 nor CE2, 16 networks left the old way");
 static uint32_t hakios_wlan_wake_alive = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_alive, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_alive, 0,
     "asleep, the firmware tells the access point every so many seconds that we are there (0: not)");
@@ -8208,6 +8260,51 @@ sm7150_wlan_sleep(bool asleep)
 		}
 	}
 }
+
+/* kern.hakios.wlan_power: asked of the firmware now */
+static int
+sysctl_wlan_power SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[512];
+	const uint32_t before = g_wlan_power.answers;
+	int n;
+
+	if (req->oldptr != USER_ADDR_NULL && ew.up) {
+		g_wlan_power_ask = true;
+		thread_wakeup(&wlan_kick_chan);
+		for (unsigned ms = 0; g_wlan_power.answers == before && ms < 1000; ms += 5) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+		}
+	}
+	n = scnprintf(text, sizeof(text), "%s: slept %u ms, on %u ms, %u deep sleeps, the last at %u ms; registers (form %u)",
+	    g_wlan_power.answers != before ? "now" : "no answer, the last", g_wlan_power.stats[0], g_wlan_power.stats[1], g_wlan_power.stats[2],
+	    g_wlan_power.stats[3], g_wlan_power.stats[4]);
+	for (unsigned i = 0; i < g_wlan_power.nregs; i++) {
+		n += scnprintf(text + n, sizeof(text) - (size_t)n, " %x", g_wlan_power.regs[i]);
+	}
+	n += scnprintf(text + n, sizeof(text) - (size_t)n, "; could not sleep %u times, last reason %u, modules %08x %08x %08x %08x", g_wlan_power.fails,
+	    g_wlan_power.why, g_wlan_power.objects[0], g_wlan_power.objects[1], g_wlan_power.objects[2], g_wlan_power.objects[3]);
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_power, "A",
+    "the Wi-Fi chip's own sleep");
+
+static int
+sysctl_wlan_pdev_param SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t value = 0;
+	int error = SYSCTL_IN(req, &value, req->newptr != USER_ADDR_NULL ? sizeof(value) : 0);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		g_pparam = value;
+		thread_wakeup(&wlan_kick_chan);
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_pdev_param, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_pdev_param, "I",
+    "for tests: a parameter for the Wi-Fi firmware, number << 16 | value");
 
 /* kern.sweet_wlan_kick=1: behave as if the AP had kicked us (tests the rejoin path) */
 static int
@@ -8680,6 +8777,8 @@ wp_rx(unsigned ce, const uint8_t *p, uint32_t len)
 			wp.msgs--;
 		} else if (evid == 0x1d001) {
 			wp.echo_ok++;
+		} else if (evid == 0x4014 || evid == 0x4015) {
+			wp_power_event(evid, pl + 4, plen - 4);
 		} else if (evid == 0x3001) {
 			wp_scan_event(pl + 4, plen - 4);
 		} else if (evid == 0x7001) {
@@ -8832,13 +8931,35 @@ wlan_tx_pump(void)
 static void
 jn_cleanup(void)
 {
+	const bool old = (hakios_wlan_wake_how & 16) != 0;
 	uint8_t c[32];
 	uint32_t v[3] = { 0, 0, 0 };
 
 	if (wlan_gone()) {
 		return;
 	}
-	if (jn.vdev_up) {
+	/*
+	 * In mac80211's order (ieee80211_set_disassoc, ath10k): power save off while the peer is still there, our goodbye to the AP,
+	 * the peer, the vdev down, the vdev stopped, power save on again for the idle vdev.
+	 */
+	if (jn.vdev_up && !old) {
+		(void)wp_wmi("power save off", c, wp_cmd(c, 0x9001, 108, v, 8));
+		if (!jn.ap_left) {
+			uint8_t f[26] = { 0xc0, 0 };            /* deauthentication, reason 3: the station is leaving */
+
+			memcpy(f + 4, jn.bssid, 6);
+			memcpy(f + 10, wp_mac, 6);
+			memcpy(f + 16, jn.bssid, 6);
+			f[24] = 3;
+			if (jn_mgmt_tx(f, sizeof(f), "deauthentication")) {
+				for (unsigned t = 0; t < 200 && jn.mgmt_busy; t += 5) {
+					wp_poll();
+					sleep_ms(5);
+				}
+			}
+		}
+	}
+	if (jn.vdev_up && old) {
 		(void)wp_wmi("vdev down", c, wp_cmd(c, 0x5007, 94, v, 4));
 	}
 	if (jn.peer) {
@@ -8851,8 +8972,11 @@ jn_cleanup(void)
 			sleep_ms(5);
 		}
 	}
+	v[0] = 0;
+	if (jn.vdev_up && !old) {
+		(void)wp_wmi("vdev down", c, wp_cmd(c, 0x5007, 94, v, 4));
+	}
 	if (jn.vdev_started) {
-		v[0] = 0;
 		jn.stopped = false;
 		(void)wp_wmi("vdev stop", c, wp_cmd(c, 0x5006, 93, v, 4));
 		for (unsigned t = 0; t < 2000 && !jn.stopped; t += 5) {
@@ -8860,7 +8984,12 @@ jn_cleanup(void)
 			sleep_ms(5);
 		}
 	}
-	ev("EW: station torn down%s", jn.stopped ? "" : " (no VDEV_STOPPED)");
+	if (jn.vdev_started && !old) {
+		/* (ath10k_mac_vif_setup_ps: with it off on a vdev not started the firmware uses more than it need) */
+		v[1] = 1;
+		(void)wp_wmi("power save on", c, wp_cmd(c, 0x9001, 108, v, 8));
+	}
+	ev("EW: station torn down%s%s", old ? " (the old way)" : "", jn.stopped ? "" : " (no VDEV_STOPPED)");
 }
 
 /* join, run, and join again when the link is lost: until the WLAN domain or the modem crashes */
@@ -9024,6 +9153,20 @@ wlan_station_loop(void)
 			if (g_wow_wanted) {
 				wow_sleep();
 				continue;
+			}
+			if (g_wlan_power_ask) {
+				uint8_t c[16];
+				uint32_t pdev = 0;
+
+				g_wlan_power_ask = false;
+				(void)wp_wmi("chip power stats", c, wp_cmd(c, 0x4026, 566, &pdev, 4));
+			}
+			if (g_pparam != 0) {
+				uint8_t c[32];
+				uint32_t pp[3] = { 0, g_pparam >> 16, g_pparam & 0xffff };
+
+				g_pparam = 0;
+				ev("EW: pdev param %#x = %#x: %s", pp[1], pp[2], wp_wmi("pdev param", c, wp_cmd(c, 0x4003, 82, pp, 12)) ? "sent" : "failed");
 			}
 			if (g_vparam != 0) {
 				uint32_t vp = g_vparam;
