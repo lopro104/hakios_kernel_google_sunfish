@@ -2257,7 +2257,7 @@ basic_ok(const char *what, uint8_t service, uint16_t port, uint32_t opcode, cons
  *
  * A call (kern.hakios.voice_call=1): the modem says when one carries sound (iokit/coachz_bb_voice.h); then the microphone's
  * port is brought up as for a recording, the path made and attached in Android's order (voc_start_voice_call), the
- * amplifiers turned down to kern.hakios.voice_volume, the bottom one muted while iOS's route is the earpiece
+ * amplifiers turned down to kern.hakios.voice_volume, of the two the one not in use muted: the bottom one while iOS's route is the earpiece
  * (kern.hakios.voice_speaker). No calibration:
  * no echo cancelling. What was done and answered: kern.hakios.voice.
  * kern.hakios.voice_check=N, a look without a call: 1 its version, 2 also the two sessions Android opens (passive ones, the
@@ -2460,7 +2460,7 @@ voice_path(uint16_t rx_port, uint16_t tx_port)
 		(void)voice_do("path closed", APR_SVC_CVP, voice.cvp, VOICE_DESTROY, NULL, 0, NULL);
 		voice.cvp = 0;
 	}
-	voice_note("WITHOUT the processing", true);
+	(void)strlcat(voice_said, "; NOW WITHOUT THE PROCESSING", sizeof(voice_said));
 	return voice_path_as(TOPOLOGY_NONE, rx_port, tx_port);
 }
 
@@ -2501,7 +2501,8 @@ voice_loudness(void)
 	if (voice.loud_set && volume == voice.at_volume && speaker == voice.at_speaker) {
 		return;
 	}
-	(void)hakios_amp_volume(0x40, volume, voice.loud_set ? NULL : &voice.before[0]);
+	/* the loudspeaker in a call is the bottom one alone, as Android's voice-speaker is: the top one adds to the echo */
+	(void)hakios_amp_volume(0x40, speaker == 1 ? -102 : volume, voice.loud_set ? NULL : &voice.before[0]);
 	(void)hakios_amp_volume(0x41, speaker ? volume : -102, voice.loud_set ? NULL : &voice.before[1]);
 	/* the microphone as Android has it in a call: 16.5 dB over a recording's level at the ear, 22.5 on the speakers */
 	if (!hakios_rt5514_gain(speaker ? 53 : 45)) {
@@ -2576,7 +2577,7 @@ voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
 	}
 	voice.running = true;
 	voice.calls++;
-	say("adsp: voice: A CALL'S SOUND RUNS (%s): %s\n", quiet ? "a trial, muted" : voice.at_speaker ? "both speakers" : "the earpiece", voice_said);
+	say("adsp: voice: A CALL'S SOUND RUNS (%s): %s\n", quiet ? "a trial, muted" : voice.at_speaker == 0 ? "the earpiece" : voice.at_speaker == 1 ? "the loudspeaker" : "both speakers", voice_said);
 	return true;
 failed:
 	voice.failures++;
@@ -2651,7 +2652,7 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, voice, CTLFLAG_RD | CTLFLAG_LOCKED, voice_
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_call, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_call_on, 0,
     "1: the DSP carries a call's sound when the modem has one");
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_volume, 0, "a call's loudness in dB, -102 to 0");
-SYSCTL_INT(_kern_hakios, OID_AUTO, voice_speaker, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_speaker, 0, "a call on: 0 the earpiece, 1 both speakers, -1 whichever iOS has chosen");
+SYSCTL_INT(_kern_hakios, OID_AUTO, voice_speaker, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_speaker, 0, "a call on: 0 the earpiece, 1 the loudspeaker, 2 both, -1 what iOS has chosen");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_tx_topology, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_tx_topology, 0,
     "what the next call does to the microphone: 0x10F70 nothing, 0x10F89 echo and noise (without a calibration)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.calls, 0, "calls (and trials) whose sound was started");
