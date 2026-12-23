@@ -85,6 +85,7 @@
  *               TrustZone code and the ring are HakiOS's (redwood_adreno.c steps 11-21)
  */
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -3259,6 +3260,47 @@ gpu_speed_follow(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		thread_call_enter_delayed(th_gpu_call, deadline);
 	}
 }
+
+/*
+ * sysctl kern.hakios.gpu_speed: the 3D core's speed now, an index into gpu_speeds; written (root), it is asked for as
+ * gpu_speed_follow does. To measure what its level costs at rest: its rails' votes are held whether it draws or not.
+ */
+static int
+sysctl_gpu_speed SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = (int)gpu_speed, error = sysctl_handle_int(oidp, &value, 0, req);
+	bool ok;
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value < 1 || value > (int)gpu_top) {
+		return EINVAL;
+	}
+	if (__atomic_exchange_n(&th_gpu_busy, 1, __ATOMIC_SEQ_CST) != 0) {
+		return EBUSY;
+	}
+	ok = gpu_kept && core_is_on && gmu_talks;
+	if (ok) {
+		put(&gmu, "dcvs_ack_option", GMU_DCVS_ACK_OPTION, 0);
+		put(&gmu, "dcvs_perf_setting", GMU_DCVS_PERF_SETTING, 3u << 28 | (uint32_t)value);
+		put(&gmu, "dcvs_bw_setting", GMU_DCVS_BW_SETTING, 0xff);
+		ok = oob_set("for the speed", OOB_DCVS);
+		if (ok) {
+			oob_clear(OOB_DCVS);
+			gpu_speed = (uint32_t)value;
+		}
+		hakios_say("adreno: the 3D core asked for %u MHz (gpu_speed): %s, measured %u Hz\n", gpu_speeds[value].khz / 1000,
+		    ok ? "done" : "NO ANSWER", measure_quietly(GPUCC_DEBUG_GX_GFX3D));
+	}
+	__atomic_store_n(&th_gpu_busy, 0, __ATOMIC_SEQ_CST);
+	return ok ? 0 : EIO;
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_speed, "I",
+    "the 3D core's speed, an index: 1 180 MHz ... 5 565 MHz");
 
 /* After step 21, with adreno_keep=1: the GPU is the system's from here on. */
 static bool
