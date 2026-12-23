@@ -254,7 +254,7 @@ class Repository(unittest.TestCase):
         # This fork's drivers of the Pixel 4a are of one chip, and Documentation/drivers.md says so of each ("phone"): by
         # name, so that an address in any other driver, or in a new one, is still found.
         one_chip = {'adreno_a618.c', 'camera_sm7150.c', 'cpufreq.c', 'cpuidle.c', 'cs35l41.c', 'ftm5.c', 'ipa_v42_proto.h',
-                    'pm6150_battery.c', 'rt5514.c', 'sleep_stats.c', 'sm7150_adsp.c', 'sm7150_mpss.c', 'sm7150_rpmh.c',
+                    'pm6150_battery.c', 'rt5514.c', 'sleep_stats.c', 'sm7150_adsp.c', 'sm7150_jack.c', 'sm7150_mpss.c', 'sm7150_rpmh.c',
                     'sm7150_usb.c', 'sm7150_venus.c'}
         named = []
         for path in sorted((ROOT / 'drivers/board').glob('*.[ch]')):

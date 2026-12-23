@@ -3711,6 +3711,8 @@ amps_ready(int volume, bool stereo)
 	return amps.ready;
 }
 
+static void macros_poll(void);
+
 static void
 step_tone(bool darwin)
 {
@@ -3887,6 +3889,7 @@ step_tone(bool darwin)
 			if (trial_ms != 0) {
 				trial_ms = trial_ms > step ? trial_ms - step : 0;
 			}
+			macros_poll();
 			if (voice_check_wanted != 0) {
 				if (voice_check_wanted >= 4) {
 					trial_ms = voice_check_wanted == 4 ? 3000 : 9000;
@@ -4121,6 +4124,90 @@ rx_clock(uint32_t id, bool enable)
 
 	snprintf(what, sizeof(what), "the RX macro's clock %#x, 22.5792 MHz, %s", id, enable ? "on" : "off");
 	return afe_do(what, 0, AFE_SVC_SET_PARAM, body, sizeof(body));
+}
+
+/*
+ * The jack's driver (sm7150_jack.c) may touch LPASS's macros only while the DSP holds them on: the vote for block 3 and each
+ * macro's two clocks. It asks for them from its own thread; the sound's thread, which alone speaks to the DSP, does it.
+ */
+static volatile uint32_t macros_wanted, macros_asked, macros_done;
+static uint32_t macros_on, macros_handle;
+static bool macros_voted, macros_ok;
+
+static bool
+macro_clock(uint32_t id, uint32_t hz, bool enable)
+{
+	uint32_t body[12] = { 32, 0, 0, 0, 0x0001028F, 0x00010290, 20, 1 /* version */, id, hz, 1 /* couple no, root 0 */, enable };
+	char what[64];
+
+	snprintf(what, sizeof(what), "a macro's clock %#x, %u Hz, %s", id, hz, enable ? "on" : "off");
+	return afe_do(what, 0, AFE_SVC_SET_PARAM, body, sizeof(body));
+}
+
+static void
+macros_poll(void)
+{
+	static const struct { uint32_t id, hz; } clocks[4] = {
+		{ 0x30c, 19200000 }, { 0x30d, 19200000 },       /* the TX macro's core and NPL clocks */
+		{ AFE_CLK_RX_CORE, 22579200 }, { AFE_CLK_RX_NPL, 22579200 },
+	};
+	uint32_t asked = macros_asked, wanted = macros_wanted;
+
+	if (asked == macros_done) {
+		return;
+	}
+	__asm__ volatile ("dmb ish" ::: "memory");
+	macros_ok = true;
+	if (wanted != 0 && !macros_voted) {
+		struct { uint32_t block; char name[8]; } vote = { 3, "hakjack" };
+
+		macros_voted = apr_call(APR_SVC_AFE, 0, AFE_HW_VOTE, &vote, sizeof(vote)) && apr.last_opcode == 0x000100F5u;
+		macros_handle = apr.last_words[0];
+		macros_ok = macros_voted;
+		say("adsp: AFE: the vote for LPASS's macros (block 3): %s\n", macros_voted ? "a handle" : "REFUSED");
+	}
+	for (uint32_t i = 0; i < 4; i++) {
+		bool on = (macros_on & 1u << i) != 0, want = (wanted & 1u << (i / 2)) != 0;
+
+		if (want && !on && macros_ok) {
+			macros_ok = macro_clock(clocks[i].id, clocks[i].hz, true);
+			macros_on |= macros_ok ? 1u << i : 0;
+		} else if (!want && on) {
+			(void)macro_clock(clocks[i].id, clocks[i].hz, false);
+			macros_on &= ~(1u << i);
+		}
+	}
+	if (wanted == 0 && macros_voted) {
+		uint32_t devote[2] = { 3, macros_handle };
+
+		(void)afe_do("the vote for LPASS's macros given back", 0, AFE_HW_DEVOTE, devote, sizeof(devote));
+		macros_voted = false;
+	}
+	__asm__ volatile ("dmb ish" ::: "memory");
+	macros_done = asked;
+}
+
+bool hakios_lpass_macros(uint32_t which);
+/* one caller at a time (the jack's thread): bit 0 the TX macro, bit 1 the RX macro, 0 neither; false when not all were given */
+bool
+hakios_lpass_macros(uint32_t which)
+{
+	uint32_t ask;
+
+	if (!darwin_mode) {
+		return which == 0;      /* no thread of the sound's to ask the DSP */
+	}
+	macros_wanted = which;
+	__asm__ volatile ("dmb ish" ::: "memory");
+	ask = ++macros_asked;
+	for (int waited = 0; waited < 20000; waited += 5) {
+		sleep_ms(5);
+		if (macros_done == ask) {
+			__asm__ volatile ("dmb ish" ::: "memory");
+			return macros_ok;
+		}
+	}
+	return false;
 }
 
 static void
