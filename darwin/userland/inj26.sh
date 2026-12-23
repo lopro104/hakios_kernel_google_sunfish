@@ -75,8 +75,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-layers.dylib -framework Cor
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/hakios-audio when the kernel has it
-# (HAKIOS_EARPIECE=N: the phone's earpiece is the speaker on channel N; without it there is none)
-$DYN -DHAKIOS_IOS27 ${HAKIOS_EARPIECE:+-DHAKIOS_EARPIECE=$HAKIOS_EARPIECE} -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
+# (HAKIOS_EARPIECE=N: the phone's earpiece is the speaker on channel N; without it there is none.
+# HAKIOS_MIC_SHIFT=N: the microphone N * 6 dB lower, for the gain in Darwin's chains for an iPhone's; audio_plugin.c)
+$DYN -DHAKIOS_IOS27 ${HAKIOS_EARPIECE:+-DHAKIOS_EARPIECE=$HAKIOS_EARPIECE} ${HAKIOS_MIC_SHIFT:+-DHAKIOS_MIC_SHIFT=$HAKIOS_MIC_SHIFT} -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
 # VideoToolbox's decoder for the phone's video hardware (components/video/video_decoder.c; arm64e: every process that
 # decodes video loads it, as /System/Library/VideoDecoders/ExampleIPB.videodecoder: init's system_image_video())
 $DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/HakiosVideo" "$RN/../components/video/video_decoder.c"

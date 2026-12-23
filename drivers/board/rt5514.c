@@ -425,6 +425,27 @@ static const uint32_t probe_patch[][2] = {
 static bool codec_running;
 
 /*
+ * The microphone's level, "ADC1 Capture Volume": 0.75 dB a step, 23 is 0 dB. Android: 23 to record, 45 for a call held to
+ * the ear, 53 for one on the speakers (mixer_paths, handset-dmic-endfire and dmic-endfire). Kept over the codec's starts.
+ */
+#define GAIN_RECORD     23u
+static uint32_t codec_gain = GAIN_RECORD;
+
+static bool
+gain_set(void)
+{
+	return codec_bits(0x2190, 0x3fu << 1, codec_gain << 1) && codec_bits(0x2194, 0x3fu << 1, codec_gain << 1);
+}
+
+bool hakios_rt5514_gain(uint32_t steps);
+bool
+hakios_rt5514_gain(uint32_t steps)
+{
+	codec_gain = steps == 0 || steps > 63 ? GAIN_RECORD : steps;
+	return !codec_running || gain_set();
+}
+
+/*
  * The writes the machine driver's hw_params (sm6150.c, tertiary TDM TX) and rt5514's hw_params and DAPM make for
  * DMIC1 into "Stereo1": the PLL2 (the RT5514P's) fed by the TDM bit clock, 12.288 MHz in and out (rl6231_pll_calc:
  * k 6, n 6, M bypassed); the system clock from the PLL; DSP-A frames of 8 slots of 32 bits, 16-bit samples; the DMIC
@@ -477,6 +498,7 @@ hakios_rt5514_start(void)
 	ok = ok && codec_bits(0x2008, 1u << 22, 1u << 22);                      /* the PLL2 powered */
 	ok = ok && codec_bits(0x2190, 1u << 7, 0);                              /* Stereo1 unmuted */
 	ok = ok && codec_bits(0x2194, 1u << 7, 0);
+	ok = ok && gain_set();
 	ok = mic_supply(true) && ok;
 	(void)codec_read(R(0x2010), &i2s);
 	(void)codec_read(R(0x2104), &clk1);

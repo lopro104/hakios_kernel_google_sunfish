@@ -300,6 +300,21 @@ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched 
  * its output goes nowhere and its input is silent; what the DSP needs to know is which speaker (HAKIOS_AUDIO_SET_RECEIVER).
  */
 #define EARPIECE_SHIFT          1
+/*
+ * HAKIOS_MIC_SHIFT: how much quieter than here Darwin expects a microphone, in 6 dB. The chains it has for an iPhone's
+ * own (iPhone 11: /Library/Audio/Tunings/N104/VAD) begin with that hardware's lack of level: its "measurement" one is an
+ * 18 dB amplifier and nothing else. A phone whose microphone already has its level (0 dB: Android's for a recording) is
+ * recorded 18 dB too loud through them. The samples are then given in 32 bits, that much lower, and lose nothing.
+ */
+#ifdef HAKIOS_MIC_SHIFT
+#define MIC_BYTES               4
+typedef int32_t mic_sample_t;
+#define MIC_SAMPLE(x)           ((int32_t)(x) * (1 << (16 - HAKIOS_MIC_SHIFT)))
+#else
+#define MIC_BYTES               2
+typedef int16_t mic_sample_t;
+#define MIC_SAMPLE(x)           (x)
+#endif
 static UInt32 receiver_muted = 1;       /* (read by the I/O threads without the lock: a word) */
 static Float64 baseband_rate = HAKIOS_AUDIO_RATE;
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
@@ -365,19 +380,20 @@ device_of(AudioObjectID object)
 	return NULL;
 }
 
-/* The one format of a stream: 16-bit samples at HAKIOS_AUDIO_RATE, so many channels. */
+/* The one format of a stream: 16-bit samples (the microphone's: MIC_BYTES) at HAKIOS_AUDIO_RATE, so many channels. */
 static AudioStreamBasicDescription
 format_of(AudioObjectID stream)
 {
 	const struct device *d = device_of(stream);
 	UInt32 channels = stream == d->output ? d->output_channels : d->input_channels;
+	UInt32 bytes = stream == OBJECT_CODEC_INPUT ? MIC_BYTES : 2;
 	Float64 rate = d->object == OBJECT_BASEBAND ? baseband_rate : HAKIOS_AUDIO_RATE;
 
 	return (AudioStreamBasicDescription) {
 		       .mSampleRate = rate, .mFormatID = kAudioFormatLinearPCM,
 		       .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-		       .mBytesPerPacket = 2 * channels, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * channels,
-		       .mChannelsPerFrame = channels, .mBitsPerChannel = 16,
+		       .mBytesPerPacket = bytes * channels, .mFramesPerPacket = 1, .mBytesPerFrame = bytes * channels,
+		       .mChannelsPerFrame = channels, .mBitsPerChannel = 8 * bytes,
 	};
 }
 
@@ -1103,9 +1119,9 @@ codec_read_mono(int16_t *samples, UInt32 frames)
 
 /* the codec's input: the microphone's samples in each of its CODEC_CHANNELS channels */
 static void
-codec_read(int16_t *samples, UInt32 frames)
+codec_read(mic_sample_t *samples, UInt32 frames)
 {
-#if CODEC_CHANNELS > 1
+#if CODEC_CHANNELS > 1 || MIC_BYTES != 2
 	static int16_t mono[4096];
 
 	for (UInt32 done = 0; done < frames;) {
@@ -1114,7 +1130,7 @@ codec_read(int16_t *samples, UInt32 frames)
 		codec_read_mono(mono, n);
 		for (UInt32 i = 0; i < n; i++) {
 			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
-				samples[(done + i) * CODEC_CHANNELS + c] = mono[i];
+				samples[(done + i) * CODEC_CHANNELS + c] = MIC_SAMPLE(mono[i]);
 			}
 		}
 		done += n;

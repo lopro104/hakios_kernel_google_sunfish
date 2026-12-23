@@ -460,6 +460,11 @@ scenario_earpiece(void)
 	CHECK((*d)->PerformDeviceConfigurationChange(d, OBJECT_BASEBAND, change_wanted, NULL) == 0 &&
 	    format_of(OBJECT_BASEBAND_INPUT).mSampleRate == 16000 && format_of(OBJECT_CODEC_OUTPUT).mSampleRate == HAKIOS_AUDIO_RATE,
 	    "then changed");
+#ifdef HAKIOS_MIC_SHIFT
+	CHECK(format_of(OBJECT_CODEC_INPUT).mBitsPerChannel == 32 && format_of(OBJECT_CODEC_INPUT).mBytesPerFrame == 4 * CODEC_CHANNELS &&
+	    format_of(OBJECT_CODEC_OUTPUT).mBitsPerChannel == 16, "the microphone's format");
+	CHECK(MIC_SAMPLE(-32768) == INT32_MIN >> HAKIOS_MIC_SHIFT && MIC_SAMPLE(1) == 1 << 13, "the microphone's level");
+#endif
 	hz = 4000;
 	CHECK((*d)->SetPropertyData(d, OBJECT_BASEBAND, 0, &rate, 0, NULL, 8, &hz) != 0, "4 kHz taken");
 }

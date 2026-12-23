@@ -90,6 +90,7 @@ extern bool hakios_amp_pause(void);
 extern bool hakios_amp_healthy(void);
 extern unsigned hakios_amp_count(void);
 extern bool hakios_amp_volume(uint8_t address, int vol_db, int *before);
+extern bool hakios_rt5514_gain(uint32_t steps);          /* rt5514.c: the microphone's level; 0: as for a recording */
 extern uint32_t gSleepDisabledFlag;              /* iokit: nonzero, the system does not go to sleep */
 extern void hakios_amp_quiesce(void);            /* hakios.mpss_sm7150.c: the one mailbox, the one sender */
 
@@ -2450,6 +2451,7 @@ voice_down(void)
 	if (voice.loud_set) {
 		(void)hakios_amp_volume(0x40, voice.before[0], NULL);
 		(void)hakios_amp_volume(0x41, voice.before[1], NULL);
+		(void)hakios_rt5514_gain(0);
 		voice.loud_set = false;
 		gSleepDisabledFlag = voice.sleep_before;
 	}
@@ -2468,6 +2470,10 @@ voice_loudness(void)
 	}
 	(void)hakios_amp_volume(0x40, volume, voice.loud_set ? NULL : &voice.before[0]);
 	(void)hakios_amp_volume(0x41, speaker ? volume : -102, voice.loud_set ? NULL : &voice.before[1]);
+	/* the microphone as Android has it in a call: 16.5 dB over a recording's level at the ear, 22.5 on the speakers */
+	if (!hakios_rt5514_gain(speaker ? 53 : 45)) {
+		say("adsp: voice: the microphone's level was not taken\n");
+	}
 	if (!voice.loud_set) {
 		voice.sleep_before = gSleepDisabledFlag;
 		gSleepDisabledFlag = 1;

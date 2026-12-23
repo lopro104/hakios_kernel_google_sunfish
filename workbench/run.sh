@@ -233,7 +233,7 @@ for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreA
 	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
 	: > "$DARWIN_STUBS/$header"
 done
-for test in audio_plugin_test audio_plugin_test:HAKIOS_EARPIECE=0 record_analysis_test brightness_slider_test; do
+for test in audio_plugin_test audio_plugin_test:HAKIOS_EARPIECE=0 audio_plugin_test:HAKIOS_MIC_SHIFT=3 record_analysis_test brightness_slider_test; do
 	define=${test#*:} test=${test%%:*}
 	[ "$define" = "$test" ] && define=HOST_TEST=1
 	echo "== $test${define:+, $define} (host${SANITIZE[0]:+, sanitizers})"
