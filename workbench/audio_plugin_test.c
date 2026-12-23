@@ -180,7 +180,8 @@ mach_absolute_time(void)
 
 #define FAKE_SINK       1000    /* the file descriptor /dev/hakios-audio is given as */
 static int ioctls;
-static uint32_t ioctl_below, ioctl_muted, ioctl_receiver;
+static uint32_t ioctl_below, ioctl_muted, ioctl_receiver, ioctl_headphones;
+static int fake_jack = -1;              /* the kernel's jack: -1 this phone has none; a wait for its change ends at once, with an error */
 static int16_t sink_last[2];            /* the last frame written to it */
 static size_t sink_frames;
 static char said_text[16384];
@@ -200,10 +201,10 @@ static int
 test_ioctl(int fd, unsigned long request, ...)
 {
 	va_list ap;
-	const uint32_t *v;
+	uint32_t *v;
 
 	va_start(ap, request);
-	v = va_arg(ap, const uint32_t *);
+	v = va_arg(ap, uint32_t *);
 	va_end(ap);
 	if (fd != FAKE_SINK) {
 		errno = EBADF;
@@ -211,6 +212,18 @@ test_ioctl(int fd, unsigned long request, ...)
 	}
 	if (request == _IOW('r', 2, uint32_t)) {        /* HAKIOS_AUDIO_SET_RECEIVER */
 		ioctl_receiver = v[0];
+		return 0;
+	}
+	if (request == _IOW('r', 4, uint32_t)) {        /* HAKIOS_AUDIO_SET_HEADPHONES */
+		ioctl_headphones = v[0];
+		return 0;
+	}
+	if (request == _IOWR('r', 3, uint32_t)) {       /* HAKIOS_AUDIO_WAIT_JACK */
+		if (fake_jack < 0 || v[0] == (uint32_t)fake_jack) {
+			errno = ENODEV;
+			return -1;
+		}
+		v[0] = (uint32_t)fake_jack;
 		return 0;
 	}
 	ioctls++;
@@ -467,6 +480,62 @@ scenario_earpiece(void)
 #endif
 	hz = 4000;
 	CHECK((*d)->SetPropertyData(d, OBJECT_BASEBAND, 0, &rate, 0, NULL, 8, &hz) != 0, "4 kHz taken");
+	{
+		AudioObjectPropertyAddress plug = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
+
+		CHECK(!(*d)->HasProperty(d, OBJECT_CODEC, 0, &plug), "a phone without a jack has one");
+	}
+}
+
+/*
+ * The headphones: with a jack the codec's output is stereo, says whether a plug is in and has the headset's description (without
+ * it VirtualAudio takes the jack for empty); it is heard while its mute control (element 1) is lifted and the plug is in, the
+ * speaker not; once the plug is out nothing of it is, and the speaker is again.
+ */
+static void
+scenario_headphones(void)
+{
+	AudioServerPlugInDriverRef d;
+	AudioObjectPropertyAddress mute = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioObjectPropertyAddress element = { kAudioControlPropertyElement, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioObjectPropertyAddress owned = { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioObjectPropertyAddress plug = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
+	AudioObjectPropertyAddress plug_in = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeInput, 0 };
+	static int16_t stereo[1200];
+	UInt32 objects[16], size = 0, word = 0;
+
+	fake_jack = 1;
+	d = plugin();
+	for (int i = 0; i < 600; i++) {
+		stereo[2 * i] = 1000;
+		stereo[2 * i + 1] = 3000;
+	}
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &plug, 0, NULL, 4, &size, &word) == 0 && word == 1, "the plug is in: %u", word);
+	CHECK(!(*d)->HasProperty(d, OBJECT_CODEC, 0, &plug_in) && !(*d)->HasProperty(d, OBJECT_SPEAKER, 0, &plug), "a jack elsewhere");
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &owned, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 20 &&
+	    objects[4] == OBJECT_HEADPHONES_MUTE, "the codec's objects: %u bytes", size);
+	CHECK((*d)->GetPropertyData(d, OBJECT_HEADPHONES_MUTE, 0, &element, 0, NULL, 4, &size, &word) == 0 && word == 1, "element %u", word);
+	CHECK(format_of(OBJECT_CODEC_OUTPUT).mChannelsPerFrame == 2, "stereo");
+	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, stereo);
+	CHECK(sink_frames == 0, "muted headphones are heard");
+	word = 0;
+	CHECK((*d)->SetPropertyData(d, OBJECT_HEADPHONES_MUTE, 0, &mute, 0, NULL, 4, &word) == 0 && ioctl_headphones == 1 &&
+	    ioctl_receiver == 0, "unmuted, the kernel told");
+	MIX(OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, stereo);
+	CHECK(sink_frames == 0, "the speaker plays as well");
+	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, stereo);
+	CHECK(sink_frames == 600 && sink_last[0] == 1000 && sink_last[1] == 3000, "the headphones: %zu, %d %d", sink_frames, sink_last[0],
+	    sink_last[1]);
+	__atomic_store_n(&jack, 0, __ATOMIC_RELEASE);   /* pulled, and Darwin has not stopped yet */
+	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, stereo);
+	CHECK(sink_frames == 600, "the music comes out of the speaker");
+	MIX(OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, stereo);
+	CHECK(sink_frames == 1200, "the speaker's own is not heard");
+	word = 0;
+	CHECK((*d)->SetPropertyData(d, OBJECT_RECEIVER_MUTE, 0, &mute, 0, NULL, 4, &word) == 0, "the earpiece");
+	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, stereo);
+	CHECK(sink_frames == 1800 && sink_last[HAKIOS_EARPIECE] == 1000 && sink_last[!HAKIOS_EARPIECE] == 0, "of both sides: %d %d",
+	    sink_last[0], sink_last[1]);
 }
 #endif
 
@@ -478,6 +547,7 @@ main(int argc, char **argv)
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
 #ifdef HAKIOS_EARPIECE
 		{ "earpiece", scenario_earpiece },
+		{ "headphones", scenario_headphones },
 #endif
 	};
 

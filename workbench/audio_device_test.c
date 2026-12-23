@@ -34,6 +34,9 @@ bool hakios_audio_recording_fed(void);
 bool hakios_audio_recording_mic(void);
 void hakios_audio_record_fed(const int16_t *frames, uint32_t count);
 
+static bool have_jack;
+bool hakios_jack_here(void) { return have_jack; }       /* sm7150_jack.c */
+
 #pragma GCC diagnostic ignored "-Wformat"
 #define printf said
 #include "board/audio.c"
@@ -328,6 +331,33 @@ same_volume_said_once(void)
 	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_SET_VOLUME, &v) == 0 && logged("muted; 12.500 dB"), "a change is said: %s", log_text);
 }
 
+/* the headphone jack: a phone without one says so; the first question is answered at once, the next by the change */
+static void *
+plug_in(void *arg)
+{
+	(void)arg;
+	usleep(30000);
+	hakios_audio_set_jack(2);
+	return NULL;
+}
+
+static void
+jack_waited_for(void)
+{
+	uint32_t state = UINT32_MAX, in_use = 1;
+	pthread_t thread;
+
+	hakios_audio_init();
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_WAIT_JACK, &state) == ENODEV, "none here");
+	have_jack = true;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_WAIT_JACK, &state) == 0 && state == 0, "empty: %u", state);
+	pthread_create(&thread, NULL, plug_in, NULL);
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_WAIT_JACK, &state) == 0 && state == 2, "a headset: %u", state);
+	pthread_join(thread, NULL);
+	CHECK(!hakios_audio_headphones() && fake_dev_ioctl(NODE, HAKIOS_AUDIO_SET_HEADPHONES, &in_use) == 0 && hakios_audio_headphones(),
+	    "Darwin's route");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -336,7 +366,7 @@ main(int argc, char **argv)
 		{ "recording", recording }, { "many_small_writes", many_small_writes }, { "volume", volume }, { "same_volume_said_once", same_volume_said_once }, { "rate_said", rate_said }, { "silence_ends_at_8", silence_ends_at_8 },
 		{ "rec_sound_zero", rec_sound_zero }, { "full_takes_no_more", full_takes_no_more },
 		{ "fed_recording", fed_recording }, { "mic_recording", mic_recording }, { "no_recording", no_recording },
-		{ "fed_and_mic_recording", fed_and_mic_recording },
+		{ "fed_and_mic_recording", fed_and_mic_recording }, { "jack_waited_for", jack_waited_for },
 	};
 
 	if (argc < 2) {

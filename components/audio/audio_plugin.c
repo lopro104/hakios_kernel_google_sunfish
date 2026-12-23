@@ -245,6 +245,11 @@ static const char *const mic_names[] = { "Bottom" };
 static UInt32 mic_selected[MIC_SOURCES] = { MIC_SOURCE };
 static UInt32 mic_selected_count = 1;
 #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
+/*
+ * With a plug in, VirtualAudio (HALJackStateHandler, iOS 27.3.1) asks the codec for the headset's description, a dictionary, and
+ * takes the jack for empty if there is none. Its "earpiece design" names one of Apple's headsets; without it, it is headphones.
+ */
+#define CUSTOM_HEADSET          'head'
 #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
 
 static struct device devices[] = {
@@ -440,7 +445,6 @@ jack_thread(void *arg)
 	int fd = (int)(intptr_t)arg;
 	uint32_t state = __atomic_load_n(&jack, __ATOMIC_ACQUIRE);
 
-	pthread_setname_np("hakios.jack");
 	for (;;) {
 		AudioObjectPropertyAddress changed = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
 
@@ -804,8 +808,25 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				v.u.words[1] = CUSTOM_TYPE_PROPERTY_LIST;
 				v.u.words[2] = 0;       /* no qualifier */
 				v.size = 3 * sizeof(UInt32);
+				if (jack_here) {
+					v.u.words[3] = CUSTOM_HEADSET;
+					v.u.words[4] = CUSTOM_TYPE_PROPERTY_LIST;
+					v.u.words[5] = 0;
+					v.size = 6 * sizeof(UInt32);
+				}
 			} else {
 				v.empty = true;
+			}
+			break;
+		case CUSTOM_HEADSET:
+			if (d->object == OBJECT_CODEC && jack_here) {
+				static CFDictionaryRef headset;
+
+				if (headset == NULL) {
+					headset = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+				}
+				STRING((CFStringRef)headset);
 			}
 			break;
 		case CUSTOM_MAX_INPUT_CHANNELS:
