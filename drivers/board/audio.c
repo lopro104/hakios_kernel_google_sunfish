@@ -258,6 +258,40 @@ static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
 static bool receiver;                   /* Darwin's route is the earpiece */
+static bool headphones;                 /* ... the headphones */
+static uint32_t jack;                   /* what is in the jack (HAKIOS_AUDIO_WAIT_JACK) */
+
+bool
+hakios_audio_headphones(void)
+{
+	return __atomic_load_n(&headphones, __ATOMIC_RELAXED);
+}
+
+void
+hakios_audio_set_jack(uint32_t state)
+{
+	lck_mtx_lock(&audio_lock);
+	jack = state;
+	lck_mtx_unlock(&audio_lock);
+	wakeup(&jack);
+}
+
+static int
+jack_wait(uint32_t *state)
+{
+	int error = 0;
+
+	if (!hakios_jack_here()) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&audio_lock);
+	while (jack == *state && error == 0) {
+		error = msleep(&jack, &audio_lock, PZERO | PCATCH, "hakios-jack", NULL);
+	}
+	*state = jack;
+	lck_mtx_unlock(&audio_lock);
+	return error;
+}
 
 bool
 hakios_audio_receiver(void)
@@ -276,6 +310,17 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 
 		if (__atomic_exchange_n(&receiver, wanted, __ATOMIC_RELAXED) != wanted) {
 			printf("hakios-audio: Darwin's route: %s\n", wanted ? "the earpiece" : "not the earpiece");
+		}
+		return 0;
+	}
+	if (command == HAKIOS_AUDIO_WAIT_JACK) {
+		return jack_wait((uint32_t *)(void *)data);
+	}
+	if (command == HAKIOS_AUDIO_SET_HEADPHONES) {
+		bool wanted = *(const uint32_t *)(const void *)data != 0;
+
+		if (__atomic_exchange_n(&headphones, wanted, __ATOMIC_RELAXED) != wanted) {
+			printf("hakios-audio: Darwin's route: %s\n", wanted ? "the headphones" : "not the headphones");
 		}
 		return 0;
 	}

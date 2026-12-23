@@ -162,6 +162,7 @@ enum {
 	kAudioDevicePropertyRelatedDevices = 'akin', kAudioDevicePropertyClockDomain = 'clkd',
 	kAudioDevicePropertyDeviceIsAlive = 'livn', kAudioDevicePropertyDeviceIsRunning = 'goin',
 	kAudioDevicePropertyDeviceCanBeDefaultDevice = 'dflt', kAudioDevicePropertyDeviceCanBeDefaultSystemDevice = 'sflt',
+	kAudioDevicePropertyJackIsConnected = 'jack',
 	kAudioDevicePropertyLatency = 'ltnc', kAudioDevicePropertyStreams = 'stm#', kAudioObjectPropertyControlList = 'ctrl',
 	kAudioDevicePropertySafetyOffset = 'saft', kAudioDevicePropertyNominalSampleRate = 'nsrt',
 	kAudioDevicePropertyAvailableNominalSampleRates = 'nsr#', kAudioDevicePropertyIsHidden = 'hidn',
@@ -204,7 +205,8 @@ enum {
 	OBJECT_CODEC_OUTPUT,            /* HAKIOS_EARPIECE: the earpiece, the codec's output ... */
 	OBJECT_RECEIVER_MUTE,           /* ... its mute control ... */
 	OBJECT_BASEBAND, OBJECT_BASEBAND_OUTPUT, OBJECT_BASEBAND_INPUT, /* ... and the radio's end of a phone call */
-	OBJECT_LAST = OBJECT_BASEBAND_INPUT
+	OBJECT_HEADPHONES_MUTE,         /* the codec output's other mute control: the headphones' */
+	OBJECT_LAST = OBJECT_HEADPHONES_MUTE
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -298,6 +300,12 @@ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched 
  * "Baseband Voice" is the radio's end of a phone call, whose ports the virtual audio device wants for the route of a call.
  * A call's voice does not pass here -- the audio DSP carries it between the modem, the microphone and the speakers -- so
  * its output goes nowhere and its input is silent; what the DSP needs to know is which speaker (HAKIOS_AUDIO_SET_RECEIVER).
+ *
+ * The headphone jack (a phone that has one: HAKIOS_AUDIO_WAIT_JACK answers): the codec's output is then stereo, it has the
+ * property 'jack' on its output scope, of which the virtual audio device makes its port "Headphones", and a mute control on
+ * element 1, lifted when it routes there. A thread waits for the plug and says the change. The kernel sends what it is given to
+ * the headphones while they are in. When they are pulled the codec's samples are dropped at once, until Darwin has stopped or
+ * moved them: the music is not to come out of the speaker.
  */
 #define EARPIECE_SHIFT          1
 /*
@@ -316,6 +324,8 @@ typedef int16_t mic_sample_t;
 #define MIC_SAMPLE(x)           (x)
 #endif
 static UInt32 receiver_muted = 1;       /* (read by the I/O threads without the lock: a word) */
+static UInt32 headphones_muted = 1, jack;       /* (as well) */
+static Boolean jack_here;
 static Float64 baseband_rate = HAKIOS_AUDIO_RATE;
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
 
@@ -423,6 +433,54 @@ release(__unused void *driver)
 	return 1;
 }
 
+/* the plug: waited for in the kernel, each change told to the HAL */
+static void *
+jack_thread(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+	uint32_t state = __atomic_load_n(&jack, __ATOMIC_ACQUIRE);
+
+	pthread_setname_np("hakios.jack");
+	for (;;) {
+		AudioObjectPropertyAddress changed = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
+
+		if (ioctl(fd, HAKIOS_AUDIO_WAIT_JACK, &state) < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			say("hakios: audio: the jack is no longer watched (%s)\n", strerror(errno));
+			close(fd);
+			return NULL;
+		}
+		__atomic_store_n(&jack, state, __ATOMIC_RELEASE);
+		say("hakios: audio: the headphone jack: %s\n", state ? "a plug is in" : "empty");
+		host->PropertiesChanged(host, OBJECT_CODEC, 1, &changed);
+	}
+}
+
+static void
+jack_open(void)
+{
+	uint32_t state = UINT32_MAX;            /* (no state: answered at once) */
+	int fd = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
+	struct device *d = device_of(OBJECT_CODEC_OUTPUT);
+	pthread_t thread;
+
+	if (fd >= 0 && d != NULL && ioctl(fd, HAKIOS_AUDIO_WAIT_JACK, &state) == 0) {
+		jack = state;
+		jack_here = true;
+		d->output_channels = HAKIOS_AUDIO_CHANNELS;
+		if (pthread_create(&thread, NULL, jack_thread, (void *)(intptr_t)fd) == 0) {
+			pthread_detach(thread);
+			say("hakios: audio: there is a headphone jack (%s)\n", state ? "a plug is in" : "empty");
+			return;
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
 static OSStatus
 initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
 {
@@ -433,6 +491,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+	jack_open();
 	return 0;
 }
 
@@ -588,7 +647,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		}
 		return v;
 	}
-	if (object == OBJECT_RECEIVER_MUTE && device_of(OBJECT_CODEC_OUTPUT) != NULL) {
+	if ((object == OBJECT_RECEIVER_MUTE && device_of(OBJECT_CODEC_OUTPUT) != NULL) || (object == OBJECT_HEADPHONES_MUTE && jack_here)) {
 		switch (selector) {
 		case kAudioObjectPropertyBaseClass:
 			WORD(kAudioBooleanControlClassID);
@@ -606,10 +665,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioObjectPropertyScopeOutput);
 			break;
 		case kAudioControlPropertyElement:
-			WORD(3);        /* (VirtualAudio's Device_Codec_Aspen: 3 the receiver, 4 a speaker, 5 the hearing aid coil) */
+			WORD(object == OBJECT_HEADPHONES_MUTE ? 1 : 3); /* (VirtualAudio's Device_Codec_Aspen: 1 the headphones, 3 the receiver, 4 a speaker, 5 the hearing aid coil) */
 			break;
 		case kAudioBooleanControlPropertyValue:
-			WORD(receiver_muted);
+			WORD(object == OBJECT_HEADPHONES_MUTE ? headphones_muted : receiver_muted);
 			break;
 		}
 		return v;
@@ -708,6 +767,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && d->output != 0 &&
 			    scope != kAudioObjectPropertyScopeInput) {
 				LIST(OBJECT_RECEIVER_MUTE);
+				if (jack_here) {
+					LIST(OBJECT_HEADPHONES_MUTE);
+				}
 			}
 			v.empty = v.size == 0;
 			break;
@@ -719,6 +781,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				LIST(OBJECT_CODEC_SOURCE);
 				if (d->output != 0) {
 					LIST(OBJECT_RECEIVER_MUTE);
+				}
+				if (jack_here) {
+					LIST(OBJECT_HEADPHONES_MUTE);
 				}
 			}
 			v.empty = v.size == 0;
@@ -760,6 +825,11 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			}
 			break;
 #endif
+		case kAudioDevicePropertyJackIsConnected:
+			if (d->object == OBJECT_CODEC && jack_here && scope == kAudioObjectPropertyScopeOutput) {
+				WORD(__atomic_load_n(&jack, __ATOMIC_ACQUIRE) != 0);
+			}
+			break;
 		case kAudioDevicePropertyPreferredChannelsForStereo:
 			v.u.words[0] = 1;
 			v.u.words[1] = 2;
@@ -878,7 +948,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
 	} else if (object == OBJECT_CODEC_SOURCE) {
 		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
-	} else if (object == OBJECT_RECEIVER_MUTE) {
+	} else if (object == OBJECT_RECEIVER_MUTE || object == OBJECT_HEADPHONES_MUTE) {
 		*settable = address->mSelector == kAudioBooleanControlPropertyValue;
 	} else if (object == OBJECT_PLUGIN) {
 		*settable = false;
@@ -1023,6 +1093,26 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		say("hakios: audio: the sound goes to the %s\n", in_use ? "earpiece" : "speakers");
 		if (host != NULL) {
 			host->PropertiesChanged(host, OBJECT_RECEIVER_MUTE, 1, &changed);
+		}
+		return 0;
+	}
+	if (object == OBJECT_HEADPHONES_MUTE) {
+		AudioObjectPropertyAddress changed = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+		uint32_t in_use;
+
+		if (size != sizeof(UInt32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		in_use = *(const UInt32 *)data == 0;
+		pthread_mutex_lock(&volume_lock);
+		__atomic_store_n(&headphones_muted, !in_use, __ATOMIC_RELEASE);
+		if (sink >= 0 && ioctl(sink, HAKIOS_AUDIO_SET_HEADPHONES, &in_use) < 0) {
+			say("hakios: audio: the kernel was not told of the headphones (%s)\n", strerror(errno));
+		}
+		pthread_mutex_unlock(&volume_lock);
+		say("hakios: audio: the sound goes %s the headphones\n", in_use ? "to" : "no longer to");
+		if (host != NULL) {
+			host->PropertiesChanged(host, OBJECT_HEADPHONES_MUTE, 1, &changed);
 		}
 		return 0;
 	}
@@ -1319,6 +1409,13 @@ actuator_write(const int16_t *samples, UInt32 frames)
 }
 
 #ifdef HAKIOS_EARPIECE
+/* the codec's output is the headphones', and they are in */
+static bool
+headphones_play(void)
+{
+	return !__atomic_load_n(&headphones_muted, __ATOMIC_ACQUIRE) && __atomic_load_n(&jack, __ATOMIC_ACQUIRE) != 0;
+}
+
 /* the earpiece's samples, on its channel, the other one silent */
 static void
 earpiece_write(const int16_t *samples, UInt32 frames)
@@ -1330,7 +1427,9 @@ earpiece_write(const int16_t *samples, UInt32 frames)
 
 		memset(both, 0, sizeof(both));
 		for (UInt32 i = 0; i < n; i++) {
-			both[i][HAKIOS_EARPIECE] = (int16_t)(samples[done + i] / (1 << EARPIECE_SHIFT));
+			int32_t v = jack_here ? (samples[2 * (done + i)] + samples[2 * (done + i) + 1]) / 2 : samples[done + i];
+
+			both[i][HAKIOS_EARPIECE] = (int16_t)(v / (1 << EARPIECE_SHIFT));
 		}
 		(void)write(sink, both, (size_t)n * HAKIOS_AUDIO_FRAME);
 		done += n;
@@ -1361,10 +1460,12 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_CODEC_OUTPUT) {
 		if (!__atomic_load_n(&receiver_muted, __ATOMIC_ACQUIRE)) {
 			earpiece_write(buffer, frames);
+		} else if (headphones_play() && sink >= 0) {
+			(void)write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME);
 		}
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_SPEAKER_OUTPUT &&
-	    !__atomic_load_n(&receiver_muted, __ATOMIC_ACQUIRE)) {
-		written += frames;      /* (the earpiece plays: the speaker's last cycles are not mixed into it) */
+	    (!__atomic_load_n(&receiver_muted, __ATOMIC_ACQUIRE) || headphones_play())) {
+		written += frames;      /* (the earpiece or the headphones play: the speaker's last cycles are not mixed into it) */
 #endif
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* the kernel takes it all or leaves it: this thread must not wait */

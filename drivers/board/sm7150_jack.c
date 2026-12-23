@@ -14,7 +14,9 @@
  * asks the DSP for them, and nothing here is touched unless it said yes.
  *
  * boot-arg jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the
- * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin does not know of the headphones yet.
+ * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin is told of the plug (HAKIOS_AUDIO_WAIT_JACK;
+ * jack_darwin=0: it is not) once the headphones play, and before they stop. The volume here is jack_volume, the most there is; while
+ * Darwin's route is the headphones it is in the samples, else (its speaker's is the amplifiers') it is taken from here too.
  *
  * By hand (with jack=0, or after jack_check=0): sysctl kern.hakios.jack_check=N
  *   1   the TX bus up, the codec out of reset, its ID read; all undone
@@ -39,6 +41,7 @@
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/board/audio.h>
 #include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -579,6 +582,19 @@ ports_switch(bool on)
 #define RX(n)   (rx_bus.macro + 0x400 + 0x80 * (n))     /* interpolator n: 0 left, 1 right */
 static int volume_now;
 
+/* what the headphones' digital volume should be now, in dB */
+static int
+volume_wanted(void)
+{
+	uint32_t below = 0, generation = 0;
+	bool muted = false;
+
+	if (!hakios_audio_headphones() && hakios_audio_volume(&below, &muted, &generation)) {
+		return muted ? -84 : MIN(MAX(jack_volume - (int)(below / 8), -84), 0);
+	}
+	return MIN(MAX(jack_volume, -84), 0);
+}
+
 static void
 volume_set(int db)
 {
@@ -614,7 +630,7 @@ macro_sound_on(void)
 	    !bits(RX(0) + 0x04, 0x40, 0x40, "class H, left") || !bits(RX(1) + 0x04, 0x40, 0x40, "class H, right")) {
 		return false;
 	}
-	volume_set(jack_volume);
+	volume_set(volume_wanted());
 	return true;
 }
 
@@ -722,7 +738,7 @@ sound_up(bool tone)
 		sound_down();
 		return false;
 	}
-	volume_set(jack_volume);
+	volume_set(volume_wanted());
 	for (uint32_t n = 0; n < 2; n++) {
 		wr(RX(n), rd(RX(n)) & ~0x10u);          /* and heard */
 	}
@@ -770,6 +786,7 @@ mbhc_watch(uint32_t level)
 			if (now & 0x10) {
 				jack_state = 0;
 				say("%u.%u s: the jack is EMPTY (%#x)", ms / 1000, ms / 100 % 10, now);
+				hakios_audio_set_jack(0);       /* (Darwin first: it stops the music before the speaker has it) */
 				if (sound_on) {
 					sound_down();
 				}
@@ -784,14 +801,14 @@ mbhc_watch(uint32_t level)
 				    jack_state == 2 ? "a headset" : "headphones");
 				if (with_sound && !broken && sound_up(!automatic)) {
 					looked = ms + 500;
+					hakios_audio_set_jack((uint32_t)jack_state);
 				}
 			}
 			first = false;
 		}
 		last = now;
-		if (sound_on && volume_now != MIN(MAX(jack_volume, -84), 0)) {
-			volume_set(jack_volume);
-			say("the headphones' volume is %d dB now", volume_now);
+		if (sound_on && volume_now != volume_wanted()) {
+			volume_set(volume_wanted());
 		}
 		if (sound_on && looked != 0 && ms >= looked) {
 			looked = 0;
@@ -799,6 +816,7 @@ mbhc_watch(uint32_t level)
 		}
 		wait_us(100000);
 	}
+	hakios_audio_set_jack(0);
 	if (sound_on) {
 		sound_down();
 	}
@@ -865,6 +883,16 @@ back:
 over:
 	__atomic_store_n(&jack_running, 0, __ATOMIC_RELEASE);
 	thread_terminate(current_thread());
+}
+
+bool
+hakios_jack_here(void)
+{
+	uint32_t on = 1, told = 1;
+
+	PE_parse_boot_argn("jack", &on, sizeof(on));
+	PE_parse_boot_argn("jack_darwin", &told, sizeof(told));
+	return on != 0 && told != 0 && hakios_board_has(HAKIOS_HAS_WIFI_WCN3990);
 }
 
 /* sm7150_adsp.c: Darwin's sound runs */
