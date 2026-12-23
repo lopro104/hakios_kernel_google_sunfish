@@ -4815,6 +4815,7 @@ static bool ap_is_on(void);
 static bool ap_frame_in(const uint8_t *f, uint32_t len);
 static bool ap_wmi_event(uint32_t event, const uint8_t *t, uint32_t len);
 static bool ap_htt(const uint8_t *pl, uint32_t plen);
+static void ap_rx_frame(const uint8_t *buf, uint16_t mlen);
 static bool jn_htt(const uint8_t *pl, uint32_t plen);
 
 static void
@@ -5584,7 +5585,7 @@ jn_txid_free(unsigned id)
 }
 
 static bool
-jn_htt_tx(unsigned id, uint16_t len, bool mgmt, bool no_encrypt, unsigned tid)
+jn_htt_tx(unsigned vdev, unsigned id, uint16_t len, bool mgmt, bool no_encrypt, unsigned tid)
 {
 	uint64_t frame_pa = wp.pa + JN_TXFR_OFF + (uint64_t)id * 2048;
 	uint64_t txbuf_pa = wp.pa + JN_TXBUF_OFF + (uint64_t)id * 64;
@@ -5610,7 +5611,7 @@ jn_htt_tx(unsigned id, uint16_t len, bool mgmt, bool no_encrypt, unsigned tid)
 	memcpy(tb + 2, &hl, 2);
 	tb[8] = 1;                                              /* HTT_H2T_MSG_TYPE_TX_FRM */
 	tb[9] = (uint8_t)(1u | (no_encrypt ? 4u : 0u) | ((mgmt ? 3u : 1u) << 5));
-	f1 = (uint16_t)(((tid & 0x1f) << 6) | 0x800u);
+	f1 = (uint16_t)((vdev & 0x3f) | ((tid & 0x1f) << 6) | 0x800u);
 	memcpy(tb + 10, &f1, 2);
 	memcpy(tb + 12, &len, 2);
 	memcpy(tb + 14, &id16, 2);
@@ -5656,7 +5657,7 @@ jn_tx_eth(const uint8_t *eth, size_t len, bool eapol)
 	 * The traffic class: best effort (0) to a WMM peer. 16 is HTT_DATA_TX_EXT_TID_NON_QOS_MCAST_BCAST, which the firmware
 	 * never aggregates (ath10k_htt_tx_get_tid): all of the data went out with it, one frame at a time.
 	 */
-	if (!jn_htt_tx((unsigned)id, (uint16_t)n, false, !jn.ptk_installed,
+	if (!jn_htt_tx(0, (unsigned)id, (uint16_t)n, false, !jn.ptk_installed,
 	    jn.ptk_installed && jn.ar.wmm && !eapol && (eth[0] & 1) == 0 ? 0 : 16)) {
 		jn_txid_free((unsigned)id);
 		return 28;
@@ -5707,7 +5708,7 @@ jn_mgmt_tx(const uint8_t *f, size_t len, const char *what)
 		fr = wp.pool + JN_TXFR_OFF + (uint64_t)id * 2048;
 		memcpy(fr, f, len);
 		memcpy(fr + 22, &sc, 2);
-		if (!jn_htt_tx((unsigned)id, (uint16_t)len, true, true, 17)) {
+		if (!jn_htt_tx(0, (unsigned)id, (uint16_t)len, true, true, 17)) {
 			jn_txid_free((unsigned)id);
 			return false;
 		}
@@ -6449,8 +6450,8 @@ jn_htt(const uint8_t *pl, uint32_t plen)
 			}
 			buf = wp.pool + (pa - wp.pa);
 			wp_sync(buf, MIN((uint32_t)ml + JN_RXDESC, WP_HTT_BUFSZ));
-			if (!(pl[1] & 0x20) && !ap_is_on()) {
-				jn_rx_frame(buf, ml);
+			if (!(pl[1] & 0x20)) {
+				ap_is_on() ? ap_rx_frame(buf, ml) : jn_rx_frame(buf, ml);
 			}
 			jn_rx_repost(pa);
 		}
@@ -6798,11 +6799,12 @@ wp_bss_prune(void)
 
 /* Apple80211 events: kernel events vendor Apple (1), class 6, subclass 1; event code, then the interface name (16 bytes) and a payload */
 static void
-ew_a80211_event(uint32_t code, const void *payload, size_t plen)
+wlan_a80211_event(const char *interface, uint32_t code, const void *payload, size_t plen)
 {
 	struct kev_msg km;
-	char name[16] = "en0";
+	char name[16] = "";
 
+	strlcpy(name, interface, sizeof(name));
 	memset(&km, 0, sizeof(km));
 	km.vendor_code = 1;
 	km.kev_class = 6;
@@ -6822,6 +6824,12 @@ ew_a80211_event(uint32_t code, const void *payload, size_t plen)
 			ev("A80211: event %u (%u bytes) NOT posted: error %d", code, (unsigned)plen, err);
 		}
 	}
+}
+
+static void
+ew_a80211_event(uint32_t code, const void *payload, size_t plen)
+{
+	wlan_a80211_event("en0", code, payload, plen);
 }
 
 /*
@@ -7005,6 +7013,10 @@ ew_a80211_scanrec(uint8_t out[1160], unsigned k)
 	}
 }
 
+static uint32_t g_hotspot;              /* boot-arg / kern.hakios.wlan_hotspot: iOS is told that the radio can be an access point */
+static bool ap_en0_request(bool set, struct sweet_a80211req *rq, int *error);
+static void ap_if_create(void);
+
 static int
 ew_a80211(bool set, struct sweet_a80211req *rq)
 {
@@ -7024,7 +7036,8 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		if (rq->req_type < sizeof(nset) && nset[rq->req_type] < 3) {
 			uint8_t d[96];
 			char hex[96 * 2 + 1];
-			size_t n = rq->req_type == 20 ? 0 : MIN((size_t)rq->req_len, sizeof(d));     /* (ASSOCIATE carries the key: lengths only) */
+			const bool secret = rq->req_type == 20 || rq->req_type == 3 || rq->req_type == 24 || rq->req_type == 25;
+			size_t n = secret ? 0 : MIN((size_t)rq->req_len, sizeof(d));     /* (a join's, a key's, the hotspot's: lengths only) */
 
 			nset[rq->req_type]++;
 			if (n != 0 && copyin((user_addr_t)rq->req_data, d, n) == 0) {
@@ -7060,6 +7073,9 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			caps[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		if (g_hotspot) {
+			caps[7 / 8] |= 1u << 7;                 /* HOSTAP: Settings' Personal Hotspot */
 		}
 		if (extra != 0 && extra < 8 * sizeof(caps)) {
 			caps[extra / 8] |= (uint8_t)(1u << (extra % 8));
@@ -7607,7 +7623,12 @@ errno_t hakios_sm7150_apple80211_ioctl(u_long command, void *data);
 errno_t
 hakios_sm7150_apple80211_ioctl(u_long command, void *data)
 {
+	int error;
+
 	if (command == SWEET_SIOCSA80211 || command == SWEET_SIOCGA80211) {
+		if (ap_en0_request(command == SWEET_SIOCSA80211, (struct sweet_a80211req *)data, &error)) {
+			return error;
+		}
 		return ew_a80211(command == SWEET_SIOCSA80211, (struct sweet_a80211req *)data);
 	}
 	return EOPNOTSUPP;
@@ -7643,6 +7664,10 @@ ew_if_create(void)
 	ew.attached = true;
 	ev("EW: interface en0 created by hakios.net.c");
 	HakiosWLANStart("en0", wp_mac);
+	PE_parse_boot_argn("wlan_hotspot", &g_hotspot, sizeof(g_hotspot));
+	if (g_hotspot) {
+		ap_if_create();
+	}
 }
 
 static void

@@ -25,7 +25,7 @@
 #include <sys/kpi_mbuf.h>
 
 #define HAKIOS_NET_FRAME_MAX   1514
-#define HAKIOS_NET_UNITS       2       /* en0: the radio (or virtio); en1: the modem's packets (hakios_cell.c) */
+#define HAKIOS_NET_UNITS       3       /* en0: the radio (or virtio); en1: the modem's packets (hakios_cell.c); 2: ap1, the hotspot */
 
 struct hakios_net_link {
 	const char *    name;           /* for the log */
@@ -34,6 +34,10 @@ struct hakios_net_link {
 	bool            wireless;       /* the interface is told to be Wi-Fi (its "subfamily"), which is how the
 	                                 * network stack and configd tell a radio from a cable */
 	bool            up;             /* frames can pass from the start (else: wait for hakios_net_link_state()) */
+	/* Optional: another name than en<unit> (`prefix` and `number`: "ap", 1), and who answers its Apple80211 requests. */
+	const char *    prefix;
+	unsigned        number;
+	errno_t         (*wireless_ioctl)(u_long command, void *data);
 	/*
 	 * Send one frame: a chain of mbufs, `length` bytes in all, the Ethernet header first. The
 	 * packet stays the caller's: copy it (mbuf_copydata()). Returns false if it had to be dropped.

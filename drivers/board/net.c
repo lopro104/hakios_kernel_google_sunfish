@@ -275,7 +275,8 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;                          /* the link hands us everything anyway */
 	default:
 		/* what Darwin's Wi-Fi side asks of a radio's interface: bsd/dev/board/apple80211.c */
-		error = n->link->wireless ? hakios_apple80211_ioctl(command, data) : EOPNOTSUPP;
+		error = n->link->wireless_ioctl != NULL ? n->link->wireless_ioctl(command, data) :
+		    n->link->wireless ? hakios_apple80211_ioctl(command, data) : EOPNOTSUPP;
 		break;
 	}
 	return error;
@@ -359,7 +360,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 {
 	unsigned unit = link->unit;
 	struct net_if *n = unit < HAKIOS_NET_UNITS ? &net_ifs[unit] : NULL;
-	char uniqueid[16];
+	char uniqueid[24];
 	struct ifnet_init_eparams init = {
 		.ver = IFNET_INIT_CURRENT_VERSION,
 		.len = sizeof(init),
@@ -369,9 +370,8 @@ hakios_net_attach(const struct hakios_net_link *link)
 		 */
 		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
 		.uniqueid = uniqueid,
-		.uniqueid_len = 11,
-		.name = "en",
-		.unit = unit,
+		.name = link->prefix != NULL ? link->prefix : "en",
+		.unit = link->prefix != NULL ? link->number : unit,
 		.softc = n,
 		.family = IFNET_FAMILY_ETHERNET,
 		.subfamily = link->wireless ? IFNET_SUBFAMILY_WIFI : IFNET_SUBFAMILY_ANY,
@@ -399,7 +399,8 @@ hakios_net_attach(const struct hakios_net_link *link)
 		printf("net: en%u is on %s already; %s is not attached\n", unit, n->link->name, link->name);
 		return false;
 	}
-	snprintf(uniqueid, sizeof(uniqueid), "hakios-en%u", unit);
+	snprintf(uniqueid, sizeof(uniqueid), "hakios-%s%u", init.name, init.unit);
+	init.uniqueid_len = (uint32_t)strlen(uniqueid);
 	n->unit = unit;
 	n->link = link;
 	n->up = link->up;
@@ -432,7 +433,9 @@ hakios_net_attach(const struct hakios_net_link *link)
 	if (n->up) {
 		net_link_event(ifp, KEV_DL_LINK_ON);
 	}
-	if (link->wireless) {
+	if (link->prefix != NULL) {
+		printf("net: %s attached on %s\n", uniqueid + 7, link->name);
+	} else if (link->wireless) {
 		/* (a radio's address is the phone's own: not for the log; and Darwin's Wi-Fi side finds the interface by a service) */
 		printf("net: en%u attached on %s (a radio), link %s\n", unit, link->name, n->up ? "up" : "down");
 		HakiosWLANStart(uniqueid + 7, address);

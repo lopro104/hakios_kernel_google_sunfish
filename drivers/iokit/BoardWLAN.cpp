@@ -128,6 +128,52 @@ publish(IOService * service, IOService * provider, const char * name)
 	return service;
 }
 
+/* An access point's interface (Personal Hotspot): a service of its own beside the radio's, as the Pixel 5 port found wifid wants it. */
+class IO80211VirtualInterface : public IOService
+{
+	OSDeclareDefaultStructors(IO80211VirtualInterface);
+};
+OSDefineMetaClassAndStructors(IO80211VirtualInterface, IOService);
+
+static IOService * gWLANController;     /* kept: what the interfaces hang from */
+
+extern "C" void HakiosWLANStartVirtual(const char * interface, unsigned unit, const uint8_t * address);
+
+void
+HakiosWLANStartVirtual(const char * interface, unsigned unit, const uint8_t * address)
+{
+	IO80211VirtualInterface * service = OSTypeAlloc(IO80211VirtualInterface);
+	OSNumber * number;
+	OSData * mac;
+
+	if (gWLANController == NULL || service == NULL || !service->init()) {
+		OSSafeReleaseNULL(service);
+		IOLog("HakiosWLAN: no service for %s\n", interface);
+		return;
+	}
+	service->setProperty("IOInterfaceName", interface);
+	service->setProperty("BSD Name", interface);
+	service->setProperty("IOInterfaceNamePrefix", "ap");
+	if ((number = OSNumber::withNumber(6ULL, 32)) != NULL) {        /* IFT_ETHER */
+		service->setProperty("IOInterfaceType", number);
+		number->release();
+	}
+	if ((number = OSNumber::withNumber(unit, 32)) != NULL) {
+		service->setProperty("IOInterfaceUnit", number);
+		number->release();
+	}
+	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+		service->setProperty("IOMACAddress", mac);
+		mac->release();
+	}
+	service->setProperty("IOBuiltin", true);
+	service->setProperty("IO80211InterfaceRole", "AP");
+	service->setProperty("IO80211VirtualInterfaceRole", "SoftAP");
+	if (publish(service, gWLANController, "HakiosWLANAP") != NULL) {
+		service->release();
+	}
+}
+
 /* Once, when the interface of a radio exists. */
 void
 HakiosWLANStart(const char * interface, const uint8_t * address)
@@ -201,7 +247,7 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 	} else {
 		wlan->release();
 	}
-	controller->release();
+	gWLANController = controller;           /* (its reference with it) */
 	if (registerPrioritySleepWakeInterest(hakios_wlan_power, NULL) == NULL) {
 		IOLog("HakiosWLAN: no notice of the system's sleep: the radio stays as it is\n");
 	}
