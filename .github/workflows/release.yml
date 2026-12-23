@@ -2,11 +2,11 @@
 # this by hand under Actions with a version, which makes the tag. The checks of check.yml come first; a release is
 # published only when they and the build pass. What it holds:
 #   hakios-kernel-VERSION.tar.gz   the sources of the commit (scripts/release.sh)
-#   kernel-sunfish-VERSION.gz      the kernel for the Pixel 4a (its board package from the phone's own repository), built from
-#                                  nothing with LLVM's tools, as Documentation/building.md's "Linux" says
-#   loader-VERSION.efi             the loader, with a placeholder identity: Darwin needs one made from your own IPSW
 #   SHA256SUMS
-# Nothing of Apple's but its open sources, and no firmware: a system image is made on your own machine.
+# The kernel for the Pixel 4a and the loader are built from nothing as well, with LLVM's tools (Documentation/building.md,
+# "Linux"), and a release that does not build is not made; but they are not in it. Both are built with the place of the
+# phone's own "darwin" partition (storage { } of its board file, which ios27/storage.sh fills in for each phone): without it
+# the kernel writes to no storage, and iOS comes up on an empty data volume (seen, 2026-12-23).
 name: release
 
 on:
@@ -78,20 +78,17 @@ jobs:
           XNU_CLANG_DIR: /usr/lib/llvm-20/bin
           XNU_SRC: ${{ github.workspace }}/xnu
         run: |
-          DARWIN_SDK=$PWD/sdks/iPhoneOS16.5.sdk hakios/kernel/build.sh
-          gzip -n -9 < xnu/BUILD/obj/mach.development.bcm2837 > "hakios/build/release/kernel-sunfish-$VERSION.gz"
+          export DARWIN_SDK=$PWD/sdks/iPhoneOS16.5.sdk
+          hakios/kernel/build.sh
+          test -s xnu/BUILD/obj/mach.development.bcm2837
       - name: The loader
-        run: |
-          hakios/arch/arm64/boot/build.sh
-          cp hakios/arch/arm64/boot/loader.efi "hakios/build/release/loader-$VERSION.efi"
+        run: hakios/arch/arm64/boot/build.sh
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           cd hakios/build/release
-          rm -f SHA256SUMS
-          sha256sum hakios-kernel-* kernel-* loader-* > SHA256SUMS
           options=(--title "HakiOS for the Pixel 4a, $VERSION" --notes-file NOTES.md --target "$GITHUB_SHA")
           [ "$PRERELEASE" != true ] || options+=(--prerelease)
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" "${options[@]}" hakios-kernel-* kernel-* loader-* SHA256SUMS
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" "${options[@]}" hakios-kernel-*.tar.gz SHA256SUMS
