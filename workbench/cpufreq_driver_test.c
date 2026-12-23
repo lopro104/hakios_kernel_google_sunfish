@@ -111,6 +111,9 @@ void hakios_tl(const char *format __unused, ...) {}
  * scenario reads them. What is checked is what the driver sets at its start.)
  */
 #include "board/board.c"
+#define __builtin_arm_dmb(kind) __sync_synchronize()
+/* where the system's sleep finds the clocks (osfmk/arm64/psci_smp.c) */
+void (*hakios_sleep_cores)(bool asleep);
 #include "board/cpufreq.c"
 
 static int failures;

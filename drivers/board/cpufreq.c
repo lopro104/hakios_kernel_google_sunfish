@@ -110,6 +110,31 @@ domain_of(uint32_t phys_id)
 	return hakios_board_cpu_group_of((phys_id >> 8) & 0xff);
 }
 
+/* each group raised: its block, for the system's sleep (cpufreq_sleep()); the governor knows only the groups all ours */
+static vm_offset_t sleep_base[CPUFREQ_GROUPS];
+extern void (*hakios_sleep_cores)(bool asleep);         /* osfmk/arm64/psci_smp.c */
+
+/*
+ * For the system's sleep, by its last processor with interrupts off: every group at the lowest row of its table, and
+ * after it back at the row it had. The group with the loader's core in it is never governed (gov_start()): it stays at
+ * its top row for as long as the system runs, five of our cores off or not.
+ */
+static void
+cpufreq_sleep(bool asleep)
+{
+	static uint32_t row[CPUFREQ_GROUPS];
+
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		if (sleep_base[d] == 0) {
+			continue;
+		}
+		if (asleep) {
+			row[d] = rd(sleep_base[d] + layout->perf_state);
+		}
+		wr(sleep_base[d] + layout->perf_state, asleep ? 0 : row[d]);
+	}
+}
+
 static void
 raise_domain(uint32_t domain, uint32_t cores)
 {
@@ -126,6 +151,8 @@ raise_domain(uint32_t domain, uint32_t cores)
 	top = table_top(base, &top_khz, counts);
 	was = rd(base + layout->perf_state);
 	wr(base + layout->perf_state, top);
+	sleep_base[domain] = base;
+	hakios_sleep_cores = cpufreq_sleep;
 	sleep_ms(20);
 	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
 	    top_khz / 1000);

@@ -559,12 +559,16 @@ int (*hakios_sleep_current)(bool *ok);
 /* awake after so many seconds asleep (boot-arg, and kern.hakios.sleep_wake_after): for tests; 0: not */
 extern uint32_t hakios_sleep_wake_after;
 TUNABLE_WRITEABLE(uint32_t, hakios_sleep_wake_after, "sleep_wake_after", 0);
-/* what is turned down for a sleep: 1 the Wi-Fi radio (iokit/Kernel/BoardWLAN.cpp), 2 the memory's vote, 4 the loader's core (no gain measured); 0 nothing */
+/* what is turned down for a sleep: 1 the Wi-Fi radio (iokit/Kernel/BoardWLAN.cpp), 2 the memory's vote, 4 the loader's core (no gain measured),
+ * 8 the cores' clocks; 0 nothing */
 extern uint32_t hakios_sleep_save;
 TUNABLE_WRITEABLE(uint32_t, hakios_sleep_save, "sleep_save", 3);
 /* the memory's bandwidth vote down for the sleep and up again (bsd/dev/board/sm7150_rpmh.c sets it; NULL: no vote) */
 extern void (*hakios_sleep_memory)(bool asleep);
 void (*hakios_sleep_memory)(bool asleep);
+/* every group of cores at its lowest clock, and back (bsd/dev/board/cpufreq.c sets it) */
+extern void (*hakios_sleep_cores)(bool asleep);
+void (*hakios_sleep_cores)(bool asleep);
 extern uint64_t wake_abstime;
 extern void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys);
 
@@ -594,7 +598,7 @@ psci_smp_sleep_boot_cpu(void)
 	uint64_t began, now, next, last_alive, wake_at = 0, test_at = 0, pending = 0, isr = 0, iar, other = 0;
 	uint32_t after = 0, others_on = 0, looks = 0, early = 0, others = 0, woken_by = 0, readings = 0;
 	int64_t ma_sum = 0;
-	bool memory_down;
+	bool memory_down, cores_down;
 	const char *reason = NULL;
 	char line[256];
 
@@ -649,6 +653,10 @@ psci_smp_sleep_boot_cpu(void)
 	memory_down = (hakios_sleep_save & 2) && hakios_sleep_memory != NULL;
 	if (memory_down) {
 		hakios_sleep_memory(true);
+	}
+	cores_down = (hakios_sleep_save & 8) && hakios_sleep_cores != NULL;
+	if (cores_down) {
+		hakios_sleep_cores(true);
 	}
 	next = now + tick;
 	while (reason == NULL) {
@@ -710,6 +718,9 @@ psci_smp_sleep_boot_cpu(void)
 				readings++;
 			}
 		}
+	}
+	if (cores_down) {
+		hakios_sleep_cores(false);
 	}
 	if (memory_down) {
 		hakios_sleep_memory(false);

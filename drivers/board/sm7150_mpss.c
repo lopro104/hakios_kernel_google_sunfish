@@ -7627,6 +7627,18 @@ sm7150_wlan_sleep(bool asleep)
 	g_ps_req = asleep || g_wifi_ps > 1 || (g_wifi_ps == 1 && jn.mhz < 4900) ? 1 : 0;
 	g_ps_req_set = true;
 	sm7150_mpss_wake();
+	if (asleep) {
+		/* the service loop has to send it, and the firmware to tell the AP, before the processors go: bounded, and said */
+		unsigned ms = 0;
+
+		for (; g_ps_req_set && ms < 300; ms += 5) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+		}
+		printf("wlan: power save for the system's sleep %s after %u ms\n", g_ps_req_set ? "NOT SENT" : "sent", ms);
+		if (!g_ps_req_set) {
+			delay_for_interval(50, NSEC_PER_MSEC);
+		}
+	}
 }
 
 /* kern.sweet_wlan_kick=1: behave as if the AP had kicked us (tests the rejoin path) */

@@ -761,7 +761,7 @@ rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 
 /*
  * The same two by hand on a running phone, to measure what they cost (kern.hakios.bat_measure): kern.hakios.ddr_vote
- * (1 to 16383, the memory's bandwidth vote) and kern.hakios.rail_release (1: the start votes dropped now). Root only.
+ * (1 to 16383, the memory's bandwidth vote) and kern.hakios.rail_release (1: the start votes dropped now, 0: the rails' made again). Root only.
  */
 #include <sys/sysctl.h>
 
@@ -787,11 +787,20 @@ rail_release_sysctl SYSCTL_HANDLER_ARGS
 	if (error != 0 || !changed) {
 		return error;
 	}
-	if (value != 1) {
+	if (value == 1) {
+		rail_release(NULL, NULL);
+	} else if (value == 0 && released) {
+		/* the rails up again as the starts voted them (to compare; the crypto path only a PAS call needs, which votes it) */
+		static const char *const rails[4] = { "cx.lvl", "mss.lvl", "lcx.lvl", "lmx.lvl" };
+		static const uint32_t top[2] = { 384, 384 };
+
+		if ((error = hakios_rpmh_arc_votes(rails, top, 2)) != 0 || (error = hakios_rpmh_arc_votes(rails + 2, top, 2)) != 0) {
+			return error;
+		}
+	} else {
 		return EINVAL;
 	}
-	rail_release(NULL, NULL);
-	released = 1;
+	released = value;
 	return 0;
 }
 SYSCTL_DECL(_kern_hakios);

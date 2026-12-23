@@ -73,7 +73,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_disabled, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepDisabledFlag, 0,
     "0: the system may sleep with its screen off (as boot-arg syssleep=1)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_save, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_sleep_save, 0,
-    "what is turned down for a sleep: 1 the Wi-Fi radio, 2 the memory, 4 the loader's core (boot-arg sleep_save)");
+    "what is turned down for a sleep: 1 the Wi-Fi radio, 2 the memory, 4 the loader's core, 8 the cores' clocks (boot-arg sleep_save)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_wake_after, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_sleep_wake_after, 0,
     "for tests: awake again after so many seconds asleep, 0: not");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
