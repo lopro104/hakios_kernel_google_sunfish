@@ -450,6 +450,11 @@ done
 # lockdownd, ReportCrash and 15 more, 2026-12-10) was only in $J -- no job to launchd -- until named here by hand.
 # EXTRA_JOBS=LABELS limits the additions to those labels. (Not by launchd_unsecure_cache=PATH: with a path the loader
 # asks AMFI, which this kernel has not got, and the boot panics, "launchd_cache_loader exited: Unable to find AMFI".)
+# (Personal Hotspot's jobs as files too: misd's SMJobSetEnabled looks in the directory, not in the cache; init lays them over it)
+rm -f "$T/LaunchDaemons/"*.plist
+for job in com.apple.wifi.hostapd bootps com.apple.dhcp6d; do
+	[ ! -f "$J/$job.plist" ] || install -m 644 "$J/$job.plist" "$T/LaunchDaemons/$job.plist"
+done
 rm -rf "$T/jobs-extra" "$T/jobcache"
 mkdir -p "$T/jobcache"
 # (the tree of the last system image: build.sh's is image-tree-prune, mkimage26.py's own default image-tree)

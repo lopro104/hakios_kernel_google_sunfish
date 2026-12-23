@@ -2959,6 +2959,18 @@ system_image_jobcache(void)
 		return;
 	}
 	check(bind_dir("/hakios/jobcache", "/System/Library/xpc"), "this image's launchd job cache (extra jobs) on the system's");
+	/*
+	 * Who switches a job on or off by name (SMJobSetEnabled: misd, for Personal Hotspot's DHCP servers) looks for its file in the
+	 * directory all the same, and gets error 10 without one: the few that need it are laid over the system's.
+	 */
+	if (stat("/hakios/LaunchDaemons/bootps.plist", &st) == 0) {
+		int union_ok = mount("bindfs", "/System/Library/LaunchDaemons", MNT_RDONLY | MNT_UNION, (void *)"/hakios/LaunchDaemons") == 0;
+
+		if (!union_ok) {
+			printf("  bindfs /hakios/LaunchDaemons on /System/Library/LaunchDaemons, union: %s\n", strerror(errno));
+		}
+		check(union_ok, "the files of jobs that are switched on by name among the system's own");
+	}
 }
 
 int
