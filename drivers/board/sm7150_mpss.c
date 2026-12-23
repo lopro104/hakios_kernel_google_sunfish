@@ -4255,6 +4255,7 @@ static struct {
 	uint16_t conn_svc, conn_max, credits, credit_size;
 	uint32_t wmi_credits, nchunks, svc[32], svc_bytes, msgs;
 	bool htt_conf, scan_started, scan_done, scan_setup;
+	bool ap_vdev;                           /* the access point's vdev is made (sm7150_wlan_ap.h) */
 	uint32_t rx_idx;                                /* the HTT RX ring: next slot to post */
 	uint32_t echo_sent, echo_ok;
 	uint8_t htt_major, htt_minor;
@@ -4809,6 +4810,13 @@ wp_scan_event(const uint8_t *t, uint32_t len)
 	}
 }
 
+/* the access point's part (sm7150_wlan_ap.h): whether it is on, and what the radio says to it */
+static bool ap_is_on(void);
+static bool ap_frame_in(const uint8_t *f, uint32_t len);
+static bool ap_wmi_event(uint32_t event, const uint8_t *t, uint32_t len);
+static bool ap_htt(const uint8_t *pl, uint32_t plen);
+static bool jn_htt(const uint8_t *pl, uint32_t plen);
+
 static void
 wp_mgmt_rx(const uint8_t *t, uint32_t len)
 {
@@ -4839,6 +4847,9 @@ wp_mgmt_rx(const uint8_t *t, uint32_t len)
 	memcpy(hd, h, 24);
 	frl = MIN(frl, hd[4]);
 	if (hd[5] & 0x29) {
+		return;
+	}
+	if (ap_is_on() && ap_frame_in(fr, frl)) {
 		return;
 	}
 	if (jn.active && jn_mgmt(fr, frl)) {
@@ -6438,7 +6449,7 @@ jn_htt(const uint8_t *pl, uint32_t plen)
 			}
 			buf = wp.pool + (pa - wp.pa);
 			wp_sync(buf, MIN((uint32_t)ml + JN_RXDESC, WP_HTT_BUFSZ));
-			if (!(pl[1] & 0x20)) {
+			if (!(pl[1] & 0x20) && !ap_is_on()) {
 				jn_rx_frame(buf, ml);
 			}
 			jn_rx_repost(pa);
@@ -8883,6 +8894,8 @@ wp_rx(unsigned ce, const uint8_t *p, uint32_t len)
 				o += 4u + l;
 			}
 			ev("WMI: READY, MAC %02x:%02x:%02x:%02x:%02x:%02x", wp.mac[0], wp.mac[1], wp.mac[2], wp.mac[3], wp.mac[4], wp.mac[5]);
+		} else if (ap_is_on() && ap_wmi_event(evid, pl + 4, plen - 4)) {
+			wp.msgs--;
 		} else if (jn.active && jn_wmi_event(evid, pl + 4, plen - 4)) {
 			wp.msgs--;
 		} else if (evid == 0x1d001) {
@@ -8902,7 +8915,7 @@ wp_rx(unsigned ce, const uint8_t *p, uint32_t len)
 	if (wp.htt_eid && p[0] == wp.htt_eid) {
 		wp_hist(0x20000000u | pl[0]);
 	}
-	if (jn.active && wp.htt_eid && p[0] == wp.htt_eid && jn_htt(pl, plen)) {
+	if (wp.htt_eid && p[0] == wp.htt_eid && ((ap_is_on() && plen >= 4 && ap_htt(pl, plen)) || ((jn.active || ap_is_on()) && jn_htt(pl, plen)))) {
 		wp.msgs--;
 		return;
 	}
@@ -9132,6 +9145,15 @@ jn_cleanup(void)
 	ev("EW: station torn down%s%s", old ? " (the old way)" : "", jn.stopped ? "" : " (no VDEV_STOPPED)");
 }
 
+#include "wlan_ap_frames.h"
+#include "sm7150_wlan_ap.h"
+
+static bool
+ap_is_on(void)
+{
+	return ap.active;
+}
+
 /* join, run, and join again when the link is lost: until the WLAN domain or the modem crashes */
 static void
 wlan_station_loop(void)
@@ -9158,12 +9180,17 @@ wlan_station_loop(void)
 			sleep_ms(50);
 			continue;
 		}
+		if (g_ap_want) {
+			g_scan_req = 0;
+			wlan_ap_run();
+			continue;
+		}
 		if (g_ujoin_pending) {
 			g_ujoin_pending = 0;
 			g_ujoin = g_ujoin_new;
 			g_ujoin_valid = 1;
 		}
-		for (unsigned att = 0; att < 4 && !found && !wlan_gone(); att++) {
+		for (unsigned att = 0; att < 4 && !found && !wlan_gone() && !g_ap_want; att++) {
 			if (att > 0 && g_ujoin_pending && !g_ujoin_valid) {
 				break;          /* a join Settings asked for came while this one (the stored network) went on: that one first */
 			}
@@ -9228,7 +9255,7 @@ wlan_station_loop(void)
 			/* (5 s while there is a network to look for; 30 s without one, or until wifid asks for a scan: the radio
 			 * left its channel for a scan every 5 s for good -- 72 in 6 minutes -- with nothing to join) */
 			for (unsigned t = 0, wait = g_no_conf && !g_ujoin_valid ? 30000 : 5000;
-			    t < wait && !wlan_gone() && !g_ujoin_pending && !g_scan_req && g_a80211_power != 0; t += 10) {
+			    t < wait && !wlan_gone() && !g_ujoin_pending && !g_scan_req && !g_ap_want && g_a80211_power != 0; t += 10) {
 				wp_poll();
 				sleep_ms(10);
 			}
@@ -9282,7 +9309,7 @@ wlan_station_loop(void)
 		}
 		ev("EW: service running");
 		next_mon = nt_us() + 5000000;
-		while (!wlan_gone() && !jn.kicked && g_a80211_power != 0) {
+		while (!wlan_gone() && !jn.kicked && g_a80211_power != 0 && !g_ap_want) {
 			if (g_ujoin_pending) {
 				/*
 				 * The network we are on, asked for again (same name and key): nothing to leave. Leaving it fed a loop
@@ -9442,7 +9469,7 @@ wlan_station_loop(void)
 		if (g_roam_back && jn.kicked && jn.ap_left && ++g_band_refused == BAND_REFUSED_MOST) {
 			ev("EW: the AP threw us off 2.4 GHz %u times: sleeps stay on 5 GHz", g_band_refused);
 		}
-		if (wlan_gone() || jn.kicked || g_a80211_power == 0) {
+		if (wlan_gone() || jn.kicked || g_a80211_power == 0 || g_ap_want) {
 			g_roaming = 0;
 			g_roam_back = false;
 		}
@@ -9456,7 +9483,7 @@ wlan_station_loop(void)
 			ev("EW: the %s crashed: link down", g_modem_crashed ? "modem" : "WLAN domain");
 			return;
 		}
-		ev("EW: %s", g_roaming != 0 ? "to the network's other band" : g_a80211_power == 0 ? "Wi-Fi switched off: network left" : "link lost (kicked by the AP or the firmware): joining again");
+		ev("EW: %s", g_roaming != 0 ? "to the network's other band" : g_a80211_power == 0 ? "Wi-Fi switched off: network left" : g_ap_want ? "network left for the hotspot" : "link lost (kicked by the AP or the firmware): joining again");
 		jn_cleanup();
 		memset(&nt, 0, sizeof(nt));
 		{
