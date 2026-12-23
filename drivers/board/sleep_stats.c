@@ -54,6 +54,18 @@ record_print(char *out, size_t size, const char *name, const uint32_t w[8])
 	return (size_t)scnprintf(out, size, "%s: %u times, %llu ms%s\n", name, w[1], slept / TICKS_PER_MS, asleep ? ", asleep now" : "");
 }
 
+static struct hakios_smem smem;
+
+static bool
+smem_ready(const struct hakios_board *board)
+{
+	if (smem.at == NULL && board->ipc.smem != 0 && board->ipc.smem_size != 0) {
+		smem.at = (const volatile uint8_t *)ml_io_map_wcomb(board->ipc.smem, board->ipc.smem_size);
+		smem.size = smem.at != NULL ? board->ipc.smem_size : 0;
+	}
+	return smem.at != NULL;
+}
+
 static int
 sysctl_sleep_stats SYSCTL_HANDLER_ARGS
 {
@@ -62,7 +74,6 @@ sysctl_sleep_stats SYSCTL_HANDLER_ARGS
 		{ "mpss", 1, 605 }, { "adsp", 2, 606 }, { "cdsp", 5, 607 }, { "slpi", 3, 608 }, { "gpu", 0, 609 }, { "display", 0, 610 },
 	};
 	static vm_offset_t aop_word;
-	static struct hakios_smem smem;
 	const struct hakios_board *board = hakios_board();
 	char text[900];
 	size_t at;
@@ -94,10 +105,7 @@ sysctl_sleep_stats SYSCTL_HANDLER_ARGS
 	} else {
 		at += (size_t)scnprintf(text + at, sizeof(text) - at, "aop: records at offset %#x: not looked at\n", offset);
 	}
-	if (smem.at == NULL && board->ipc.smem != 0 && board->ipc.smem_size != 0) {
-		smem.at = (const volatile uint8_t *)ml_io_map_wcomb(board->ipc.smem, board->ipc.smem_size);
-		smem.size = smem.at != NULL ? board->ipc.smem_size : 0;
-	}
+	(void)smem_ready(board);
 	for (unsigned i = 0; i < sizeof(masters) / sizeof(masters[0]); i++) {
 		uint32_t size = 0, item = smem.at == NULL ? 0 : hakios_smem_item(&smem, 0, masters[i].host, masters[i].item, &size);
 
@@ -248,6 +256,19 @@ sysctl_sleep_votes SYSCTL_HANDLER_ARGS
 
 			at += (size_t)scnprintf(text + at, size - at, " %s %llu(%x)", marks[u],
 			    (uint64_t)rd(unit + 8) << 32 | rd(unit + 4), rd(unit));
+		}
+	}
+	/* the other processors' records, wherever they are: the shared items 600 to 620 (host, or 99 for the global part: size) */
+	at += (size_t)scnprintf(text + at, size - at, "\nshared items 600-620:");
+	for (uint16_t host = 1; smem_ready(hakios_board()) && host < 12; host++) {
+		for (uint32_t item = 600; item <= 620; item++) {
+			uint32_t bytes = 0, all = 0;
+			const uint32_t there = hakios_smem_item(&smem, 0, host, item, &bytes);
+
+			/* (one in the global part is found for every host: said once) */
+			if (there != 0 && (there != hakios_smem_item(&smem, SMEM_GLOBAL, SMEM_GLOBAL, item, &all) || host == 1)) {
+				at += (size_t)scnprintf(text + at, size - at, " %u:%u(%u)", there == hakios_smem_item(&smem, SMEM_GLOBAL, SMEM_GLOBAL, item, &all) ? 99 : host, item, bytes);
+			}
 		}
 	}
 	at += (size_t)scnprintf(text + at, size - at, "\nthe firmware's own counts (-1: it keeps none):");

@@ -906,11 +906,51 @@ rail_release_sysctl SYSCTL_HANDLER_ARGS
 	return 0;
 }
 
+/* the bus clock managers this side has a vote on, as RPMh answers (up to BUS_VOTES of them) */
+#define BUS_VOTES       32u
+struct bus_vote {
+	uint32_t id[2], address, word;
+};
+
+static int
+rh_bus_votes(struct bus_vote *found, unsigned *n)
+{
+	*n = 0;
+	for (unsigned i = 0; i < 8; i++) {
+		const uint32_t h = 8u + 16u * i;
+
+		if (rh_db16(h) != RH_BCM) {
+			continue;
+		}
+		for (unsigned j = 0; j < rh_db16(h + 6); j++) {
+			const uint32_t e = RH_DB_HEADER + rh_db16(h + 2) + RH_DB_ENTRY * j;
+			uint32_t address, answer = 0;
+			int error;
+
+			if (!rh_range(e, RH_DB_ENTRY)) {
+				return EIO;
+			}
+			address = rh_read(rh_db, e + 16);
+			if (address >> 16 != RH_BCM || (address & 3u)) {
+				continue;
+			}
+			if ((error = rh_transfer(&address, &answer, &answer, 1, "a look")) != 0) {
+				return error;
+			}
+			if (answer != 0 && *n < BUS_VOTES) {
+				found[(*n)++] = (struct bus_vote){ { rh_read(rh_db, e), rh_read(rh_db, e + 4) }, address, answer };
+			}
+		}
+	}
+	return 0;
+}
+
 /*
  * What the RSC sends by itself as the last processor goes down (its sleep sets, command sets 2-4) and before the first is
  * back (5-7, wake): the votes this side holds, dropped and made again (vendor rpmh.c rpmh_flush(); the sleep's without an
  * answer asked for, the wake's with). kern.hakios.sleep_drop says which: 1 cx, 2 mx, 4 the crystal (xo), 8 the memory's
- * and its hub's bandwidth. What comes back is what RPMh says there is, asked just before; the memory's, ddr_voted. By the
+ * and its hub's bandwidth; 16, a test: mx comes back a
+ * step higher; 32 every bus vote there is. What comes back is what RPMh says there is, asked just before; the memory's, ddr_voted. By the
  * last processor up, interrupts off; with nothing written the chip's votes simply stay.
  */
 #define RH_SLEEP_SET    2u
@@ -937,6 +977,18 @@ rh_set_write(unsigned set, uint32_t msgid, const uint32_t *addresses, const uint
 	return rh_sync(b + RH_ENABLE, mask);
 }
 
+/* (the sleep's first: one without its wake must never be there) */
+static bool
+rh_sets_off(void)
+{
+	bool off = true;
+
+	for (unsigned t = RH_SLEEP_SET; t < RH_NORMAL_N; t++) {
+		off &= rh_sync(t * RH_TCS_STRIDE + RH_ENABLE, 0);
+	}
+	return off;
+}
+
 int
 hakios_rpmh_sleep_sets(bool on)
 {
@@ -952,10 +1004,7 @@ hakios_rpmh_sleep_sets(bool on)
 		return EBUSY;
 	}
 	if (!on) {
-		/* (the sleep's first: one without its wake must never be there) */
-		if (!rh_sync(RH_SLEEP_SET * RH_TCS_STRIDE + RH_ENABLE, 0) || !rh_sync(RH_WAKE_SET * RH_TCS_STRIDE + RH_ENABLE, 0)) {
-			error = EIO;
-		}
+		error = rh_sets_off() ? 0 : EIO;
 		goto out;
 	}
 	error = rh_poisoned ? EIO : 0;
@@ -969,6 +1018,9 @@ hakios_rpmh_sleep_sets(bool on)
 			if (!error && awake[n] > 15) {
 				error = EIO;
 			}
+			if (r == 1 && (sleep_drop & 16) && awake[n] == 3) {
+				awake[n] = 4;   /* (a step up on this rail's list, its last: seen in kern.hakios.rails after, the sets were sent) */
+			}
 			asleep[n++] = 0;
 		}
 	}
@@ -977,11 +1029,43 @@ hakios_rpmh_sleep_sets(bool on)
 		awake[n] = r == 2 ? BCM_VOTE(0, BCM_ACV_APPS) : BCM_VOTE(ddr_voted, ddr_voted);
 		asleep[n++] = BCM_COMMIT;
 	}
+	/*
+	 * 32: every bus vote there is, in the second and third sets, as they were on waking. Only if RPMh's answer is a vote's
+	 * own form: the memory's is known here, and has to be in it.
+	 */
+	if (!error && (sleep_drop & 32)) {
+		static struct bus_vote buses_now[BUS_VOTES];
+		uint32_t to[BUS_VOTES], down[BUS_VOTES], up[BUS_VOTES];
+		unsigned m = 0;
+		bool known = false;
+
+		error = rh_bus_votes(buses_now, &m);
+		for (unsigned k = 0; k < m; k++) {
+			to[k] = buses_now[k].address;
+			down[k] = BCM_COMMIT;
+			up[k] = BCM_COMMIT | BCM_VALID | (buses_now[k].word & 0x0fffffffu);
+			known |= ddr_voted > 0 && buses_now[k].id[0] == 0x0030434du /* "MC0" */ &&
+			    up[k] == (uint32_t)BCM_VOTE(ddr_voted, ddr_voted);
+		}
+		if (!error && !known) {
+			error = ENOTSUP;
+		}
+		for (unsigned t = 0; !error && t * 16 < m; t++) {
+			const unsigned some = MIN(m - t * 16, 16u);
+
+			if (!rh_set_write(RH_WAKE_SET + 1 + t, RH_WRITE_ACK, to + t * 16, up + t * 16, some) ||
+			    !rh_set_write(RH_SLEEP_SET + 1 + t, RH_SLEEP_WRITE, to + t * 16, down + t * 16, some)) {
+				error = EIO;
+			}
+		}
+		if (error) {
+			(void)rh_sets_off();
+		}
+	}
 	if (!error && n != 0) {
 		if (!rh_set_write(RH_WAKE_SET, RH_WRITE_ACK, addresses, awake, n) ||
 		    !rh_set_write(RH_SLEEP_SET, RH_SLEEP_WRITE, addresses, asleep, n)) {
-			(void)rh_sync(RH_SLEEP_SET * RH_TCS_STRIDE + RH_ENABLE, 0);
-			(void)rh_sync(RH_WAKE_SET * RH_TCS_STRIDE + RH_ENABLE, 0);
+			(void)rh_sets_off();
 			error = EIO;
 		}
 	}
@@ -1042,11 +1126,57 @@ rails_sysctl SYSCTL_HANDLER_ARGS
 	kfree_data(text, size);
 	return error;
 }
+
+/*
+ * kern.hakios.votes: the bus clock managers of RPMh's list with a vote of ours, as RPMh answers: the boot loaders', and
+ * what nobody gave back. Not the clock buffers (VRM): RPMh never answered the read of one's enable word (0x45b04, Pixel
+ * 4a, 2026-12-23), no vote after it went through, and the modem crashed.
+ */
+static int
+votes_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	const size_t size = 4096;
+	size_t at = 0;
+	struct bus_vote *found;
+	unsigned n = 0;
+	char *text;
+	int error;
+
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, size);
+	}
+	if ((text = kalloc_data(size, Z_WAITOK | Z_ZERO)) == NULL) {
+		return ENOMEM;
+	}
+	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+		kfree_data(text, size);
+		return EBUSY;
+	}
+	found = (struct bus_vote *)(void *)(text + size - sizeof(*found) * BUS_VOTES);
+	error = rh_poisoned ? EIO : rh_map();
+	if (!error) {
+		error = rh_bus_votes(found, &n);
+	}
+	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	for (unsigned k = 0; k < n; k++) {
+		at += (size_t)scnprintf(text + at, size - sizeof(*found) * BUS_VOTES - at, "%.8s %#x: %#x\n", (const char *)found[k].id, found[k].address, found[k].word);
+	}
+	at += (size_t)scnprintf(text + at, size - sizeof(*found) * BUS_VOTES - at, "%u of them; errno %d; the memory's last vote %d\n", n, error, ddr_voted);
+	error = SYSCTL_OUT(req, text, at + 1);
+	kfree_data(text, size);
+	return error;
+}
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, votes_sysctl, "A",
+    "the bus and clock buffer votes of this side that RPMh holds");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, rails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, rails_sysctl, "A",
     "the power rails' levels, votes and what RPMh says of them");
 SYSCTL_INT(_kern_hakios, OID_AUTO, sleep_drop, CTLFLAG_RW | CTLFLAG_LOCKED, &sleep_drop, 0,
-    "votes dropped while the chip sleeps (sleep_deep 1090528068): 1 cx, 2 mx, 4 xo, 8 memory");
+    "votes dropped while the chip sleeps (sleep_deep 1090528068): 1 cx, 2 mx, 4 xo, 8 memory; 16 a test: mx back a step higher; 32 every bus");
 SYSCTL_INT(_kern_hakios, OID_AUTO, rail_places, CTLFLAG_RW | CTLFLAG_LOCKED, &rail_places, 0,
     "1: rail votes sent as the level's place in the rail's list");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, ddr_vote, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, ddr_vote_sysctl, "I",
