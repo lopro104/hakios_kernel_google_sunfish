@@ -2108,6 +2108,7 @@ rear_sensor_stream(struct i2c *cci)
     }
     cur_lines = old_lines = hw->default_lines;
     cur_flines = old_flines = hw->frame_lines;
+    cur_gain = old_gain = IMX_GAIN_UNITY;       /* (the tables' own: the last run's would mislead the auto-exposure) */
     {
         uint32_t gain = 0, exp = 0;                    /* cam_gain: analog gain code 0..480 (0 = 1x); cam_exp: lines */
         if (PE_parse_boot_argn("cam_gain", &gain, sizeof(gain)) && gain <= 480) {
