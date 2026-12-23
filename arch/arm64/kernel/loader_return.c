@@ -408,6 +408,8 @@ struct loader_live {
 	 * two change, so that the loader never takes one frame's address with another's geometry */
 	volatile uint64_t screen_seq;
 	volatile uint64_t screen_geometry;
+	uint64_t magic5;                /* "XNULIVE5": what follows is there */
+	volatile uint64_t asleep;       /* not 0: the system sleeps, nothing is asked of the loader until it is 0 again */
 };
 
 /*
@@ -425,6 +427,7 @@ struct loader_live loader_live = {
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
+	.magic5 = 0x354556494c554e58ULL,
 };
 
 void loader_screen_shown(uint64_t phys);
@@ -1110,6 +1113,16 @@ hakios_sleep_alive(bool feed)
 		loader_live.heartbeat++;
 	}
 	return loader_live.stop != 0;
+}
+
+/* The same processor, on the way in and out: a loader that serves the storage on its core may look for requests seldom. */
+void hakios_sleep_loader(bool asleep);
+
+void
+hakios_sleep_loader(bool asleep)
+{
+	loader_live.asleep = asleep;
+	__asm__ volatile ("dsb ish\n\tsev" : : : "memory");     /* (awake: it looks at once) */
 }
 
 /* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */

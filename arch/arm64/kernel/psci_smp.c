@@ -539,6 +539,7 @@ uint64_t psci_sleep_wake_at;            /* mach_absolute_time() of a wake asked 
 extern bool hakios_buttons_power_down(void);
 extern volatile bool hakios_buttons_woke;
 extern bool hakios_sleep_alive(bool feed);
+extern void hakios_sleep_loader(bool asleep);
 extern void gic_v3_irq_sleep_enter(void);
 extern void gic_v3_irq_sleep_exit(void);
 extern uint32_t gic_v3_irq_sleep_pending(void);
@@ -558,7 +559,7 @@ int (*hakios_sleep_current)(bool *ok);
 /* awake after so many seconds asleep (boot-arg, and kern.hakios.sleep_wake_after): for tests; 0: not */
 extern uint32_t hakios_sleep_wake_after;
 TUNABLE_WRITEABLE(uint32_t, hakios_sleep_wake_after, "sleep_wake_after", 0);
-/* what is turned down for a sleep: 1 the Wi-Fi radio (iokit/Kernel/BoardWLAN.cpp), 2 the memory's vote; 0 nothing */
+/* what is turned down for a sleep: 1 the Wi-Fi radio (iokit/Kernel/BoardWLAN.cpp), 2 the memory's vote, 4 the loader's core (no gain measured); 0 nothing */
 extern uint32_t hakios_sleep_save;
 TUNABLE_WRITEABLE(uint32_t, hakios_sleep_save, "sleep_save", 3);
 /* the memory's bandwidth vote down for the sleep and up again (bsd/dev/board/sm7150_rpmh.c sets it; NULL: no vote) */
@@ -644,6 +645,7 @@ psci_smp_sleep_boot_cpu(void)
 	 * mach_absolute_time(), which stands still meanwhile, so sleeps shorter than that, one after the other, gave none.
 	 */
 	(void)hakios_sleep_alive(true);
+	hakios_sleep_loader((hakios_sleep_save & 4) != 0);
 	memory_down = (hakios_sleep_save & 2) && hakios_sleep_memory != NULL;
 	if (memory_down) {
 		hakios_sleep_memory(true);
@@ -712,6 +714,7 @@ psci_smp_sleep_boot_cpu(void)
 	if (memory_down) {
 		hakios_sleep_memory(false);
 	}
+	hakios_sleep_loader(false);
 	gic_v3_irq_sleep_exit();
 	/*
 	 * looks: ten a second. WFIs ended early: by something the priority mask let through, which a processor that sleeps

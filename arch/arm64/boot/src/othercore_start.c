@@ -35,9 +35,9 @@ note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t se
  * wakes it at once; USB and the rest are looked at within a few event periods.
  */
 static void
-event_stream_on(void)
+event_stream_on(uint64_t evnti)         /* an event each 2^(evnti + 1) counts: 9 is 53 us at 19.2 MHz, 15 (the most) 3.4 ms */
 {
-	const uint64_t evnti = 9, bits = (1ull << 2) | (evnti << 4);    /* EVNTEN, EVNTDIR 0, EVNTI */
+	const uint64_t bits = (1ull << 2) | (evnti << 4);    /* EVNTEN, EVNTDIR 0, EVNTI */
 	uint64_t el, v;
 
 	__asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
@@ -89,7 +89,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
-	int arrived = 0, watching_only = 0;
+	int arrived = 0, watching_only = 0, asleep = 0;
 
 	running_live = live;
 	running_slide = slide;
@@ -124,7 +124,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 
 	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
-	event_stream_on();
+	event_stream_on(9);
 	if (PLAT->log_other_cpu) {
 		flush_log();
 	}
@@ -209,7 +209,14 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
-		if (block_enabled) {
+		/* the system sleeps: this core, the only one left with something to do, looks some 300 times a second and not 19000 */
+		if (watching_only && live != NULL && asleep != (live->magic5 == KERNEL_LIVE_MAGIC5 && live->asleep != 0)) {
+			asleep = !asleep;
+			event_stream_on(asleep ? 15 : 9);
+		}
+		if (asleep) {
+			__asm__ volatile ("wfe" ::: "memory");
+		} else if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 			 * request waited 60-75 us on average before this core noticed it, more than a

@@ -188,6 +188,7 @@ static uint64_t firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64
 uint64_t wake_abstime;
 volatile bool hakios_buttons_woke;
 bool hakios_buttons_power_down(void) { return false; }
+void hakios_sleep_loader(bool asleep) { (void)asleep; }
 bool hakios_sleep_alive(bool feed) { (void)feed; return true; }
 void gic_v3_irq_sleep_enter(void) {}
 void gic_v3_irq_sleep_exit(void) {}
