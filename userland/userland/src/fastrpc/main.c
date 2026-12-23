@@ -9,10 +9,11 @@
  *       which of the two disturbs something, as Wi-Fi on 2026-11-19); each step is said with the time of day
  *
  * Files: /var/local/fw/sensors (Android's /vendor/etc/sensors, read-only), /var/local/sensors-persist (the registry the
- * DSP writes), /var/local/fw/dsp (DSP libraries), /var/local/fw/soc0. None of them is in git.
+ * DSP writes), sensors-fw/dsp in the image and /var/local/fw/dsp (DSP libraries), /var/local/fw/soc0. None of them is in git.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,29 @@ struct hakios_fastrpc_copy {
 
 static int fd = -1;
 static uint32_t buf_size;
+
+/* SIGINFO: what the DSP has asked for so far, and what it did not get, into REPORT */
+#define REPORT "/private/var/tmp/hakios-fastrpc.txt"
+static volatile sig_atomic_t report_wanted;
+static void want_report(int sig) { (void)sig; report_wanted = 1; }
+
+static void report(void)
+{
+	int out = dup(STDOUT_FILENO), file = open(REPORT, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+
+	report_wanted = 0;
+	fflush(stdout);
+	if (out >= 0 && file >= 0) {
+		dup2(file, STDOUT_FILENO);
+		fastrpc_summary();
+		fflush(stdout);
+		dup2(out, STDOUT_FILENO);
+	}
+	if (file >= 0)
+		close(file);
+	if (out >= 0)
+		close(out);
+}
 
 static int copy(unsigned long cmd, uint64_t pa, const void *p, size_t len)
 {
@@ -119,6 +143,7 @@ int main(int argc, char **argv)
 		stamp("waiting before anything");
 		sleep((unsigned)start_wait);
 	}
+	signal(SIGINFO, want_report);
 	at_once();
 	fastrpc_preload();
 	for (int i = 0; i < 1200; i++) {	/* the device is made once the DSP is up, after a boot job may start */
@@ -160,6 +185,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	while (secs == 0 || time(NULL) - start < secs) {
+		if (report_wanted)
+			report();
 		ssize_t n = read(fd, msg, sizeof(msg));
 
 		if (n > 0)

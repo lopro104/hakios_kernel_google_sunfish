@@ -57,6 +57,17 @@ static const char *fw_root(void)
 /* step 6: the DSP's libraries (ADSP_LIBRARY_PATH dirs) and /sys/devices/soc0 (the reference serves the phone's own
  * soc0 files, nothing synthesized) */
 #define DSP_DIR		"/var/local/fw/dsp"
+/* HakiOS: the audio processing modules the DSP loads as libraries (Android's /vendor/dsp/adsp: a call's echo canceller)
+ * are in the image beside the sensors' files; what is not there is looked for in DSP_DIR */
+static void dsp_path(char *out, size_t sz, const char *rest)
+{
+	struct stat st;
+	const char *name = strrchr(rest, '/');
+
+	snprintf(out, sz, "%s/dsp/%s", fw_root(), name ? name + 1 : rest);
+	if (stat(out, &st) != 0 || !S_ISREG(st.st_mode))
+		snprintf(out, sz, DSP_DIR "%s%s", rest[0] == '/' || !rest[0] ? "" : "/", rest);
+}
 
 /* Reverse handles we hand out from apps_remotectl open. guess: any nonzero value works (quic uses table ids). */
 #define RH_APPS_STD	0x11
@@ -266,7 +277,7 @@ static int map_path(const char *in0, char *out, size_t sz, int *w)
 		static const char *libs[] = { "/vendor/dsp", "/usr/lib/qcom/adsp", "/vendor/lib/rfsa/adsp", "/dsp" };
 		for (unsigned i = 0; i < sizeof(libs) / sizeof(libs[0]); i++)
 			if (under(in, libs[i])) {
-				snprintf(out, sz, DSP_DIR "%s", in + strlen(libs[i]));
+				dsp_path(out, sz, in + strlen(libs[i]));
 				return 0;
 			}
 		if (under(in, "/sys/devices/soc0")) {
@@ -274,7 +285,7 @@ static int map_path(const char *in0, char *out, size_t sz, int *w)
 			return 0;
 		}
 		if (in[0] && in[0] != '/') {	/* the reference: relative names are under ADSP_LIBRARY_PATH */
-			snprintf(out, sz, DSP_DIR "/%s", in);
+			dsp_path(out, sz, in);
 			return 0;
 		}
 		static unsigned n_unmapped;
