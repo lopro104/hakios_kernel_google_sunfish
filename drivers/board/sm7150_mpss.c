@@ -139,7 +139,16 @@ static char g_events[16384];
 static volatile bool g_modem_crashed;      /* the modem reported a crash: do not touch its memory any more */
 static volatile bool g_wlan_crashed;       /* the WLAN protection domain crashed: the modem as a whole is restarted (it escalates the crash) */
 static volatile uint32_t g_wlan_thread_running;   /* set by wlan_start_thread (compare-and-swap), so a second start cannot run a second service thread */
+static volatile bool g_wlan_start_wanted;  /* the restarted firmware is ready, and the old service thread had not ended yet */
 static volatile bool g_wlan_halt;          /* a restart is under way: the service thread must not touch the chip's registers (its rails go off) */
+
+/* for the service thread's loops. The halt too: the restart clears the other two after a wait, and a thread that was slow to look went on */
+static bool
+wlan_gone(void)
+{
+	return g_wlan_halt || g_wlan_crashed || g_modem_crashed;
+}
+
 static char g_last_crash[128];
 /* where the modem's service thread is (a line of this file), and since when: mpss_watch says it when it stands still */
 static volatile uint32_t g_mpss_line;
@@ -4930,6 +4939,12 @@ static bool
 wp_wmi(const char *what, const uint8_t *c, uint32_t n)
 {
 	for (unsigned t = 0; t < 3000; t += 5) {
+		if (wlan_gone()) {
+			/* nobody is there to answer: a row of commands, 3 s each, kept the service thread past the restart's
+			 * wait for it, and Wi-Fi off from then on (2026-12-23) */
+			ev("WMI: %s: the firmware is gone", what);
+			return false;
+		}
 		wp_poll();
 		if (wp.wmi_credits && wp_send(1, wp.wmi_eid, c, n)) {
 			return true;
@@ -7681,6 +7696,9 @@ static int32_t g_wow_reason = -1;
 static const char *g_wow_last = "never armed";
 uint32_t hakios_wlan_wake;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
+static uint32_t hakios_wlan_wake_how;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_how, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_how, 0,
+    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP)");
 static uint32_t hakios_wlan_wake_alive = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_alive, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_alive, 0,
     "asleep, the firmware tells the access point every so many seconds that we are there (0: not)");
@@ -7982,7 +8000,7 @@ static void
 wow_sleep(void)
 {
 	uint8_t c[64];
-	uint32_t enable[3] = { 1, 1, 0 }, wakeup = 0, before;   /* on; the copy engines stay powered */
+	uint32_t enable[3] = { 1, (hakios_wlan_wake_how & 1) ? 0 : 1, 0 }, wakeup = 0, before;   /* on; the copy engines stay powered */
 	const uint64_t began = nt_us();
 	uint64_t since;
 	bool asked = false;
@@ -7996,7 +8014,9 @@ wow_sleep(void)
 		g_wow_last = wp_irq_state <= 0 ? "no interrupt of the copy engines" : "the firmware has no WoW";
 		goto failed;
 	}
-	wow_answer_for_us(true);
+	if (!(hakios_wlan_wake_how & 2)) {
+		wow_answer_for_us(true);
+	}
 	wow_keep_alive(hakios_wlan_wake_alive);
 	if (!wow_patterns_set(true) || !wow_events_set(true)) {
 		g_wow_last = "a command could not be sent";
@@ -8016,7 +8036,7 @@ wow_sleep(void)
 	g_wow_state = WOW_ARMED;
 	ev("EW: wake by Wi-Fi armed in %llu ms", (unsigned long long)((nt_us() - began) / 1000));
 	since = nt_us();
-	while (g_wow_wanted && !g_wlan_crashed && !g_modem_crashed && g_a80211_power != 0 && nt_us() - since < WOW_ARMED_MOST_US) {
+	while (g_wow_wanted && !wlan_gone() && g_a80211_power != 0 && nt_us() - since < WOW_ARMED_MOST_US) {
 		wp_poll();
 		wow_wait(100);
 	}
@@ -8744,7 +8764,7 @@ jn_cleanup(void)
 	uint8_t c[32];
 	uint32_t v[3] = { 0, 0, 0 };
 
-	if (g_wlan_crashed || g_modem_crashed) {
+	if (wlan_gone()) {
 		return;
 	}
 	if (jn.vdev_up) {
@@ -8785,7 +8805,7 @@ wlan_station_loop(void)
 		bool found = false;
 		uint64_t next_mon;
 
-		if (g_wlan_crashed || g_modem_crashed) {
+		if (wlan_gone()) {
 			return;
 		}
 		/*
@@ -8803,7 +8823,7 @@ wlan_station_loop(void)
 			g_ujoin = g_ujoin_new;
 			g_ujoin_valid = 1;
 		}
-		for (unsigned att = 0; att < 4 && !found && !g_wlan_crashed && !g_modem_crashed; att++) {
+		for (unsigned att = 0; att < 4 && !found && !wlan_gone(); att++) {
 			if (att > 0 && g_ujoin_pending && !g_ujoin_valid) {
 				break;          /* a join Settings asked for came while this one (the stored network) went on: that one first */
 			}
@@ -8855,7 +8875,7 @@ wlan_station_loop(void)
 			/* (5 s while there is a network to look for; 30 s without one, or until wifid asks for a scan: the radio
 			 * left its channel for a scan every 5 s for good -- 72 in 6 minutes -- with nothing to join) */
 			for (unsigned t = 0, wait = g_no_conf && !g_ujoin_valid ? 30000 : 5000;
-			    t < wait && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending && !g_scan_req && g_a80211_power != 0; t += 10) {
+			    t < wait && !wlan_gone() && !g_ujoin_pending && !g_scan_req && g_a80211_power != 0; t += 10) {
 				wp_poll();
 				sleep_ms(10);
 			}
@@ -8900,7 +8920,7 @@ wlan_station_loop(void)
 		}
 		ev("EW: service running");
 		next_mon = nt_us() + 5000000;
-		while (!g_wlan_crashed && !g_modem_crashed && !jn.kicked && g_a80211_power != 0) {
+		while (!wlan_gone() && !jn.kicked && g_a80211_power != 0) {
 			if (g_ujoin_pending) {
 				/*
 				 * The network we are on, asked for again (same name and key): nothing to leave. Leaving it fed a loop
@@ -9022,7 +9042,7 @@ wlan_station_loop(void)
 			ew_link_event(false);
 			ew_a80211_link_down();
 		}
-		if (g_wlan_crashed || g_modem_crashed) {
+		if (wlan_gone()) {
 			wp_hist_dump();
 			ev("EW: the %s crashed: link down", g_modem_crashed ? "modem" : "WLAN domain");
 			return;
@@ -9116,6 +9136,7 @@ wlfw_wmi_bringup(volatile uint32_t *regs)
 }
 
 static volatile uint32_t *g_wlan_regs;
+static void wlan_start_thread(volatile uint32_t *regs);
 
 static void
 wlan_thread(void *arg, wait_result_t wr)
@@ -9124,6 +9145,9 @@ wlan_thread(void *arg, wait_result_t wr)
 	wlfw_wmi_bringup(g_wlan_regs);
 	g_wlan_thread_running = 0;
 	ev("EW: service thread ended");
+	if (g_wlan_start_wanted) {
+		wlan_start_thread(g_wlan_regs);
+	}
 	thread_terminate(current_thread());
 }
 
@@ -9133,9 +9157,13 @@ wlan_start_thread(volatile uint32_t *regs)
 	thread_t th;
 
 	if (!os_atomic_cmpxchg(&g_wlan_thread_running, 0, 1, relaxed)) {
-		ev("EW: the service thread is still running: not starting a second one");   /* two threads share wp: one clears it under the other */
+		/* two threads share wp: one clears it under the other. The old one starts the new one as it ends */
+		g_wlan_regs = regs;
+		g_wlan_start_wanted = true;
+		ev("EW: the service thread is still running: the next one starts when it has ended");
 		return;
 	}
+	g_wlan_start_wanted = false;
 	g_wlan_regs = regs;
 	g_wlan_halt = false;
 	if (kernel_thread_start_priority(wlan_thread, NULL, SWEET_WLAN_PRI, &th) == KERN_SUCCESS) {
