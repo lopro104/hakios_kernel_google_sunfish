@@ -7686,6 +7686,31 @@ sysctl_wlan_kick SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_kick, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_kick, "I", "force a Wi-Fi rejoin");
 
+/*
+ * kern.hakios.wlan_services: which of the services a wake by Wi-Fi needs the firmware says it has (vendor fw-api wmi_services.h).
+ */
+static int
+sysctl_wlan_services SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static const struct { uint16_t id; const char *name; } asked[] = {
+		{ 16, "arp_ns_offload" }, { 13, "wow" }, { 17, "nlo" }, { 18, "gtk_offload" }, { 29, "sta_keep_alive" }, { 62, "d0wow" },
+		{ 74, "packet_filter" }, { 82, "unified_wow" }, { 142, "wow_timer_pattern" },
+	};
+	char text[256];
+	size_t at = 0;
+
+	if (!wp.svc_ready) {
+		return ENXIO;
+	}
+	for (unsigned i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+		at += (size_t)scnprintf(text + at, sizeof(text) - at, "%s%s %s", i ? ", " : "", asked[i].name, wp_svc_on(asked[i].id) ? "yes" : "no");
+	}
+	return SYSCTL_OUT(req, text, at + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_services, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_services, "A",
+    "the Wi-Fi firmware's services for waking the system");
+
 SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_info, "A",
     "Wi-Fi state: ip mask router dns ssid");
 
