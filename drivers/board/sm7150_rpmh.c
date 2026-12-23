@@ -578,9 +578,11 @@ static const char *const rail_names[] = { "cx.lvl", "mx.lvl", "lcx.lvl", "lmx.lv
 static int rail_sent[RAILS] = { -1, -1, -1, -1, -1, -1, -1 };   /* the last word sent for each; -1: none */
 /*
  * kern.hakios.rail_places=1: a level is sent as its place in the rail's list, as Linux and the vendor do. 0: the level's
- * number itself (384), as this did from the start: no place in any list, and what RPMh makes of it is not known yet.
+ * number itself (384), as this did until 12-23: no place in any list, and RPMh takes it for 0 (kern.hakios.rails). The
+ * remote processors' start votes then asked for nothing, and cx lost the nominal level the boot loader had left.
  */
-static int rail_places;
+static int rail_places = 1;
+static void rail_handover_soon(void);
 
 int
 hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
@@ -625,6 +627,9 @@ hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
 out:
 	printf("rpmh: rail votes (%s %u, ...): %s (errno %d)\n", res[0], level[0], error ? "FAILED" : "ok", error);
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	if (!error && level[0] > 256u) {
+		rail_handover_soon();   /* a remote processor's start: given back once it has had the time */
+	}
 	return error;
 }
 
@@ -808,10 +813,13 @@ out:
 /*
  * Boot-arg rail_release=S: S seconds after boot the votes made for the remote processors' start dropped, as Linux drops
  * its proxy votes once a remote processor has handed over (qcom_q6v5 handover): cx and mss (the modem, TURBO 384),
- * lcx and lmx (the audio DSP, 384) and the crypto engine's path (CE0, SN11, SN0, for the PAS calls). Held for good
- * they kept the chip's main rail at its highest level: the battery's suspect after the memory, the audio DSP and the
- * GPU's clock gave 170 mA of the 630 the phone drew idle (2026-11-19). A test: off by default.
+ * lcx and lmx (the audio DSP, 384) and the crypto engine's path (CE0, SN11, SN0, for the PAS calls). cx is not dropped
+ * to nothing but to CX_AWAKE: the storage's, USB's and the serial engines' clocks run at rates the vendor's clock driver
+ * holds cx nominal for (gcc-sdmmagpie.c, VDD_NOMINAL), which is also what the boot loader leaves. Without the boot-arg:
+ * RAIL_HANDOVER_S after the last start vote, a restart of the modem's included (the vendor's proxy timeout is 10 s).
  */
+#define CX_AWAKE                256u
+#define RAIL_HANDOVER_S         30u
 #include <kern/thread_call.h>
 #include <kern/startup.h>
 
@@ -821,17 +829,17 @@ static void
 rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	static const char *const modem[2] = { "cx.lvl", "mss.lvl" }, *const dsp[2] = { "lcx.lvl", "lmx.lvl" };
-	static const uint32_t none[2] = { 0, 0 };
+	static const uint32_t none[2] = { 0, 0 }, awake[2] = { CX_AWAKE, 0 };
 	uint32_t addresses[3] = { 0, 0, 0 }, values[3];
 	int error = 0;
 
 	for (int tries = 0; tries < 20; tries++) {
-		if ((error = hakios_rpmh_arc_votes(modem, none, 2)) != EBUSY) {
+		if ((error = hakios_rpmh_arc_votes(modem, awake, 2)) != EBUSY) {
 			break;
 		}
 		delay_for_interval(50, NSEC_PER_MSEC);
 	}
-	printf("rpmh: rail_release: the modem's rails (cx, mss) given back: %d\n", error);
+	printf("rpmh: rail_release: the modem's rails given back (cx to %u, mss): %d\n", CX_AWAKE, error);
 	for (int tries = 0; tries < 20; tries++) {
 		if ((error = hakios_rpmh_arc_votes(dsp, none, 2)) != EBUSY) {
 			break;
@@ -871,6 +879,18 @@ rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 	printf("rpmh: rail_release: the crypto engine's path given back: %d\n", error);
+}
+
+static void
+rail_handover_soon(void)
+{
+	uint64_t deadline;
+
+	if (rail_release_call == NULL) {
+		return;                 /* (rail_handover=0) */
+	}
+	clock_interval_to_deadline(RAIL_HANDOVER_S, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(rail_release_call, deadline);
 }
 
 /*
@@ -1295,7 +1315,7 @@ __startup_func
 static void
 rail_release_init(void)
 {
-	uint32_t seconds = 0, list = 0;
+	uint32_t seconds = 0, list = 0, handover = 1;
 	uint64_t deadline;
 
 	if (PE_parse_boot_arg_str("bcm_zero", bcm_zero_names, sizeof(bcm_zero_names)) && bcm_zero_names[0]) {
@@ -1309,10 +1329,15 @@ rail_release_init(void)
 		thread_call_enter_delayed(rpmh_list_call, deadline);
 	}
 
+	if (!PE_parse_boot_argn("rail_handover", &handover, sizeof(handover)) || handover != 0) {
+		rail_release_call = thread_call_allocate(rail_release, NULL);
+	}
 	if (!PE_parse_boot_argn("rail_release", &seconds, sizeof(seconds)) || seconds == 0) {
 		return;
 	}
-	rail_release_call = thread_call_allocate(rail_release, NULL);
+	if (rail_release_call == NULL) {
+		rail_release_call = thread_call_allocate(rail_release, NULL);
+	}
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(rail_release_call, deadline);
 }
