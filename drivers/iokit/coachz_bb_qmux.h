@@ -127,6 +127,7 @@ struct cbq_bridge {
     struct cbq_client client[CBQ_MAX_CLIENTS];
     uint8_t last_cid[CBQ_CHANNELS + 1][256];
     uint32_t ctl_other, dropped;
+    uint8_t refused[256];                      /* per service: clients asked for and refused, the modem has no such service */
     struct cbq_shared shared[CBQ_SHARED];
     struct cbq_txn txn[CBQ_TXNS];
     uint32_t txn_next, txn_lost;
@@ -422,6 +423,7 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
         if (!v || vlen < 1) { r.len = cbq_ctl_answer(out, room, txn, id, CBQ_ERR_MISSING_ARGUMENT, 0, 0); break; }
         const uint32_t service = v[0];
         if (!service || (!cbq_private_service(service) && !cbq_server_find(b, service))) {
+            if (service && b->refused[service & 0xffu] != 0xffu) b->refused[service & 0xffu]++;
             r.len = cbq_ctl_answer(out, room, txn, id, CBQ_ERR_INVALID_SERVICE_TYPE, 0, 0);
             break;
         }

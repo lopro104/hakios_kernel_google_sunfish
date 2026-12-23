@@ -645,6 +645,43 @@ static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
 // 4 name the IP family (0x19, as the client set it), 8 leave out the profile 0x31 (the modem's default one is used then)
 static int bb_start_try;
 SYSCTL_INT(_kern, OID_AUTO, baseband_start, CTLFLAG_RW | CTLFLAG_LOCKED, &bb_start_try, 0, "fields of the data session request");
+
+// kern.baseband_services: the QMI services the modem has, how many clients iOS holds of each, and those it was refused. Numbers only.
+static int sysctl_baseband_services(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  enum { room = 1536 };
+  char *text = static_cast<char *>(IOMalloc(room));
+  size_t n = 0;
+  if (!text) return ENOMEM;
+  text[0] = 0;
+  auto add = [&](const char *format, uint32_t a, uint32_t b) {   // what does not fit is left out, whole
+    char one[64];
+    const size_t len = (size_t)snprintf(one, sizeof one, format, a, b);
+    if (len >= sizeof one || n + len >= room) return;
+    memcpy(text + n, one, len + 1);
+    n += len;
+  };
+  if (bb_lock) {
+    IOLockLock(bb_lock);
+    add("modem (service:clients)", 0, 0);
+    for (uint32_t service = 1; service < 0x400u; service++) {
+      if (!cbq_server_find(&bb_qmux, service)) continue;
+      uint32_t clients = 0;
+      for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) clients += bb_qmux.client[i].used && bb_qmux.client[i].service == service;
+      add(clients ? " %x:%u" : " %x", service, clients);
+    }
+    add("; refused (service:times)", 0, 0);
+    for (uint32_t service = 1; service < 256u; service++)
+      if (bb_qmux.refused[service]) add(" %x:%u", service, bb_qmux.refused[service]);
+    add("; Apple's own, not supported (service.message)", 0, 0);
+    for (uint32_t i = 0; i < bb_private_count; i++) add(" %x.%x", bb_private_seen[i] >> 16, bb_private_seen[i] & 0xffffu);
+    IOLockUnlock(bb_lock);
+  }
+  const int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+  IOFree(text, room);
+  return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, baseband_services, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, sysctl_baseband_services, "A", "the modem's QMI services and iOS's use of them");
 static uint8_t bb_start_sdu[512];
 static uint32_t bb_start_fix(const struct cbq_result &r, const uint8_t *sdu)
 {
