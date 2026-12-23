@@ -249,6 +249,7 @@ extern void gic_v3_spi_route_mpidr(uint32_t intid, uint32_t mpidr);
 #define PSCI_DENIED             (-3)
 #define SLEEP_CHIP              0x00002000u     /* ... and the chip may follow ("cx-off"): the RSC has to know when to be back */
 extern int hakios_rpmh_wake_at(uint64_t ticks);         /* sm7150_rpmh.c */
+extern int hakios_rpmh_sleep_sets(bool on);
 static uint32_t group_downs, group_denied, wake_untold;
 static bool loader_parked;
 static uint32_t loader_late;            /* wakes after which it still held the frame, 100 ms on */
@@ -346,6 +347,7 @@ sleep_core(uint64_t ticks)
 			sleep_begun = false;
 			loader_unpark();
 			if (state & SLEEP_CHIP) {
+				(void)hakios_rpmh_sleep_sets(false);
 				(void)hakios_rpmh_wake_at(0);
 			}
 			frame_disarm(c);
@@ -358,6 +360,9 @@ sleep_core(uint64_t ticks)
 		sleep_begun = true;
 		gic_v3_irq_sleep_only(SLEEP_INTID);
 		hakios_sleep_reset_handler(true);
+		if (state & SLEEP_CHIP) {
+			(void)hakios_rpmh_sleep_sets(true);
+		}
 		loader_park();
 	}
 	/* (the processor's own timer quiet: the way back switches it on again, and what it was last set for is long past) */

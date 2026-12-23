@@ -1,7 +1,7 @@
 /*
  * SWEET PM6150L L11C bring-up; see report.md for DT and source evidence.
  * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
- * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
+ * No SPMI writes, GIC handler, or timeout recovery; the sleep and wake sets only for the chip's sleep (sleep_drop).
  *
  * Also the memory's bandwidth vote (hakios_rpmh_ddr_vote, sunfish, boot-arg ddr): as HakiOS
  * (OOSEX GANG, hk_cpufreq.c ddr_raise(), "metal" branch, APSL 2.0), the most bandwidth there is on
@@ -52,6 +52,8 @@ int hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigne
 #define RH_ISSUED       (1u << 8)
 #define RH_COMPLETE     (1u << 16)
 #define RH_WRITE_ACK    (8u | (1u << 8) | (1u << 16))
+#define RH_READ         (8u | (1u << 8))        /* (no write bit: the answer is in RH_ANSWER) */
+#define RH_ANSWER       0x40u
 #define RH_DB_MAGIC     0x0c0330dbu
 #define RH_DB_HEADER    144u
 #define RH_DB_ENTRY     24u
@@ -233,9 +235,9 @@ rh_free(unsigned t)
 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
 }
 
-/* Up to rh_ncpt writes with response through one free ACTIVE TCS; waits for RPMh to complete them. */
+/* Up to rh_ncpt writes with response, or reads into ANSWERS, through one free ACTIVE TCS; waits for RPMh to complete them. */
 static int
-rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
+rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers, unsigned n, const char *what)
 {
 	int chosen = -1;
 
@@ -293,7 +295,7 @@ rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const cha
 	for (unsigned c = 0; c < n; ++c) {
 		uint32_t cmd = b + c * RH_CMD_STRIDE;
 		printf("rpmh:   addr=%#x data=%#x\n", addresses[c], values[c]);
-		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+		if (!rh_sync(cmd + RH_MSGID, answers != NULL ? RH_READ : RH_WRITE_ACK) ||
 		    !rh_sync(cmd + RH_ADDR, addresses[c]) ||
 		    !rh_sync(cmd + RH_DATA, values[c])) {
 			return EIO;
@@ -330,6 +332,9 @@ rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const cha
 		printf("rpmh: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
 		return ETIMEDOUT;
 	}
+	for (unsigned c = 0; answers != NULL && c < n; ++c) {
+		answers[c] = rh_read(rh_tcs, b + RH_ANSWER + c * RH_CMD_STRIDE);
+	}
 	/* Proven completion: clear trigger before mode, then free only our commands. */
 	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
 	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
@@ -342,6 +347,47 @@ rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const cha
 	}
 	rh_poisoned = false;
 	printf("rpmh: %s ACTIVE vote complete\n", what);
+	return 0;
+}
+
+static int
+rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
+{
+	return rh_transfer(addresses, values, NULL, n, what);
+}
+
+/* a rail's levels as RPMh lists them (cmd-db's data for it, up to 16): a vote is the PLACE of a level in this list */
+static unsigned
+rh_levels(const char *res, uint16_t levels[16])
+{
+	uint32_t key[2] = {0, 0};
+
+	for (unsigned i = 0; i < 8 && res[i]; ++i) {
+		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
+	}
+	for (unsigned i = 0; i < 8; ++i) {
+		const uint32_t h = 8u + 16u * i;
+
+		if (rh_db16(h) != RH_ARC) {
+			continue;
+		}
+		for (unsigned j = 0; j < rh_db16(h + 6); ++j) {
+			const uint32_t e = RH_DB_HEADER + rh_db16(h + 2) + RH_DB_ENTRY * j;
+			const uint32_t data = RH_DB_HEADER + rh_db16(h + 4) + rh_db16(e + 22);
+			unsigned n = 0;
+
+			if (rh_read(rh_db, e) != key[0] || rh_read(rh_db, e + 4) != key[1]) {
+				continue;
+			}
+			for (; n < 16 && n < rh_db16(e + 20) / 2u; n++) {
+				levels[n] = (uint16_t)rh_db16(data + 2 * n);
+				if (n > 0 && levels[n] == 0) {
+					break;          /* (padding) */
+				}
+			}
+			return n;
+		}
+	}
 	return 0;
 }
 
@@ -513,10 +559,19 @@ out:
  * adsp_pds_enable): the resource's cmd-db address gets the level (the "vlvl" of the resource: 64
  * low SVS, 128 SVS, 192 SVS L1, 256 nominal, ...). Up to three resources in one ACTIVE request.
  */
+static const char *const rail_names[] = { "cx.lvl", "mx.lvl", "lcx.lvl", "lmx.lvl", "mss.lvl", "gfx.lvl", "xo.lvl" };
+#define RAILS   (sizeof(rail_names) / sizeof(rail_names[0]))
+static int rail_sent[RAILS] = { -1, -1, -1, -1, -1, -1, -1 };   /* the last word sent for each; -1: none */
+/*
+ * kern.hakios.rail_places=1: a level is sent as its place in the rail's list, as Linux and the vendor do. 0: the level's
+ * number itself (384), as this did from the start: no place in any list, and what RPMh makes of it is not known yet.
+ */
+static int rail_places;
+
 int
 hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
 {
-	uint32_t addresses[3];
+	uint32_t addresses[3], words[3];
 	int error;
 
 	if (n == 0 || n > 3) {
@@ -533,9 +588,25 @@ hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
 	error = rh_map();
 	for (unsigned i = 0; !error && i < n; i++) {
 		error = rh_lookup(res[i], RH_ARC, &addresses[i]);
+		words[i] = level[i];
+		if (!error && rail_places) {
+			uint16_t levels[16];
+			const unsigned count = rh_levels(res[i], levels);
+
+			for (words[i] = 0; words[i] + 1 < count && levels[words[i]] < level[i]; words[i]++) {
+			}
+			error = count == 0 ? ENODEV : 0;
+		}
 	}
 	if (!error) {
-		error = rh_send(addresses, level, n, "rail levels");
+		error = rh_send(addresses, words, n, "rail levels");
+	}
+	for (unsigned i = 0; !error && i < n; i++) {
+		for (unsigned r = 0; r < RAILS; r++) {
+			if (strcmp(res[i], rail_names[r]) == 0) {
+				rail_sent[r] = (int)words[i];
+			}
+		}
 	}
 out:
 	printf("rpmh: rail votes (%s %u, ...): %s (errno %d)\n", res[0], level[0], error ? "FAILED" : "ok", error);
@@ -793,6 +864,8 @@ rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
  * (1 to 16383, the memory's bandwidth vote) and kern.hakios.rail_release (1: the start votes dropped now, 0: the rails' made again). Root only.
  */
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
+#include <kern/kalloc.h>
 
 static int
 ddr_vote_sysctl SYSCTL_HANDLER_ARGS
@@ -832,7 +905,150 @@ rail_release_sysctl SYSCTL_HANDLER_ARGS
 	released = value;
 	return 0;
 }
+
+/*
+ * What the RSC sends by itself as the last processor goes down (its sleep sets, command sets 2-4) and before the first is
+ * back (5-7, wake): the votes this side holds, dropped and made again (vendor rpmh.c rpmh_flush(); the sleep's without an
+ * answer asked for, the wake's with). kern.hakios.sleep_drop says which: 1 cx, 2 mx, 4 the crystal (xo), 8 the memory's
+ * and its hub's bandwidth. What comes back is what RPMh says there is, asked just before; the memory's, ddr_voted. By the
+ * last processor up, interrupts off; with nothing written the chip's votes simply stay.
+ */
+#define RH_SLEEP_SET    2u
+#define RH_WAKE_SET     5u
+#define RH_SLEEP_WRITE  (8u | (1u << 16))
+static int sleep_drop;
+static uint32_t sleep_sets_written, sleep_sets_failed;
+
+static bool
+rh_set_write(unsigned set, uint32_t msgid, const uint32_t *addresses, const uint32_t *values, unsigned n)
+{
+	const uint32_t b = set * RH_TCS_STRIDE, mask = (1u << n) - 1u;
+
+	if (!rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
+		return false;
+	}
+	for (unsigned c = 0; c < n; c++) {
+		const uint32_t cmd = b + c * RH_CMD_STRIDE;
+
+		if (!rh_sync(cmd + RH_MSGID, msgid) || !rh_sync(cmd + RH_ADDR, addresses[c]) || !rh_sync(cmd + RH_DATA, values[c])) {
+			return false;
+		}
+	}
+	return rh_sync(b + RH_ENABLE, mask);
+}
+
+int
+hakios_rpmh_sleep_sets(bool on)
+{
+	static const char *const rails[3] = { "cx.lvl", "mx.lvl", "xo.lvl" }, *const buses[3] = { "MC0", "SH0", "ACV" };
+	uint32_t addresses[6], asleep[6], awake[6];
+	unsigned n = 0;
+	int error = 0;
+
+	if (on && sleep_drop == 0) {
+		return 0;
+	}
+	if (rh_tcs == 0 || __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+		return EBUSY;
+	}
+	if (!on) {
+		/* (the sleep's first: one without its wake must never be there) */
+		if (!rh_sync(RH_SLEEP_SET * RH_TCS_STRIDE + RH_ENABLE, 0) || !rh_sync(RH_WAKE_SET * RH_TCS_STRIDE + RH_ENABLE, 0)) {
+			error = EIO;
+		}
+		goto out;
+	}
+	error = rh_poisoned ? EIO : 0;
+	for (unsigned r = 0; r < 3 && !error; r++) {
+		if (sleep_drop & (1 << r)) {
+			awake[n] = 0;
+			error = rh_lookup(rails[r], RH_ARC, &addresses[n]);
+			if (!error) {
+				error = rh_transfer(&addresses[n], &awake[n], &awake[n], 1, rails[r]);
+			}
+			if (!error && awake[n] > 15) {
+				error = EIO;
+			}
+			asleep[n++] = 0;
+		}
+	}
+	for (unsigned r = 0; r < 3 && !error && (sleep_drop & 8) && ddr_voted > 0; r++) {
+		error = rh_lookup(buses[r], RH_BCM, &addresses[n]);
+		awake[n] = r == 2 ? BCM_VOTE(0, BCM_ACV_APPS) : BCM_VOTE(ddr_voted, ddr_voted);
+		asleep[n++] = BCM_COMMIT;
+	}
+	if (!error && n != 0) {
+		if (!rh_set_write(RH_WAKE_SET, RH_WRITE_ACK, addresses, awake, n) ||
+		    !rh_set_write(RH_SLEEP_SET, RH_SLEEP_WRITE, addresses, asleep, n)) {
+			(void)rh_sync(RH_SLEEP_SET * RH_TCS_STRIDE + RH_ENABLE, 0);
+			(void)rh_sync(RH_WAKE_SET * RH_TCS_STRIDE + RH_ENABLE, 0);
+			error = EIO;
+		}
+	}
+out:
+	if (on) {
+		*(error ? &sleep_sets_failed : &sleep_sets_written) += 1;
+	}
+	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	return error;
+}
+
+/* kern.hakios.rails: each rail's levels, what was last sent for it, and what RPMh answers when asked. For looking; root only. */
+static int
+rails_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	const size_t size = 2048;
+	size_t at = 0;
+	char *text;
+	int error;
+
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, size);
+	}
+	if ((text = kalloc_data(size, Z_WAITOK | Z_ZERO)) == NULL) {
+		return ENOMEM;
+	}
+	for (unsigned r = 0; r < RAILS; r++) {
+		uint32_t address = 0, answer = 0;
+		uint16_t levels[16];
+		unsigned count = 0;
+
+		if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+			kfree_data(text, size);
+			return EBUSY;
+		}
+		error = rh_poisoned ? EIO : rh_map();
+		if (!error) {
+			error = rh_lookup(rail_names[r], RH_ARC, &address);
+		}
+		if (!error) {
+			count = rh_levels(rail_names[r], levels);
+			error = rh_transfer(&address, &answer, &answer, 1, rail_names[r]);
+		}
+		__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+		at += (size_t)scnprintf(text + at, size - at, "%s %#x: sent %d, RPMh says %#x (errno %d); levels", rail_names[r], address,
+		    rail_sent[r], answer, error);
+		for (unsigned l = 0; l < count; l++) {
+			at += (size_t)scnprintf(text + at, size - at, " %u", levels[l]);
+		}
+		at += (size_t)scnprintf(text + at, size - at, "\n");
+	}
+	at += (size_t)scnprintf(text + at, size - at, "sleep sets: written %u times, failed %u\n", sleep_sets_written, sleep_sets_failed);
+	error = SYSCTL_OUT(req, text, at + 1);
+	kfree_data(text, size);
+	return error;
+}
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, rails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, rails_sysctl, "A",
+    "the power rails' levels, votes and what RPMh says of them");
+SYSCTL_INT(_kern_hakios, OID_AUTO, sleep_drop, CTLFLAG_RW | CTLFLAG_LOCKED, &sleep_drop, 0,
+    "votes dropped while the chip sleeps (sleep_deep 1090528068): 1 cx, 2 mx, 4 xo, 8 memory");
+SYSCTL_INT(_kern_hakios, OID_AUTO, rail_places, CTLFLAG_RW | CTLFLAG_LOCKED, &rail_places, 0,
+    "1: rail votes sent as the level's place in the rail's list");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, ddr_vote, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, ddr_vote_sysctl, "I",
     "the memory bandwidth vote (1 to 16383)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, rail_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, rail_release_sysctl, "I",
