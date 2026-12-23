@@ -169,6 +169,7 @@ touch_latch_on(void)
 #define TOUCH_IDLE_MS           250
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void));
 static bool line_irq;                   /* the summary line attached and to be waited on */
 static uint64_t irq_rings, irq_strays;  /* kern.hakios.ftm5 */
 
@@ -188,6 +189,16 @@ touch_line_interrupt(__unused void *context, uint32_t intid)
 	thread_wakeup(&touch_sleep_chan);
 }
 
+/*
+ * While the system sleeps (osfmk/arm64/psci_smp.c, its last processor, interrupts off): the chip goes on sensing and
+ * keeps its events, the pin's edge detector keeps the edge. The thread reads them once the system is awake.
+ */
+static bool
+touch_wants_the_system(void)
+{
+	return (touch_rd(st.gpio, TOUCH_INTR_STATUS(9)) & 1u) != 0 || !(touch_rd(st.gpio, TOUCH_GPIO_IO(9)) & 1u);
+}
+
 static void
 touch_line_irq_on(void)
 {
@@ -196,6 +207,9 @@ touch_line_irq_on(void)
 	cfg = (cfg & ~(7u << 5)) | (3u << 5);   /* routed to the application processor */
 	touch_wr(st.gpio, TOUCH_INTR_CFG(9), cfg & ~1u);
 	line_irq = gic_v3_spi_attach(TOUCH_SUMMARY_INTID, false, touch_line_interrupt, NULL) == KERN_SUCCESS;
+	if (line_irq) {
+		gic_v3_spi_wakes(TOUCH_SUMMARY_INTID, touch_wants_the_system);
+	}
 	say("ftm5: the TLMM summary interrupt (%u) %s\n", TOUCH_SUMMARY_INTID,
 	    line_irq ? "attached: an idle screen waits on the line" : "NOT attached: a look every 10 ms");
 }
@@ -739,6 +753,10 @@ touch_ftm5(void)
 			}
 		} else if (kind == FTM5_EV_LEAVE) {
 			if (id < TOUCH_MAX) {
+				/* down and up again since the last read (a tap that woke the system, or on a busy one): both said */
+				if ((mask & (1u << id)) && !(st.active & (1u << id))) {
+					touch_report(mask, x, y);
+				}
 				mask &= ~(1u << id);
 			}
 		} else if (kind == FTM5_EV_ERROR) {
