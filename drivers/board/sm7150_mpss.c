@@ -7814,23 +7814,44 @@ wow_keep_alive(uint32_t seconds)
 	}
 }
 
-/* frames to our own address: in the native Wi-Fi header the firmware gives us (rx_decap_mode 1) it is the first one, at 4 */
+/*
+ * What wakes the system, of the frames to our own address: TCP (the push connection's messages come so) and the network's key
+ * handshake. Not UDP: other devices' mDNS answers came every few seconds (7 of the first 8 wakes, 2026-12-23), and a phone
+ * asleep need not hear them. The offsets are the native Wi-Fi frame's (rx_decap_mode 1): our address at 4, the type at 30, IP at 32.
+ */
+#define WOW_ADDRESS_AT          4
+#define WOW_TYPE_AT             30
+static const struct { uint16_t type; uint8_t protocol_at, protocol; } wow_worth[] = {
+	{ 0x0800, 41, 6 }, { 0x86dd, 38, 6 }, { 0x888e, 0, 0 },
+};
+
 static bool
-wow_pattern_set(bool on)
+wow_pattern_set(bool on, uint32_t id)
 {
 	uint8_t c[420];
-	uint32_t v[3] = { 0, 0, 0 }, n, limit = 0;
+	uint32_t v[3] = { 0, id, 0 }, n, limit = 0;
 	struct { uint32_t head; uint8_t pattern[148], mask[148]; uint32_t offset, length, mask_length, id; } bitmap;
+	const unsigned type = WOW_TYPE_AT - WOW_ADDRESS_AT, protocol = wow_worth[id].protocol_at - WOW_ADDRESS_AT;
 
 	if (!on) {
 		return wp_wmi("wow pattern gone", c, wp_cmd(c, 0x13002, 136, v, sizeof(v)));
 	}
 	memset(&bitmap, 0, sizeof(bitmap));
 	bitmap.head = 180u << 16 | (sizeof(bitmap) - 4);
+	bitmap.offset = WOW_ADDRESS_AT;
+	bitmap.length = type + 2;
+	bitmap.id = id;
 	memcpy(bitmap.pattern, wp_mac, 6);
 	memset(bitmap.mask, 0xff, 6);
-	bitmap.offset = 4;
-	bitmap.length = bitmap.mask_length = 6;
+	bitmap.pattern[type] = (uint8_t)(wow_worth[id].type >> 8);
+	bitmap.pattern[type + 1] = (uint8_t)wow_worth[id].type;
+	bitmap.mask[type] = bitmap.mask[type + 1] = 0xff;
+	if (wow_worth[id].protocol_at != 0) {
+		bitmap.pattern[protocol] = wow_worth[id].protocol;
+		bitmap.mask[protocol] = 0xff;
+		bitmap.length = protocol + 1;
+	}
+	bitmap.mask_length = bitmap.length;
 	n = wp_cmd(c, 0x13001, 179, v, sizeof(v));
 	wp_tlv(c, &n, 18, &bitmap, sizeof(bitmap));
 	wp_tlv(c, &n, 18, NULL, 0);                     /* no IPv4, IPv6 or magic pattern, no timeout */
@@ -7839,6 +7860,17 @@ wow_pattern_set(bool on)
 	wp_tlv(c, &n, 16, NULL, 0);
 	wp_tlv(c, &n, 16, &limit, 4);
 	return wp_wmi("wow pattern", c, n);
+}
+
+static bool
+wow_patterns_set(bool on)
+{
+	bool all = true;
+
+	for (uint32_t id = 0; id < sizeof(wow_worth) / sizeof(wow_worth[0]); id++) {
+		all = wow_pattern_set(on, id) && all;
+	}
+	return all;
 }
 
 /* the service loop's wait for the radio, MS at most (as the loop's own) */
@@ -7885,7 +7917,7 @@ wow_sleep(void)
 	}
 	wow_answer_for_us(true);
 	wow_keep_alive(30);
-	if (!wow_pattern_set(true) || !wow_events_set(true)) {
+	if (!wow_patterns_set(true) || !wow_events_set(true)) {
 		g_wow_last = "a command could not be sent";
 		goto failed;
 	}
@@ -7928,7 +7960,7 @@ wake:
 		}
 	}
 	(void)wow_events_set(false);
-	(void)wow_pattern_set(false);
+	(void)wow_patterns_set(false);
 	wow_keep_alive(0);
 	wow_answer_for_us(false);
 	g_wow_wanted = false;
