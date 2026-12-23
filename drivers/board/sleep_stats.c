@@ -316,7 +316,7 @@ sysctl_display_rsc SYSCTL_HANDLER_ARGS
 		rsc = ml_io_map(DISP_RSC_BASE, DISP_RSC_SIZE);
 	}
 	if ((rd(gcc + blocks[CC_DISPCC].gate) & 0x80000000u) || !(rd(disp + 0x3000) & 0x80000000u)) {
-		return EAGAIN;          /* the screen is off */
+		return ENXIO;           /* the screen is off (never EAGAIN: sysctl_root()'s callers then ask again for ever) */
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		was[i] = rd(disp + gates[i]);
