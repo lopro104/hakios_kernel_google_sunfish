@@ -262,6 +262,11 @@ EVENTS = ('com.apple.EscrowSecurityAlert', 'com.apple.imautomatichistorydeletion
           'com.apple.Maps.geocorrectiond', 'com.apple.accessibility.axremoted',
           'com.apple.managedconfiguration.passcodenagd') + tuple(os.environ.get('EVENTS', '').split())
 
+# Personal Hotspot's three, by file name, whole as Apple has them (Disabled too: misd enables the DHCP servers while it shares,
+# SMJobSetEnabled, and wifid starts hostapd by its Mach service). Without them a client of the Pixel 4a's hotspot was
+# associated and never got the handshake's first message (2026-12-23).
+WHOLE = ('com.apple.wifi.hostapd', 'bootps', 'com.apple.dhcp6d')
+
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
 
@@ -381,11 +386,17 @@ if rest:
         rest_jobs += [(angels, name) for name in sorted(os.listdir(angels))]
     for directory, name in rest_jobs:
         label = name[:-len('.plist')]
-        if not name.endswith('.plist') or label in labels or any(word in label for word in DENY):
+        whole = label in WHOLE
+        if not name.endswith('.plist') or label in labels or (not whole and any(word in label for word in DENY)):
             continue
         with open(f'{directory}/{name}', 'rb') as f:
             job = plistlib.load(f)
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
+        if whole and present(program):
+            with open(f'{dest}/{name}', 'wb') as f:
+                plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+            count += 1
+            continue
         # a job of EVENTS has no Mach service: what starts it is in its LaunchEvents, which stay as Apple has them
         if label in EVENTS and present(program):
             job['StandardErrorPath'] = job['StandardOutPath'] = '/dev/console'
