@@ -363,12 +363,28 @@ const VertexFormatInfo kVertexFormats[] = {
     {VertexFormat::kUShortNormalized, FMT6_16_UNORM, WZYX, 2, true, "UShortNormalized"},   // fd6_format_table.c:70
     {VertexFormat::kShortNormalized, FMT6_16_SNORM, WZYX, 2, true, "ShortNormalized"},   // fd6_format_table.c:71
     {VertexFormat::kHalf, FMT6_16_FLOAT, WZYX, 2, true, "Half"},   // fd6_format_table.c:76
+    {VertexFormat::kInt1010102Normalized, FMT6_10_10_10_2_SNORM, WZYX, 4, true, "Int1010102Normalized"},   // V__(R10G10B10A2_SNORM)
+    {VertexFormat::kUInt1010102Normalized, FMT6_10_10_10_2_UNORM, WZYX, 4, true, "UInt1010102Normalized"},   // FMT(R10G10B10A2_UNORM)
+    {VertexFormat::kFloatRG11B10, FMT6_11_11_10_FLOAT, WZYX, 4, true, "FloatRG11B10"},   // VTC(R11G11B10_FLOAT)
 };
 const VertexFormatInfo* vertexFormatInfo(VertexFormat f) {
     for (const VertexFormatInfo& i : kVertexFormats) {
         if (i.format == f) return &i;
     }
     return nullptr;
+}
+
+// Whether the fetch hands the shader a float. An 8- or 16-bit integer format read into a half or float member is converted,
+// not reinterpreted, UChar2 (255, 7) reads (255.0, 7.0): the same hardware format with VFD_DECODE_INSTR.FLOAT, as
+// fd6_format_table.c's _USCALED and _SSCALED rows. (Found by xiongnemo's hakios-alioth, d658f917, with Metal's rule: a 32-bit
+// integer format into a float member is refused by Metal itself.)
+bool fetchesFloat(const VertexFormatInfo& fi, const StageInput& in) {
+    if (fi.isFloat) return true;
+    switch (fi.fmt6) {
+    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_UINT: case FMT6_32_32_32_32_UINT:
+    case FMT6_32_SINT: case FMT6_32_32_SINT: case FMT6_32_32_32_SINT: case FMT6_32_32_32_32_SINT: return false;
+    default: return in.isFloat != 0;
+    }
 }
 
 // What the vertex fetch registers get: decode entry n per [[attribute(n)]] up to the highest one the VS reads (holes
@@ -404,7 +420,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         const VertexFormatInfo* fi = vertexFormatInfo(a.format);
         if (fi == nullptr) {
             return refuse(why, name + ": [[attribute(" + n(loc) + ")]] is MTLVertexFormat " + n(uint32_t(a.format)) +
-                                   ": the 1010102, RG11B10 and RGB9E5 formats are not served");
+                                   ": not a served one (RGB9E5 is not)");
         }
         if (a.bufferIndex >= kMaxVertexBuffers) {
             return refuse(why, name + ": [[attribute(" + n(loc) + ")]] is fetched from buffer " + n(a.bufferIndex) + ": the layouts are 0 to 30");
@@ -438,7 +454,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         // (VFD_FETCH_SIZE bounds the fetch: an index past it reads zeros, robust-buffer style, not what follows)
         // (an indirect draw's counts are the GPU's to read: every attribute is bounded by the fetch size alone, as above)
         if ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr) {
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
+            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fetchesFloat(*fi, in));
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
         } else {
             const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
@@ -450,7 +466,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
             }
             // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
             // per vertex: turnip's divisor 0, unread when not INSTANCED (fd6 writes 1, fd6_context.cc:97-98)
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
+            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fetchesFloat(*fi, in));
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
         }
         f->dest[loc] = vfdDestCntlInstr(in.compmask, in.regid);

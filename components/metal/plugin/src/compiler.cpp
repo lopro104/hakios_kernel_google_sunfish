@@ -1319,6 +1319,7 @@ constexpr uint32_t kOutputLocations = 96;
 struct OutputClasses {
     uint8_t cls[kOutputLocations] = {};
     bool known[kOutputLocations] = {};
+    bool floatIn[kOutputLocations] = {};   // a VS's attributes, by VERT_ATTRIB: declared half or float
 };
 
 // whether a stage writes memory a draw replayed tile by tile would write again: a store or an atomic on a device buffer
@@ -1360,6 +1361,12 @@ bool walkOutputClasses(nir_shader* nir, OutputClasses& oc, std::string* why) {
         oc.cls[loc] = glsl_type_is_float_16_32_64(glsl_without_array(var->type)) ? kElemFloat : kElemUint;
         oc.known[loc] = true;
     }
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+        nir_foreach_shader_in_variable(var, nir) {
+            const unsigned loc = var->data.location;
+            if (loc < kOutputLocations) oc.floatIn[loc] = glsl_type_is_float_16_32_64(glsl_without_array(var->type));
+        }
+    }
     return true;
 }
 
@@ -1398,7 +1405,8 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
     }
     for (unsigned i = 0; i < v->inputs_count; i++) {
         const auto& in = v->inputs[i];
-        s.inputs[i] = StageInput{in.slot, in.regid, in.compmask, in.inloc, uint8_t(in.sysval), uint8_t(in.bary), uint8_t(in.flat), uint8_t(in.half)};
+        s.inputs[i] = StageInput{in.slot, in.regid, in.compmask, in.inloc, uint8_t(in.sysval), uint8_t(in.bary), uint8_t(in.flat), uint8_t(in.half),
+                                 uint8_t(vs && !in.sysval && in.slot < kOutputLocations && oc.floatIn[in.slot])};
     }
     s.numInputs = v->inputs_count;
     s.numOutputs = 0;

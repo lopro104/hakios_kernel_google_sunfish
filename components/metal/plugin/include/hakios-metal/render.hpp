@@ -69,6 +69,7 @@ struct StageInput {
     uint8_t bary;       // FS: a varying read by bary.f -- what ir3_next_varying walks (compmask && bary); a sysval has 0
     uint8_t flat;       // FS: INTERP_FLAT in VPC_VARYING_INTERP_MODE
     uint8_t half;
+    uint8_t isFloat = 0;   // VS: an attribute the function declares half or float (vertexFetch: an integer format is converted)
 };
 // one entry of ir3_shader_variant::outputs
 struct StageOutput {
@@ -188,6 +189,8 @@ enum class VertexFormat : uint32_t {   // MTLVertexFormat (MTLVertexDescriptor.h
     kUInt2 = 37,
     kUInt3 = 38,
     kUInt4 = 39,
+    kInt1010102Normalized = 40,
+    kUInt1010102Normalized = 41,
     kUChar4Normalized_BGRA = 42,
     kUChar = 45,
     kChar = 46,
@@ -198,6 +201,7 @@ enum class VertexFormat : uint32_t {   // MTLVertexFormat (MTLVertexDescriptor.h
     kUShortNormalized = 51,
     kShortNormalized = 52,
     kHalf = 53,
+    kFloatRG11B10 = 54,
 };
 enum class VertexStep : uint32_t { kConstant = 0, kPerVertex = 1, kPerInstance = 2 };   // MTLVertexStepFunction; per vertex is served
 

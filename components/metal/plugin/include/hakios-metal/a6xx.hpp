@@ -118,6 +118,7 @@ enum a6xx_format : uint32_t {
     FMT6_R8_G8B8_2PLANE_420_UNORM = 142,   // a6xx.xml.h:139  NV12: Y and an interleaved CbCr plane at half size (fd6_format_table.c:357-358)
     FMT6_32_32_32_32_UINT = 131,   // a6xx.xml.h:134  RGBA32Uint
     // vertex attribute formats (render.cpp's kVertexFormats; fd6_format_table.c's V column)
+    FMT6_10_10_10_2_SNORM = 57,    // a packed normal (fd6_format_table.c: V__(R10G10B10A2_SNORM))
     FMT6_8_SNORM = 4,              // a6xx.xml.h:65
     FMT6_8_SINT = 6,               // a6xx.xml.h:67
     FMT6_8_8_SNORM = 16,           // a6xx.xml.h:73

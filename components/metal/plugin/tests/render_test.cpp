@@ -2382,6 +2382,9 @@ TEST(each_vertex_format_family_decodes_as_metal_names_it) {
         {22, FMT6_16_16_SNORM, WZYX, true, true},          // Short2Normalized
         {16, FMT6_16_16_SINT, WZYX, false, true},          // Short2
         {53, FMT6_16_FLOAT, WZYX, true, true},             // Half
+        {40, FMT6_10_10_10_2_SNORM, WZYX, true, true},     // Int1010102Normalized: a packed normal
+        {41, FMT6_10_10_10_2_UNORM, WZYX, true, true},     // UInt1010102Normalized
+        {54, FMT6_11_11_10_FLOAT, WZYX, true, true},       // FloatRG11B10
         {36, FMT6_32_UINT, WZYX, false, true},             // UInt
         {32, FMT6_32_SINT, WZYX, false, true},             // Int
         {21, FMT6_16_16_16_16_UNORM, WZYX, true, false},   // UShort4Normalized: 8 bytes
@@ -2404,6 +2407,34 @@ TEST(each_vertex_format_family_decodes_as_metal_names_it) {
     }
 }
 
+// 8- and 16-bit integers into a float member are converted by the fetch (VFD_DECODE_INSTR.FLOAT); 32-bit ones and an
+// integer member's are handed on as they are.
+TEST(small_integer_vertex_formats_are_converted_for_a_float_member) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    std::string why;
+    auto vb = newBuffer(*r.gpu, 6 * 12, &why);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    const struct { uint32_t mtl; a6xx_format fmt; bool converted; } cases[] = {
+        {1, FMT6_8_8_UINT, true}, {3, FMT6_8_8_8_8_UINT, true}, {6, FMT6_8_8_8_8_SINT, true}, {13, FMT6_16_16_UINT, true},
+        {16, FMT6_16_16_SINT, true}, {45, FMT6_8_UINT, true}, {50, FMT6_16_SINT, true}, {36, FMT6_32_UINT, false}, {32, FMT6_32_SINT, false},
+    };
+    for (const auto& c : cases) {
+        for (uint8_t isFloat : {0, 1}) {
+            Program p = attrProgram();
+            p.vertexDescriptor.attributes[1].format = VertexFormat(c.mtl);
+            for (uint32_t i = 0; i < p.vs.numInputs; i++) p.vs.inputs[i].isFloat = isFloat;
+            Encoded e(r, p, pass, wholeDraw(6), render::Options{}, vsb, Bindings{});
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(regVfdDecodeInstr(1)), vfdDecodeInstr(0, 8, false, c.fmt, WZYX, c.converted && isFloat));
+        }
+    }
+}
+
 TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     Rig r;
     auto t = target(r);
@@ -2423,8 +2454,8 @@ TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     p.vertexDescriptor.attributes[1] = VertexAttribute{};
     refusedWith(p, vsb, 6, "tri_attr_vs_air reads [[attribute(1)]], which the vertex descriptor does not describe");
     p = attrProgram();
-    p.vertexDescriptor.attributes[1].format = VertexFormat(41);   // UInt1010102Normalized
-    refusedWith(p, vsb, 6, "tri_attr_vs_air: [[attribute(1)]] is MTLVertexFormat 41: the 1010102, RG11B10 and RGB9E5 formats are not served");
+    p.vertexDescriptor.attributes[1].format = VertexFormat(55);   // FloatRGB9E5
+    refusedWith(p, vsb, 6, "tri_attr_vs_air: [[attribute(1)]] is MTLVertexFormat 55: not a served one (RGB9E5 is not)");
     p = attrProgram();
     p.vertexDescriptor.layouts[0].step = VertexStep::kConstant;
     refusedWith(p, vsb, 6, "tri_attr_vs_air: buffer 0 steps constantly: per-vertex and per-instance fetch are served");
