@@ -281,7 +281,82 @@ sysctl_sleep_votes SYSCTL_HANDLER_ARGS
 	return error;
 }
 
+/*
+ * kern.hakios.display_rsc: the display's own RSC (0x0af20000; vendor sde_rsc_hw.c, sde_rsc_priv.h, sdmmagpie-sde.dtsi),
+ * which can hold votes of its own at RPMh: what the bootloader left in it. Its registers answer only with the display's
+ * bus clock, its power switch and its two bus clocks on, so with the screen on; the last two are switched on for the read.
+ */
+#define DISP_RSC_BASE   0x0af20000u
+#define DISP_RSC_SIZE   0x3000u
+#define DISP_RSC_TCS    0x1c00u
+#define DISP_RSC_SETS   4u      /* two active, one sleep, one wake */
+
+static int
+sysctl_display_rsc SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	static vm_offset_t gcc, disp, rsc;
+	static const uint16_t gates[2] = { 0x4004, 0x400c };
+	static const struct { const char *name; uint16_t at; } words[] = {
+		{ "id", 0x0 }, { "solver", 0x4 }, { "config", 0xc }, { "status0", 0x10 }, { "pdc_match_lo", 0x24 }, { "pdc_match_hi", 0x28 },
+		{ "pdc_slave", 0x2c }, { "seq_busy", 0x404 }, { "seq_at", 0x408 }, { "seq_mem0", 0x600 }, { "override_ctrl", 0xc14 },
+		{ "override_mode", 0xc18 }, { "modes_on", 0xc20 }, { "solver_status0", 0xc24 }, { "solver_status1", 0xc28 },
+		{ "solver_status2", 0xc2c },
+	};
+	uint32_t was[2];
+	char text[2048];
+	size_t at = 0;
+
+	if (!is_sm7150()) {
+		return ENOTSUP;
+	}
+	if (gcc == 0) {
+		gcc = ml_io_map(blocks[CC_GCC].base, blocks[CC_GCC].size);
+		disp = ml_io_map(blocks[CC_DISPCC].base, blocks[CC_DISPCC].size);
+		rsc = ml_io_map(DISP_RSC_BASE, DISP_RSC_SIZE);
+	}
+	if ((rd(gcc + blocks[CC_DISPCC].gate) & 0x80000000u) || !(rd(disp + 0x3000) & 0x80000000u)) {
+		return EAGAIN;          /* the screen is off */
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		was[i] = rd(disp + gates[i]);
+		*(volatile uint32_t *)(disp + gates[i]) = was[i] | 1u;
+		for (int n = 0; n < 1000 && (rd(disp + gates[i]) & 0x80000000u); n++) {
+			delay(1);
+		}
+	}
+	if ((rd(disp + gates[0]) & 0x80000000u) || (rd(disp + gates[1]) & 0x80000000u)) {
+		at = (size_t)scnprintf(text, sizeof(text), "its bus clocks do not come on: not looked at");
+	} else {
+		for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+			at += (size_t)scnprintf(text + at, sizeof(text) - at, "%s%s %#x", i ? ", " : "", words[i].name, rd(rsc + words[i].at));
+		}
+		for (uint32_t t = 0; t < DISP_RSC_SETS; t++) {
+			const vm_offset_t set = rsc + DISP_RSC_TCS + t * RSC_TCS_STRIDE;
+			const uint32_t enabled = rd(set + 0x1c);
+
+			at += (size_t)scnprintf(text + at, sizeof(text) - at, "\nset %u: enable %#x wait %#x control %#x status %#x", t, enabled,
+			    rd(set + 0x10), rd(set + 0x14), rd(set + 0x18));
+			for (uint32_t c = 0; c < 16; c++) {
+				const vm_offset_t cmd = set + c * RSC_CMD_STRIDE;
+
+				if ((enabled & (1u << c)) && at < sizeof(text) - 64) {
+					at += (size_t)scnprintf(text + at, sizeof(text) - at, " [%x]=%x(%x)", rd(cmd + 0x34), rd(cmd + 0x38), rd(cmd + 0x3c));
+				}
+			}
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (!(was[i] & 1u)) {
+			*(volatile uint32_t *)(disp + gates[i]) = was[i] & ~1u;
+		}
+	}
+	return SYSCTL_OUT(req, text, at + 1);
+}
+
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, display_rsc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_display_rsc, "A",
+    "the display's own RPMh channel (with the screen on)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_votes, "A",
     "the RSC's commands for sleep and waking, and the PDC's inputs that are on");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_stats, "A",

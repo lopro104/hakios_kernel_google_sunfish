@@ -3496,6 +3496,29 @@ a618_adreno_stop(void)
 }
 
 /*
+ * kern.hakios.gpu_give_back=1: the GPU given back now, as at the end of a run, and not there again before the next start
+ * (programs that draw get errors). For looking at what the chip does without it: its GMU has votes of its own.
+ */
+static int
+gpu_give_back_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	int value = gpu_kept ? 0 : 1, changed = 0, error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 1 || !gpu_kept) {
+		return EINVAL;
+	}
+	HakiosGPUStop();
+	return 0;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_give_back, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, gpu_give_back_sysctl, "I",
+    "1: the GPU given back until the next start (a test)");
+
+/*
  * No time for asking: a panic, or the way back to the loader. What keeps the GMU and the core from memory that is no longer
  * theirs is the block's own stop, which waits on the GMU; so only said here. NOT DONE yet for this chip: after a panic, the
  * next kernel in the same session of the loader is not expected to work, and a reset is needed (it is here anyway).
