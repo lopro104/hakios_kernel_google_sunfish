@@ -36,6 +36,7 @@ F:	include/board/audio.h
 F:	drivers/board/cs35l41.c
 F:	drivers/board/rt5514.c
 F:	drivers/board/sm7150_adsp.c
+F:	drivers/board/sm7150_jack.c
 T:	workbench/audio_device_test.c
 T:	workbench/audio_plugin_test.c
 T:	workbench/record_analysis_test.c
@@ -43,6 +44,7 @@ T:	workbench/sound_driver_test.c
 T:	workbench/speaker_driver_test.c
 T:	workbench/mic_driver_test.c
 T:	workbench/adsp_driver_test.c
+T:	workbench/voice_tuning_test.c
 T:	workbench/guard_test.c
 D:	Documentation/drivers.md
 K:	speaker-aw88261, mic-wcd938x, adsp; sound=, adsp=
@@ -296,6 +298,8 @@ T:	workbench/nas_test.c
 T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
 T:	workbench/glink_asleep_test.c
+T:	workbench/bb_ims_test.c
+T:	workbench/bb_voice_test.c
 K:	mpss=; modem=; gnss
 
 ORIENTATION AND SENSORS
@@ -491,11 +495,14 @@ F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
 F:	drivers/board/sm7150_wlan_util.c
 F:	drivers/board/sm7150_wlan_util.h
+F:	drivers/board/sm7150_wlan_ap.h
+F:	drivers/board/wlan_ap_frames.h
 T:	workbench/wifi_driver_test.c
 T:	workbench/apple80211_test.c
 T:	workbench/station_test.c
 T:	workbench/lx_test.c
 T:	workbench/lx_base_test.c
 T:	workbench/lx_wpa_test.c
+T:	workbench/wlan_ap_frames_test.c
 D:	Documentation/drivers.md
 K:	wifi-wcn6750; wifi=

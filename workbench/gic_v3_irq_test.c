@@ -116,7 +116,7 @@ kprintf(const char *format, ...)
 static jmp_buf on_panic;
 static char panic_text[256];
 
-static __attribute__((noreturn)) void
+__attribute__((noreturn)) void
 panic(const char *format, ...)
 {
 	va_list arguments;

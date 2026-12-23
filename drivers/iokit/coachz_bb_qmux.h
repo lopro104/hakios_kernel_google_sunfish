@@ -200,7 +200,7 @@ static inline int cbq_client_alloc(struct cbq_bridge *b, uint32_t channel, uint3
         cid = cid % 254u + 1u;
         if (cbq_client_find(b, channel, service, cid) < 0) {
             b->last_cid[channel][service] = (uint8_t)cid;
-            b->client[slot] = (struct cbq_client){ 1, (uint8_t)channel, (uint8_t)service, (uint8_t)cid, (uint8_t)cbq_private_service(service), 0, 0 };
+            b->client[slot] = (struct cbq_client){ 1, (uint8_t)channel, (uint8_t)service, (uint8_t)cid, (uint8_t)cbq_private_service(service), 0, 0, 0, 0 };
             return slot;
         }
     }
@@ -297,7 +297,7 @@ static inline uint32_t cbq_share_request(struct cbq_bridge *b, struct cbq_result
     if (!s) {
         if (!free_slot) return 0;
         s = free_slot;
-        *s = (struct cbq_shared){ 1, c->channel, c->service, 0, s->next_txn, c->bind, c->sub };
+        *s = (struct cbq_shared){ 1, c->channel, c->service, 0, s->next_txn, c->bind, c->sub, { 0 } };
     }
     const uint8_t index = (uint8_t)(s - b->shared);
     uint16_t joined = 0;

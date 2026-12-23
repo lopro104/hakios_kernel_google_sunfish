@@ -158,6 +158,8 @@ kern_return_t clear_wait(thread_t thread, wait_result_t result);   /* a wait tha
 extern void (*fake_before_wait)(void);
 kern_return_t thread_terminate(thread_t thread);        /* (the calling thread's end) */
 
+__attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, ...);
+__attribute__((format(printf, 3, 4))) int scnprintf(char *out, size_t size, const char *format, ...);  /* (what was written, not what would have been) */
 bool ml_get_interrupts_enabled(void);
 bool PE_parse_boot_argn(const char *name, void *value, int size);
 bool PE_parse_boot_arg_str(const char *name, char *value, int size);

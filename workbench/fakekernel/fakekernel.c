@@ -1123,6 +1123,50 @@ NOT_HERE int hakios_sleep_say(char *out, size_t size) { return snprintf(out, siz
 extern uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag;
 NOT_HERE uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag = 1;
 
+NOT_HERE void
+panic(const char *format, ...)
+{
+	va_list arguments;
+
+	va_start(arguments, format);
+	fprintf(stderr, "panic: ");
+	vfprintf(stderr, format, arguments);
+	fputc('\n', stderr);
+	va_end(arguments);
+	abort();
+}
+
+NOT_HERE int
+scnprintf(char *out, size_t size, const char *format, ...)
+{
+	va_list arguments;
+	int n;
+
+	va_start(arguments, format);
+	n = vsnprintf(out, size, format, arguments);
+	va_end(arguments);
+	return n < 0 || size == 0 ? 0 : (size_t)n >= size ? (int)size - 1 : n;
+}
+
+/* the GPU's rest (BoardGPU.cpp, adreno_a618.c) and the flash link's (ufshc.c) */
+bool a618_gpu_rest(void);
+NOT_HERE bool a618_gpu_rest(void) { return false; }
+bool a618_gpu_wake(void);
+NOT_HERE bool a618_gpu_wake(void) { return false; }
+extern uint32_t hakios_gpu_rest_wanted;
+NOT_HERE uint32_t hakios_gpu_rest_wanted;
+int hakios_gpu_rest_test(void);
+NOT_HERE int hakios_gpu_rest_test(void) { return -1; }
+void ufshc_rest_start(void);
+NOT_HERE void ufshc_rest_start(void) {}
+/* ... and the storage's own driver (ufs.c) as ufshc.c asks it: no storage behind the loader */
+bool ufs_present(void);
+NOT_HERE bool ufs_present(void) { return false; }
+bool ufs_idle(void);
+NOT_HERE bool ufs_idle(void) { return true; }
+void ufs_hold(bool hold);
+NOT_HERE void ufs_hold(bool hold __unused) {}
+
 /* what the loader starts next (arch/arm64/kernel/loader_return.c), whose sysctl the input queue's file has */
 extern int hakios_next_start;
 NOT_HERE int hakios_next_start;
