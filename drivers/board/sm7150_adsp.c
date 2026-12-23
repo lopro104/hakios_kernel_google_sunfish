@@ -2429,11 +2429,13 @@ static volatile bool voice_muted;               /* iOS's mute button, for the ca
 static uint32_t voice_call_on;                  /* boot-arg and sysctl voice_call */
 static int voice_volume = -14, voice_speaker = -1;
 /*
- * What the next call does to the microphone. 0: the maker's (fw/voice-tx.hvt), without the file none (0x10F70). The maker's
- * canceller is a library that the DSP's audio process loads (smecns_v2_module.so.1), so it is only asked for where that process
- * is served its files (audiopd): without them the path's commit is refused (0x1) and its handle not given back (0x8).
+ * What the next call does to the microphone. 0x10F70: nothing, the default: with an echo canceller the other side heard nothing at
+ * all (two calls on 2026-12-23: the maker's, 0, and the DSP's own, 0x10F71; every command and nearly every setting was taken, the
+ * microphone ran and was not muted). 0: the maker's (fw/voice-tx.hvt), a library that the DSP's audio process loads
+ * (smecns_v2_module.so.1), so only where that process is served its files (audiopd): without them the path's commit is refused
+ * (0x1) and its handle not given back (0x8).
  */
-static uint32_t voice_tx_topology;
+static uint32_t voice_tx_topology = TOPOLOGY_NONE;
 static uint32_t voice_rate = 8000;              /* whose settings the microphone's processing gets: 8000, or 16000 for a wideband call */
 static volatile uint32_t voice_check_wanted;
 static char voice_said[1536];
