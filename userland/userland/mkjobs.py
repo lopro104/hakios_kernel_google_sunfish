@@ -262,7 +262,7 @@ EVENTS = ('com.apple.EscrowSecurityAlert', 'com.apple.imautomatichistorydeletion
           'com.apple.Maps.geocorrectiond', 'com.apple.accessibility.axremoted',
           'com.apple.managedconfiguration.passcodenagd') + tuple(os.environ.get('EVENTS', '').split())
 
-# Personal Hotspot's three, by file name, whole as Apple has them (Disabled too: misd enables the DHCP servers while it shares,
+# Personal Hotspot's three, by file name, as Apple has them but for the DHCP servers' priority (Disabled too: misd enables the DHCP servers while it shares,
 # SMJobSetEnabled, and wifid starts hostapd by its Mach service). Without them a client of the Pixel 4a's hotspot was
 # associated and never got the handshake's first message (2026-12-23).
 WHOLE = ('com.apple.wifi.hostapd', 'bootps', 'com.apple.dhcp6d')
@@ -393,6 +393,10 @@ if rest:
             job = plistlib.load(f)
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         if whole and present(program):
+            # (the DHCP servers, which Apple gives no type, run at priority 4: in the first minutes after a start, with a load
+            # of 90, bootpd needed 43 s to its first answer and the client was gone after 18, 2026-12-23)
+            if label != 'com.apple.wifi.hostapd':
+                job['ProcessType'] = 'Interactive'
             with open(f'{dest}/{name}', 'wb') as f:
                 plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
             count += 1
