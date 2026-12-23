@@ -165,6 +165,14 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	return 0;
 }
 
+static bool net_wake_next;
+
+void
+hakios_net_input_wake(void)
+{
+	net_wake_next = true;
+}
+
 /* A frame has arrived on unit `unit`. */
 void
 hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
@@ -192,6 +200,10 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
 	header = mbuf_data(packet);
 	mbuf_pkthdr_setrcvif(packet, n->ifp);
 	mbuf_pkthdr_setheader(packet, header);
+	if (unit == 0 && net_wake_next) {
+		net_wake_next = false;
+		(void)mbuf_set_wake_packet_flag(packet, TRUE);
+	}
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
 	bpf_tap_in(n->ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);

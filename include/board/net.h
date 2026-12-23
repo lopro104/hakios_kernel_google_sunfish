@@ -53,6 +53,8 @@ struct hakios_net_link {
 bool hakios_net_attach(const struct hakios_net_link *link);
 /* A frame has arrived (on en0 / on en<unit>). Copied; the buffer is the caller's again on return. */
 void hakios_net_input(const uint8_t *frame, size_t length);
+/* the next frame handed to hakios_net_input() is the one the system woke for */
+void hakios_net_input_wake(void);
 void hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length);
 /* Frames can pass now / can no longer pass (on en0 / on en<unit>). */
 void hakios_net_link_state(bool up);

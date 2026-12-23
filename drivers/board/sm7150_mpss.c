@@ -4864,6 +4864,9 @@ extern void gic_v3_spi_unmask(uint32_t intid);
 static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
 static bool wow_wants_the_system(void);
 static volatile uint32_t g_wow_suspended;
+enum { WOW_AWAKE = 0, WOW_ARMING, WOW_ARMED, WOW_FAILED = -1 };
+static volatile int g_wow_state;
+static volatile bool g_wow_mark;        /* the next TCP frame up is the one that woke us (ew_rx()) */
 static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
 static uint64_t wp_irq_rings;
 /* kern.hakios.wlanloop: the connected loop's looks, and why one was not quiet */
@@ -7533,6 +7536,11 @@ ew_rx(const uint8_t *eth, size_t len)
 	}
 	ew.rx_frames++;
 	ew.rx_bytes += len;
+	if (g_wow_mark && (eth[0] & 1) == 0 && len >= ETHER_HDR_LEN + 40 &&
+	    ((eth[12] == 0x08 && eth[13] == 0x00 && eth[23] == 6) || (eth[12] == 0x86 && eth[13] == 0xdd && eth[20] == 6))) {
+		g_wow_mark = false;
+		hakios_net_input_wake();        /* the network stack finds whose it is (net.link.generic.system.port_used) */
+	}
 	hakios_net_input(eth, len);              /* copied there; this is the radio's service thread, not an interrupt */
 }
 
@@ -7666,15 +7674,16 @@ jn_ps_request(uint32_t r)
 #define WOW_SVC_KEEP_ALIVE      29
 #define WOW_EVENTS              ((1u << 0) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 14))  /* beacons lost, deauth, disassoc, pattern, channel switch, HTT */
 #define WOW_ARMED_MOST_US       10000000ull     /* awake for so long though armed: the sleep did not come */
-enum { WOW_AWAKE = 0, WOW_ARMING, WOW_ARMED, WOW_FAILED = -1 };
 static volatile bool g_wow_wanted;
-static volatile int g_wow_state;
 static volatile uint32_t g_wow_suspended;       /* HTC: 1 the firmware is ready for our sleep, 2 it refuses */
 static uint32_t g_wow_events, g_wow_armed, g_wow_failed, g_wow_woke;
 static int32_t g_wow_reason = -1;
 static const char *g_wow_last = "never armed";
 uint32_t hakios_wlan_wake;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
+static uint32_t hakios_wlan_wake_alive = 30;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_alive, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_alive, 0,
+    "asleep, the firmware tells the access point every so many seconds that we are there (0: not)");
 
 /* asked by the last processor, with interrupts off, ten times a second: has the firmware put something in our rings? */
 static bool
@@ -7684,6 +7693,7 @@ wow_wants_the_system(void)
 		return false;
 	}
 	g_wow_woke++;
+	g_wow_mark = true;
 	return true;
 }
 
@@ -7815,15 +7825,72 @@ wow_keep_alive(uint32_t seconds)
 }
 
 /*
- * What wakes the system, of the frames to our own address: TCP (the push connection's messages come so) and the network's key
- * handshake. Not UDP: other devices' mDNS answers came every few seconds (7 of the first 8 wakes, 2026-12-23), and a phone
- * asleep need not hear them. The offsets are the native Wi-Fi frame's (rx_decap_mode 1): our address at 4, the type at 30, IP at 32.
+ * What wakes the system, of the frames to our own address: TCP to a local port whose socket may wake it, and the network's key
+ * handshake. Which ports is the kernel's to say (ifnet_get_local_ports_extended(), what Apple's Wi-Fi driver asks before a sleep):
+ * not a socket with SO_NOWAKEFROMSLEEP, none that only listens, none already closing. With any TCP frame, servers closing idle
+ * connections ended 3 of 4 sleeps; with any frame at all other devices' mDNS answers 7 of 8 (2026-12-23).
+ * More ports than the firmware has filters: any TCP of that family. kern.hakios.wlan_wake=2: that at once, 3: no TCP at all, for tests.
+ * The offsets are the native Wi-Fi frame's (rx_decap_mode 1): our address at 4, the type at 30, IP at 32.
  */
 #define WOW_ADDRESS_AT          4
 #define WOW_TYPE_AT             30
-static const struct { uint16_t type; uint8_t protocol_at, protocol; } wow_worth[] = {
-	{ 0x0800, 41, 6 }, { 0x86dd, 38, 6 }, { 0x888e, 0, 0 },
-};
+#define WOW_IP_AT               32
+#define WOW_FILTERS             20              /* of the 22 asked for (num_wow_filters) */
+#define WOW_PORT_ANY            0
+#define WOW_PORTS_BYTES         8192            /* a bit for each port (IP_PORTRANGE_BITFIELD_LEN) */
+static struct { uint16_t type, port; } wow_filters[WOW_FILTERS];
+static uint32_t wow_filter_count, wow_ports[2];
+static uint8_t wow_port_bits[WOW_PORTS_BYTES];
+
+/* the ports of one family that may wake us, after the filters there are; how many, whether they fit or not */
+static uint32_t
+wow_ports_of(ifnet_t ifp, protocol_family_t family, uint16_t type, uint32_t room)
+{
+	uint32_t found = 0;
+	const uint32_t first = wow_filter_count;
+
+	if (hakios_wlan_wake == 3) {
+		return 0;
+	}
+	if (hakios_wlan_wake == 1 && ifp != NULL && ifnet_get_local_ports_extended(ifp, family,
+	    IFNET_GET_LOCAL_PORTS_TCPONLY | IFNET_GET_LOCAL_PORTS_ACTIVEONLY, wow_port_bits) == 0) {
+		for (uint32_t port = 1; port < 65536; port++) {
+			if (port % 8 == 0 && wow_port_bits[port / 8] == 0) {
+				port += 7;
+				continue;
+			}
+			if (wow_port_bits[port / 8] & (1u << (port % 8))) {
+				if (found++ < room) {
+					wow_filters[wow_filter_count].type = type;
+					wow_filters[wow_filter_count++].port = (uint16_t)port;
+				}
+			}
+		}
+		if (found <= room) {
+			return found;
+		}
+	}
+	wow_filter_count = first;
+	wow_filters[wow_filter_count].type = type;
+	wow_filters[wow_filter_count++].port = WOW_PORT_ANY;
+	return found != 0 ? found : 65535;
+}
+
+static void
+wow_filters_choose(void)
+{
+	ifnet_t ifp = NULL;
+
+	wow_filters[0].type = 0x888e;                   /* the key handshake */
+	wow_filters[0].port = WOW_PORT_ANY;
+	wow_filter_count = 1;
+	(void)ifnet_find_by_name("en0", &ifp);
+	wow_ports[0] = wow_ports_of(ifp, PF_INET, 0x0800, WOW_FILTERS - 2);     /* (one left for the other family) */
+	wow_ports[1] = wow_ports_of(ifp, PF_INET6, 0x86dd, WOW_FILTERS - wow_filter_count);
+	if (ifp != NULL) {
+		ifnet_release(ifp);
+	}
+}
 
 static bool
 wow_pattern_set(bool on, uint32_t id)
@@ -7831,7 +7898,9 @@ wow_pattern_set(bool on, uint32_t id)
 	uint8_t c[420];
 	uint32_t v[3] = { 0, id, 0 }, n, limit = 0;
 	struct { uint32_t head; uint8_t pattern[148], mask[148]; uint32_t offset, length, mask_length, id; } bitmap;
-	const unsigned type = WOW_TYPE_AT - WOW_ADDRESS_AT, protocol = wow_worth[id].protocol_at - WOW_ADDRESS_AT;
+	const uint16_t type = wow_filters[id].type, port = wow_filters[id].port;
+	const unsigned type_at = WOW_TYPE_AT - WOW_ADDRESS_AT, ip = WOW_IP_AT - WOW_ADDRESS_AT;
+	const unsigned protocol_at = ip + (type == 0x0800 ? 9 : 6), port_at = ip + (type == 0x0800 ? 20 : 40) + 2;     /* (TCP's header after one of IP without options) */
 
 	if (!on) {
 		return wp_wmi("wow pattern gone", c, wp_cmd(c, 0x13002, 136, v, sizeof(v)));
@@ -7839,17 +7908,23 @@ wow_pattern_set(bool on, uint32_t id)
 	memset(&bitmap, 0, sizeof(bitmap));
 	bitmap.head = 180u << 16 | (sizeof(bitmap) - 4);
 	bitmap.offset = WOW_ADDRESS_AT;
-	bitmap.length = type + 2;
+	bitmap.length = type_at + 2;
 	bitmap.id = id;
 	memcpy(bitmap.pattern, wp_mac, 6);
 	memset(bitmap.mask, 0xff, 6);
-	bitmap.pattern[type] = (uint8_t)(wow_worth[id].type >> 8);
-	bitmap.pattern[type + 1] = (uint8_t)wow_worth[id].type;
-	bitmap.mask[type] = bitmap.mask[type + 1] = 0xff;
-	if (wow_worth[id].protocol_at != 0) {
-		bitmap.pattern[protocol] = wow_worth[id].protocol;
-		bitmap.mask[protocol] = 0xff;
-		bitmap.length = protocol + 1;
+	bitmap.pattern[type_at] = (uint8_t)(type >> 8);
+	bitmap.pattern[type_at + 1] = (uint8_t)type;
+	bitmap.mask[type_at] = bitmap.mask[type_at + 1] = 0xff;
+	if (type != 0x888e) {
+		bitmap.pattern[protocol_at] = 6;
+		bitmap.mask[protocol_at] = 0xff;
+		bitmap.length = protocol_at + 1;
+		if (port != WOW_PORT_ANY) {
+			bitmap.pattern[port_at] = (uint8_t)(port >> 8);
+			bitmap.pattern[port_at + 1] = (uint8_t)port;
+			bitmap.mask[port_at] = bitmap.mask[port_at + 1] = 0xff;
+			bitmap.length = port_at + 2;
+		}
 	}
 	bitmap.mask_length = bitmap.length;
 	n = wp_cmd(c, 0x13001, 179, v, sizeof(v));
@@ -7867,8 +7942,14 @@ wow_patterns_set(bool on)
 {
 	bool all = true;
 
-	for (uint32_t id = 0; id < sizeof(wow_worth) / sizeof(wow_worth[0]); id++) {
+	if (on) {
+		wow_filters_choose();
+	}
+	for (uint32_t id = 0; id < wow_filter_count; id++) {
 		all = wow_pattern_set(on, id) && all;
+	}
+	if (!on) {
+		wow_filter_count = 0;
 	}
 	return all;
 }
@@ -7916,7 +7997,7 @@ wow_sleep(void)
 		goto failed;
 	}
 	wow_answer_for_us(true);
-	wow_keep_alive(30);
+	wow_keep_alive(hakios_wlan_wake_alive);
 	if (!wow_patterns_set(true) || !wow_events_set(true)) {
 		g_wow_last = "a command could not be sent";
 		goto failed;
@@ -7996,8 +8077,8 @@ sysctl_wlan_wakes SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	char text[200];
-	int n = scnprintf(text, sizeof(text), "armed %u, failed %u, woke the system %u; %u events, the last one's reason %d; %s",
-	    g_wow_armed, g_wow_failed, g_wow_woke, g_wow_events, g_wow_reason, g_wow_last);
+	int n = scnprintf(text, sizeof(text), "armed %u, failed %u, woke the system %u; %u events, the last one's reason %d; ports %u v4, %u v6; %u modem restarts; %s",
+	    g_wow_armed, g_wow_failed, g_wow_woke, g_wow_events, g_wow_reason, wow_ports[0], wow_ports[1], g_mpss_restarts, g_wow_last);
 
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
@@ -10686,6 +10767,11 @@ mpss_run(void)
 					}
 				}
 			}
+			/* before its window goes, not in mpss_restart_cleanup() seconds later: a system going to sleep meanwhile asked
+			 * glink_wants_the_system(), whose read then faulted (2026-12-23) */
+			g_glink.ready = false;
+			__asm__ volatile("dmb ish" ::: "memory");
+			g_glink.descs = NULL;
 			ml_io_unmap((vm_offset_t)part_win, map_sz);
 			if (p9_win) ml_io_unmap((vm_offset_t)p9_win, p9_mapsz);
 			if (g_rmtfs_map) ml_io_unmap((vm_offset_t)g_rmtfs_map, rmtfs_mapsz);
