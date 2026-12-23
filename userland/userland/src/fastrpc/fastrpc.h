@@ -20,6 +20,9 @@ void fastrpc_root(int on);
 /* audio step 6, with fastrpc_root: once the root PD's listener serves, also attach the sensors PD (second half of
  * the buffer); without it only the root PD is served. */
 void fastrpc_sensors(int on);
+int fastrpc_serving(void);
+/* the audio process (`adsprpcd audiopd`), after fastrpc_start: its part of the DMA buffer, and memory given to the DSP */
+void fastrpc_audio(uint32_t offset, uint32_t size, uint64_t heap, uint64_t heap_size);
 /* Allocate the DMA buffer and send the sensors-PD attach; 0 = started. */
 int fastrpc_start(fastrpc_send_fn send);
 /* One received message (smq_invoke_rsp). */

@@ -209,8 +209,10 @@ adsp_ring_self(void)
 	thread_wakeup(&adsp_ring_chan);
 }
 
+/* `rest': the physical address of the arguments from the fourth on, where there are more than four (0: none) */
 static int32_t
-scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+scm_with(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t rest,
+    uint64_t *answer)
 {
 	uint64_t session = 0;
 
@@ -224,7 +226,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		register uint64_t x2 __asm__("x2") = first;
 		register uint64_t x3 __asm__("x3") = second;
 		register uint64_t x4 __asm__("x4") = third;
-		register uint64_t x5 __asm__("x5") = 0;
+		register uint64_t x5 __asm__("x5") = rest;
 		register uint64_t x6 __asm__("x6") = session;
 		register uint64_t x7 __asm__("x7") = 0;
 
@@ -239,6 +241,12 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	}
 	say("adsp: TrustZone %s: keeps saying the call was interrupted\n", what);
 	return -1;
+}
+
+static int32_t
+scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+{
+	return scm_with(what, function, arguments, first, second, third, 0, answer);
 }
 
 static int
@@ -767,7 +775,7 @@ hakios_adsp_ssr_cleanup_mpss(void)
  * we may send into; ours (one, 4096 bytes, reused) is what it sends into.
  */
 static struct {
-	bool remote_open, open_sent, acked, intent_asked;
+	bool remote_open, open_sent, acked, intent_asked, larger_asked;
 	uint16_t id;
 	uint32_t intent_id, intent_size;         /* one of the DSP's intents, 0: none yet */
 	uint32_t received;
@@ -911,7 +919,7 @@ apr_received(const uint8_t *p, uint32_t len)
 #define RPC_SID                 0x1b23
 #define RPC_IOVA                0x80000000ull
 #define RPC_DSP_ADDRESS         (RPC_IOVA | 3ull << 32)
-#define RPC_BUF_SIZE            0x80000u
+#define RPC_BUF_SIZE            0xc0000u        /* the root's, the sensors' and the audio process's session, 256 KiB each */
 #define RPC_MSG_MAX             240
 #define RPC_QUEUE               32
 
@@ -926,6 +934,32 @@ struct hakios_fastrpc_copy {
 #define HAKIOS_FASTRPC_INFO     _IOR('F', 1, struct hakios_fastrpc_info)
 #define HAKIOS_FASTRPC_WRITE    _IOW('F', 2, struct hakios_fastrpc_copy)
 #define HAKIOS_FASTRPC_READ     _IOW('F', 3, struct hakios_fastrpc_copy)
+struct hakios_fastrpc_heap {
+	uint64_t address;               /* physical: the DSP reaches it without the SMMU */
+	uint64_t size;
+};
+#define HAKIOS_FASTRPC_HEAP     _IOR('F', 4, struct hakios_fastrpc_heap)
+
+/*
+ * The DSP's audio process ("audiopd", static) loads what is not in the DSP's firmware as libraries, a call's echo canceller
+ * among them, and wants for that memory of its own and a session with a file server (Android's `adsprpcd audiopd':
+ * FASTRPC_INIT_CREATE_STATIC with 2 MiB). The memory is given away for good: TrustZone takes it from us and gives it to the
+ * two owners of dt qcom,adsp-remoteheap-vmid, and nothing here may touch it again.
+ * boot-arg audiopd: 0 nothing, 1 the memory kept ready, 2 the program told to start the session at once (the default with voice_call=1);
+ * with 1, sysctl kern.hakios.audiopd=2 and a SIGINFO to the program do it later.
+ */
+#define RPC_HEAP_SIZE           0x200000u
+#define RPC_HEAP_ALIGN          0x100000ull
+#define SCM_MP_ASSIGN           SCM_CALL(0xc, 0x16)
+#define SCM_ARGS_ASSIGN         (7u | 1u << 4 | 1u << 8 | 1u << 12)     /* seven: a buffer, a value, a buffer, a value, a buffer, two values */
+#define VMID_HLOS               3u
+#define VMID_LPASS              22u
+#define VMID_ADSP_HEAP          37u
+#define SCM_PERM_RWX            7u
+static uint32_t rpc_audiopd;
+static uint64_t rpc_heap;                       /* physical, below 4 GiB as Android's adsp_mem: the DSP's addresses have 32 bits */
+extern uint64_t hakios_lowdma_take(size_t bytes, uint8_t **virt);       /* MiniIOSurface.cpp: never cached */
+static int rpc_heap_state;                      /* 0 ours, 1 the DSP's, -1 refused */
 
 static struct {
 	bool remote_open, open_sent, opened_by_program;
@@ -949,6 +983,60 @@ rpc_cache(vm_offset_t va, uint32_t len)
 		__asm__ volatile ("dc civac, %0" : : "r" (a) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+rpc_heap_ready(void)
+{
+	uint32_t calls = 0;
+
+	PE_parse_boot_argn("voice_call", &calls, sizeof(calls));
+	rpc_audiopd = calls != 0 ? 2 : 0;
+	PE_parse_boot_argn("audiopd", &rpc_audiopd, sizeof(rpc_audiopd));
+	if (rpc_audiopd != 0 && rpc_heap == 0) {
+		uint8_t *window = NULL;
+		const uint64_t taken = hakios_lowdma_take(RPC_HEAP_SIZE + RPC_HEAP_ALIGN - PAGE_SIZE, &window);
+
+		if (taken == 0) {
+			say("adsp: FastRPC: no %u KiB below 4 GiB for the audio process\n", RPC_HEAP_SIZE >> 10);
+			return;
+		}
+		rpc_heap = (taken + RPC_HEAP_ALIGN - 1) & ~(RPC_HEAP_ALIGN - 1);
+	}
+}
+
+/* The memory taken from us and given to the DSP (Linux's qcom_scm_assign_mem()). Once; true when it is the DSP's. */
+static bool
+rpc_heap_give(void)
+{
+	static const uint32_t owners[2] = { VMID_LPASS, VMID_ADSP_HEAP };
+	vm_offset_t page = 0;
+	uint64_t answer = ~0ull, phys;
+
+	if (rpc_heap_state != 0 || rpc_heap == 0) {
+		return rpc_heap_state > 0;
+	}
+	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	phys = kvtophys(page);
+	/* +0: whose it is; +64: the memory; +128: the new owners {who, rights, context (64 bits), its size, -}; +256: arguments 4 to 7 */
+	*(uint32_t *)page = VMID_HLOS;
+	*(uint64_t *)(page + 64) = rpc_heap;
+	*(uint64_t *)(page + 72) = RPC_HEAP_SIZE;
+	for (unsigned i = 0; i < 2; i++) {
+		*(uint32_t *)(page + 128 + 24 * i) = owners[i];
+		*(uint32_t *)(page + 132 + 24 * i) = SCM_PERM_RWX;
+	}
+	*(uint64_t *)(page + 256) = 4;
+	*(uint64_t *)(page + 264) = phys + 128;
+	*(uint64_t *)(page + 272) = 48;
+	*(uint64_t *)(page + 280) = 0;
+	rpc_cache(page, 512);
+	rpc_heap_state = scm_with("the audio process's memory given away", SCM_64 | SCM_SIP | SCM_MP_ASSIGN, SCM_ARGS_ASSIGN,
+	    phys + 64, 16, phys, phys + 256, &answer) == 0 ? 1 : -1;
+	kmem_free(kernel_map, page, PAGE_SIZE);
+	return rpc_heap_state > 0;
 }
 
 /* A message from the DSP (the driver's thread). */
@@ -1196,7 +1284,18 @@ rpc_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		}
 		info->dsp_address = RPC_DSP_ADDRESS;
 		info->size = RPC_BUF_SIZE;
-		info->state = (rpc.remote_open ? 1u : 0u) | (rpc.open_sent ? 2u : 0u) | intents << 8;
+		info->state = (rpc.remote_open ? 1u : 0u) | (rpc.open_sent ? 2u : 0u) | (rpc_audiopd > 1 && rpc_heap != 0 ? 4u : 0u) |
+		    intents << 8;
+		return 0;
+	}
+	if (cmd == HAKIOS_FASTRPC_HEAP) {
+		struct hakios_fastrpc_heap *heap = (struct hakios_fastrpc_heap *)data;
+
+		if (rpc_audiopd < 2 || !rpc_heap_give()) {
+			return ENXIO;
+		}
+		heap->address = rpc_heap;
+		heap->size = RPC_HEAP_SIZE;
 		return 0;
 	}
 	if (cmd == HAKIOS_FASTRPC_WRITE || cmd == HAKIOS_FASTRPC_READ) {
@@ -1237,6 +1336,7 @@ rpc_make_node(void)
 		return;
 	}
 	made = true;
+	rpc_heap_ready();
 	major = cdevsw_add(-1, &rpc_cdevsw);
 	say("adsp: FastRPC: /dev/hakios-fastrpc %s\n", major >= 0 &&
 	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-fastrpc") != NULL ? "made" : "CANNOT BE MADE");
@@ -1685,7 +1785,8 @@ glink_poll_once(void)
 					ssr.intent_size = pair[0];
 					ssr.intent_id = pair[1];
 				}
-				if (msg.param1 == apr.id && apr.remote_open && pair[0] >= 64 && apr.intent_size == 0) {
+				/* (the first it offers has 128 bytes; a larger one, asked for by apr_post, takes its place) */
+				if (msg.param1 == apr.id && apr.remote_open && pair[0] >= 64 && pair[0] > apr.intent_size && !apr.intent_busy) {
 					apr.intent_size = pair[0];
 					apr.intent_id = pair[1];
 					say("adsp: GLINK: the DSP offers an intent of %u bytes (id %u) on apr_audio_svc\n", pair[0], pair[1]);
@@ -1805,7 +1906,7 @@ glink_poll_once(void)
 			}
 			if (msg.cmd == 6 && msg.param1 == apr.id) {     /* done WITHOUT reuse: that intent is gone, the next offer is taken */
 				apr.intent_size = 0;
-				apr.intent_asked = false;
+				apr.intent_asked = apr.larger_asked = false;
 			}
 			rx_advance(sizeof(msg));
 		} else {
@@ -2137,6 +2238,15 @@ apr_post(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const 
 		sleep_ms(1);
 		glink_poll();
 	}
+	if (apr.intent_size != 0 && !apr.intent_busy && size > apr.intent_size && !apr.larger_asked) {
+		struct glink_msg ask = { .cmd = 7, .param1 = apr.id, .param2 = 256 };
+
+		apr.larger_asked = tx(&ask, sizeof(ask));       /* once: it stays ours, as the first did */
+		for (int waited = 0; size > apr.intent_size && waited < 200; waited++) {
+			sleep_ms(1);
+			glink_poll();
+		}
+	}
 	if (apr.intent_size == 0 || apr.intent_busy || size > apr.intent_size) {
 		say("adsp: APR: no intent of the DSP's free for %u bytes (it offers %u, %s)\n", size, apr.intent_size,
 		    apr.intent_busy ? "still in use" : "not in use");
@@ -2319,11 +2429,11 @@ static volatile bool voice_muted;               /* iOS's mute button, for the ca
 static uint32_t voice_call_on;                  /* boot-arg and sysctl voice_call */
 static int voice_volume = -14, voice_speaker = -1;
 /*
- * What the next call does to the microphone. 0: the maker's (fw/voice-tx.hvt; without the file none). Not the default yet: its
- * canceller is a library that the DSP's audio process loads (smecns_v2_module.so.1), and nothing serves that process its files
- * (Android's "adsprpcd audiopd"), so the path's commit is refused (0x1) and its handle is not given back (0x8).
+ * What the next call does to the microphone. 0: the maker's (fw/voice-tx.hvt), without the file none (0x10F70). The maker's
+ * canceller is a library that the DSP's audio process loads (smecns_v2_module.so.1), so it is only asked for where that process
+ * is served its files (audiopd): without them the path's commit is refused (0x1) and its handle not given back (0x8).
  */
-static uint32_t voice_tx_topology = TOPOLOGY_NONE;
+static uint32_t voice_tx_topology;
 static uint32_t voice_rate = 8000;              /* whose settings the microphone's processing gets: 8000, or 16000 for a wideband call */
 static volatile uint32_t voice_check_wanted;
 static char voice_said[1536];
@@ -2493,7 +2603,8 @@ tuning_register(void)
 static void
 tuning_apply(bool speaker)
 {
-	uint32_t at = tuning.sets_at, taken = 0, refused = 0, first[3] = { 0, 0, 0 };
+	uint32_t at = tuning.sets_at, taken = 0, refused = 0;
+	char which[200] = "";
 	size_t n;
 
 	for (uint32_t i = 0; i < tuning.sets; i++) {
@@ -2524,10 +2635,10 @@ tuning_apply(bool speaker)
 				if (apr_call(APR_SVC_CVP, voice.cvp, VOICE_SET_PARAM_V3, body, (uint16_t)(sizeof(head) + padded)) &&
 				    apr.last_opcode == APR_BASIC_RESULT && apr.last_words[1] == 0) {
 					taken++;
-				} else if (refused++ == 0) {
-					first[0] = module;
-					first[1] = param;
-					first[2] = apr.last_words[1];
+				} else {
+					refused++;
+					n = strlen(which);
+					(void)snprintf(which + n, sizeof(which) - n, " %#x.%#x(%u):%#x", module, param, size, apr.last_words[1]);
 				}
 			}
 			at += (size + 3) & ~3u;
@@ -2538,7 +2649,7 @@ tuning_apply(bool speaker)
 	    "earpiece", voice_rate, taken, refused);
 	if (refused != 0) {
 		n = strlen(voice_said);
-		(void)snprintf(voice_said + n, sizeof(voice_said) - n, " (first %#x.%#x: %#x)", first[0], first[1], first[2]);
+		(void)snprintf(voice_said + n, sizeof(voice_said) - n, " (%s )", which);
 	}
 }
 
@@ -2594,7 +2705,8 @@ voice_path_as(uint32_t tx_topology, uint16_t rx_port, uint16_t tx_port)
 static bool
 voice_path(uint16_t rx_port, uint16_t tx_port)
 {
-	const uint32_t wanted = voice_tx_topology != 0 ? voice_tx_topology : tuning_there() ? tuning.topology : TOPOLOGY_NONE;
+	const uint32_t wanted = voice_tx_topology != 0 ? voice_tx_topology : rpc_heap_state > 0 && tuning_there() ? tuning.topology :
+	    TOPOLOGY_NONE;
 
 	if (voice_path_as(wanted, rx_port, tx_port)) {
 		if (tuning_there() && wanted == tuning.topology) {
@@ -2808,6 +2920,9 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, voice_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &v
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_speaker, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_speaker, 0, "a call on: 0 the earpiece, 1 the loudspeaker, 2 both, -1 what iOS has chosen");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_tx_topology, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_tx_topology, 0,
     "what the next call does to the microphone: 0 as the phone's maker has it, 0x10F70 nothing, 0x10F71 the DSP's own echo canceller");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, audiopd, CTLFLAG_RW | CTLFLAG_LOCKED, &rpc_audiopd, 0,
+    "the DSP's audio process served its files: 1 ready (boot-arg only), 2 wanted (then a SIGINFO to hakios-fastrpc)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, audiopd_memory, CTLFLAG_RD | CTLFLAG_LOCKED, &rpc_heap_state, 0, "its memory: 0 ours, 1 the DSP's, -1 refused");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_rate, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_rate, 0, "whose settings that processing gets: 8000 or 16000 (from the next call)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.calls, 0, "calls (and trials) whose sound was started");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_failures, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.failures, 0, "... and whose sound was not");

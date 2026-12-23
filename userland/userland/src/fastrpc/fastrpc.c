@@ -25,6 +25,7 @@
 #define SC_OUT(sc)		(((sc) >> 8) & 0xff)
 #define SC_HANDLES(sc)		((((sc) >> 4) & 0xf) + ((sc) & 0xf))
 
+#define PD_AUDIO	1	/* FASTRPC_INIT_CREATE_STATIC: fl->pd = 1 */
 #define PD_SENSORS	2	/* downstream FASTRPC_INIT_ATTACH_SENSORS: fl->pd = 2 */
 #define H_PROCESS_GROUP	1
 #define H_REMOTECTL	0
@@ -106,14 +107,23 @@ struct sess {
 	uint32_t n2_in[4], n2_out[4];
 	uint8_t n2_bufs[BUFS_LEN], obuf[OBUF_MAX];
 	uint32_t obuf_len, prev_ctx, calls;
-	int prev_result, n2_retry;
+	int prev_result, n2_retry, last_ret, died_in;
 };
 static struct sess s_root = { .name = "root PD", .pd = 0, .ctxbase = 0, .prev_result = -1 },
-		   s_sns = { .name = "sensors PD", .pd = PD_SENSORS, .ctxbase = 127, .prev_result = -1 };
+		   s_sns = { .name = "sensors PD", .pd = PD_SENSORS, .ctxbase = 127, .prev_result = -1 },
+		   /* HakiOS: the audio process, as `adsprpcd audiopd`: created with memory of its own (fastrpc_audio) */
+		   s_aud = { .name = "audio PD", .pd = PD_AUDIO, .ctxbase = 254, .prev_result = -1 };
+static struct sess *const sessions[3] = { &s_root, &s_sns, &s_aud };
+static uint64_t aud_heap[2];	/* address, size */
+
+static unsigned number(const struct sess *s)
+{
+	return s == &s_aud ? 2 : s == &s_sns;
+}
 
 /* summary */
 static unsigned n_std[40], n_ctl, n_other, n_err, n_files;
-static char files[32][96], missing[32][96];
+static char files[160][96], missing[32][96];
 int fastrpc_verbose;	/* --verbose: a line per request and reply (off: they are the hot path) */
 /* where a call's time goes: from our request to the DSP's reply, and from its reply to our next request */
 static uint64_t last_tx_ms, last_rx_ms, dsp_ms, ours_ms, now_ms, wait_ms;
@@ -402,7 +412,7 @@ static int do_fopen(const char *name, const char *mode, struct rarg *ro)
 	ftab[fd] = f;
 	if (wantw)
 		printf("rpc: persist write: fopen %s \"%s\"\n", path, mode);	/* sensors step 7 */
-	if (n_files < 32)
+	if (n_files < sizeof(files) / sizeof(files[0]))
 		snprintf(files[n_files], sizeof(files[0]), "%s", name);
 	n_files++;
 	p32(ro, 0, (uint32_t)fd + 1);	/* guess: apps_std_FILE = our index + 1 (0 never handed out) */
@@ -887,12 +897,23 @@ static void serve(struct sess *s)
 
 static void sess_attach(struct sess *s)
 {
-	static uint32_t t[2];
-	uint32_t *tp = &t[s == &s_sns];
+	static uint32_t t[3];
+	uint32_t *tp = &t[number(s)];
 	*tp = s->client;
 	s->state = 1;
 	printf("rpc: attaching to the %s (pd %u, client %u, DSP %llx+%x)\n", s->name, s->pd, s->client,
 	       (unsigned long long)s->dsp, s->size);
+	if (s == &s_aud) {	/* {client, name's length, pages}, name, {address, size} */
+		static char name[] = "audiopd";
+		static uint32_t head[3];
+		head[0] = s->client;
+		head[1] = sizeof(name);
+		head[2] = 1;
+		struct rarg c[3] = { { head, sizeof(head) }, { name, sizeof(name) }, { aud_heap, sizeof(aud_heap) } };
+		if (invoke(s, H_PROCESS_GROUP, SC_MAKE(8, 3, 0), c))
+			s->state = 6;
+		return;
+	}
 	struct rarg a[1] = { { tp, 4 } };
 	if (invoke(s, H_PROCESS_GROUP, SC_MAKE(0, 1, 0), a))
 		s->state = 6;
@@ -901,6 +922,10 @@ static void sess_attach(struct sess *s)
 /* One reply for session s: the attach -> remotectl open -> register -> init2 -> next2 loop. */
 static void sess_rx(struct sess *s, int32_t ret)
 {
+	if (ret || s->state != 5) {	/* for the summary: the last answer that says something, and to what */
+		s->last_ret = ret;
+		s->died_in = s->state;
+	}
 	switch (s->state) {
 	case 1: {	/* attach done: remotectl_open("adsp_default_listener") */
 		if (s == &s_root && root_mode) {
@@ -913,8 +938,8 @@ static void sess_rx(struct sess *s, int32_t ret)
 			return;
 		}
 		static char name[] = "adsp_default_listener", dlerr[256];
-		static uint32_t pin[2], pout[2][2];
-		uint32_t *po = pout[s == &s_sns];
+		static uint32_t pin[2], pout[3][2];
+		uint32_t *po = pout[number(s)];
 		pin[0] = sizeof(name);
 		pin[1] = sizeof(dlerr);
 		/* name, pin and dlerr are only read at the invoke (copied into the DMA buffer): sharing them is fine */
@@ -987,8 +1012,10 @@ void fastrpc_rx(const void *p, size_t n)
 	memcpy(&ctx, p, 8);
 	memcpy(&ret, (const uint8_t *)p + 8, 4);
 	/* downstream compares rsp->ctx & ~3 */
-	struct sess *s = s_root.state && (ctx & ~3ull) == (s_root.cur_ctx & ~3ull) ? &s_root :
-			 s_sns.state && (ctx & ~3ull) == (s_sns.cur_ctx & ~3ull) ? &s_sns : NULL;
+	struct sess *s = NULL;
+	for (unsigned i = 0; i < 3 && !s; i++)
+		if (sessions[i]->state && (ctx & ~3ull) == (sessions[i]->cur_ctx & ~3ull))
+			s = sessions[i];
 	if (!s) {
 		printf("rpc: rx for ctx %llx (waiting for %llx / %llx), dropped\n", (unsigned long long)ctx,
 		       (unsigned long long)s_root.cur_ctx, (unsigned long long)s_sns.cur_ctx);
@@ -1013,6 +1040,26 @@ void fastrpc_root(int on)
 void fastrpc_sensors(int on)
 {
 	sns_too = on;
+}
+
+/* The root's and the sensors' processes are both served: the audio's may be next. */
+int fastrpc_serving(void)
+{
+	return s_root.state == 5 && s_sns.state == 5;
+}
+
+/* The audio process created and served: its part of the buffer (after the other two's), its memory. Once. */
+void fastrpc_audio(uint32_t offset, uint32_t size, uint64_t heap, uint64_t heap_size)
+{
+	if (s_aud.state || size > DMA_SIZE)
+		return;
+	s_aud.pa = dma_pa + offset;
+	s_aud.dsp = dsp_base + offset;
+	s_aud.size = size;
+	s_aud.client = tgid + 2;
+	aud_heap[0] = heap;
+	aud_heap[1] = heap_size;
+	sess_attach(&s_aud);
 }
 
 void fastrpc_buffer(uint64_t pa, uint64_t dsp)
@@ -1078,8 +1125,10 @@ void fastrpc_summary(void)
 		if (n_std[i])
 			printf("rpc:   apps_std.%s x%u\n", i < sizeof(std_name) / sizeof(std_name[0]) ? std_name[i] : "?",
 			       n_std[i]);
+	printf("rpc:   audio PD %s (%u calls served), the last answer of note %#x, to %s\n", st[s_aud.state], s_aud.calls,
+	       (unsigned)s_aud.last_ret, st[s_aud.died_in]);
 	printf("rpc:   files opened: %u\n", n_files);
-	for (unsigned i = 0; i < n_files && i < 32; i++)
+	for (unsigned i = 0; i < n_files && i < sizeof(files) / sizeof(files[0]); i++)
 		printf("rpc:     %s\n", files[i]);
 	printf("rpc:   missing (not found or not mapped): %u\n", n_missing);
 	for (unsigned i = 0; i < n_missing && i < 32; i++)

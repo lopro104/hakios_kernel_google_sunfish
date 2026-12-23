@@ -37,6 +37,8 @@ struct hakios_fastrpc_copy {
 #define HAKIOS_FASTRPC_INFO     _IOR('F', 1, struct hakios_fastrpc_info)
 #define HAKIOS_FASTRPC_WRITE    _IOW('F', 2, struct hakios_fastrpc_copy)
 #define HAKIOS_FASTRPC_READ     _IOW('F', 3, struct hakios_fastrpc_copy)
+struct hakios_fastrpc_heap { uint64_t address, size; };
+#define HAKIOS_FASTRPC_HEAP     _IOR('F', 4, struct hakios_fastrpc_heap)
 
 static int fd = -1;
 static uint32_t buf_size;
@@ -62,6 +64,23 @@ static void report(void)
 		close(file);
 	if (out >= 0)
 		close(out);
+}
+
+/* The DSP's audio process too, where the kernel wants it (boot-arg or sysctl audiopd=2): asked once the other two are served, and at a SIGINFO. */
+static void audio(void)
+{
+	struct hakios_fastrpc_info info;
+	struct hakios_fastrpc_heap heap;
+	static int done;
+
+	if (done || ioctl(fd, HAKIOS_FASTRPC_INFO, &info) || !(info.state & 4) || info.size <= FASTRPC_DMA_SIZE)
+		return;
+	done = 1;
+	if (ioctl(fd, HAKIOS_FASTRPC_HEAP, &heap)) {
+		printf("hakios-fastrpc: no memory for the audio process: %s\n", strerror(errno));
+		return;
+	}
+	fastrpc_audio(FASTRPC_DMA_SIZE, info.size - FASTRPC_DMA_SIZE, heap.address, heap.size);
 }
 
 static int copy(unsigned long cmd, uint64_t pa, const void *p, size_t len)
@@ -184,9 +203,16 @@ int main(int argc, char **argv)
 		printf("hakios-fastrpc: the attach could not be sent\n");
 		return 1;
 	}
+	int asked = 0;
 	while (secs == 0 || time(NULL) - start < secs) {
-		if (report_wanted)
+		if (!asked && fastrpc_serving()) {
+			asked = 1;
+			audio();
+		}
+		if (report_wanted) {
+			audio();
 			report();
+		}
 		ssize_t n = read(fd, msg, sizeof(msg));
 
 		if (n > 0)
