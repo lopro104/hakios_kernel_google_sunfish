@@ -2286,7 +2286,13 @@ basic_ok(const char *what, uint8_t service, uint16_t port, uint32_t opcode, cons
 #define VOICE_MODULE_MFC        0x00010912u     /* rate, channels, format converter */
 #define TOPOLOGY_NONE           0x00010F70u
 #define TOPOLOGY_RX_DEFAULT     0x00010F77u
-#define MIC_CHANNELS            2               /* slots 0 and 1: Stereo1's left and right (the two edges of DMIC1) */
+/*
+ * Slot 0, Stereo1's left, alone: what Android has for a single microphone ("handset-mic": TERT_TDM_TX_0 Channels = One), and
+ * all Darwin is given. With slot 1 too, the call's path has two channels in and TOPOLOGY_NONE, which nothing makes one of:
+ * the other side heard nothing (the first call, 12-23). Android has two only with a two-microphone topology (calibrated).
+ */
+#define MIC_CHANNELS            1
+#define CHANNEL_MONO            3               /* PCM_CHANNEL_FC, the place of a single channel */
 #define VOICE_DESTROY           0x0001003Cu
 #define VOICE_SESSION           "11C05000"      /* VoiceMMode1 */
 
@@ -2306,6 +2312,7 @@ static volatile bool voice_wanted;              /* the modem: a call wants sound
 static volatile uint32_t voice_states;          /* its calls' states, a byte each */
 static uint32_t voice_call_on;                  /* boot-arg and sysctl voice_call */
 static int voice_volume = -14, voice_speaker = -1;
+static uint32_t voice_tx_topology = TOPOLOGY_NONE;     /* for trials; 0x10F89 (Qualcomm's echo and noise) wants a calibration */
 static volatile uint32_t voice_check_wanted;
 static char voice_said[1536];
 
@@ -2399,9 +2406,9 @@ voice_path(uint16_t rx_port, uint16_t tx_port)
 		uint32_t rx_topology, profile, mode;
 		uint16_t echo_port;
 		char name[20];
-	} __attribute__((packed)) path = { 2 /* both */, tx_port, TOPOLOGY_NONE, rx_port, TOPOLOGY_RX_DEFAULT,
+	} __attribute__((packed)) path = { 2 /* both */, tx_port, voice_tx_topology, rx_port, TOPOLOGY_RX_DEFAULT,
 	    0x0001135E /* no network's calibration */, 0x00010F7C /* echo reference: from inside */, 0xffff, { 0 } };
-	struct { uint32_t channels, bits; uint8_t map[32]; } channels = { 2, 16, { 1, 2 } };
+	struct { uint32_t channels, bits; uint8_t map[32]; } channels = { 2, 16, { 1, 2 } }, mic_channels = { MIC_CHANNELS, 16, { CHANNEL_MONO } };
 	struct { uint32_t port; uint16_t channels, bits; uint32_t rate; uint8_t map[32]; } format = { rx_port, 2, 16, 48000, { 1, 2 } };
 	const bool v22 = strncmp(voice.version, "2.2", 3) >= 0, v23 = strncmp(voice.version, "2.3", 3) >= 0;
 
@@ -2416,15 +2423,15 @@ voice_path(uint16_t rx_port, uint16_t tx_port)
 		}
 	} else {
 		(void)voice_param("rx channels", VOICE_MODULE_GENERIC, 0x0001328F, &channels, sizeof(channels));
-		channels.channels = MIC_CHANNELS;
-		(void)voice_param("tx channels", VOICE_MODULE_GENERIC, 0x0001328E, &channels, sizeof(channels));
-		channels.channels = 2;
+		(void)voice_param("tx channels", VOICE_MODULE_GENERIC, 0x0001328E, &mic_channels, sizeof(mic_channels));
 		(void)voice_param("echo channels", VOICE_MODULE_GENERIC, 0x00013290, &channels, sizeof(channels));
 	}
 	if (v23) {
 		(void)voice_param("rx format", VOICE_MODULE_GENERIC, 0x00013254, &format, sizeof(format));
 		format.port = tx_port;
 		format.channels = MIC_CHANNELS;
+		format.map[0] = CHANNEL_MONO;
+		format.map[1] = 0;
 		(void)voice_param("tx format", VOICE_MODULE_GENERIC, 0x00013253, &format, sizeof(format));
 		return voice_do("path committed", APR_SVC_CVP, voice.cvp, CVP_TOPOLOGY_COMMIT, NULL, 0, NULL);
 	}
@@ -2586,6 +2593,8 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_call, CTLFLAG_RW | CTLFLAG_LOCKED, &vo
     "1: the DSP carries a call's sound when the modem has one");
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_volume, 0, "a call's loudness in dB, -102 to 0");
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_speaker, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_speaker, 0, "a call on: 0 the earpiece, 1 both speakers, -1 whichever iOS has chosen");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_tx_topology, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_tx_topology, 0,
+    "what the next call does to the microphone: 0x10F70 nothing, 0x10F89 echo and noise (without a calibration)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.calls, 0, "calls (and trials) whose sound was started");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_failures, CTLFLAG_RD | CTLFLAG_LOCKED, &voice.failures, 0, "... and whose sound was not");
 
@@ -2883,18 +2892,18 @@ mic_up(void)
 	uint16_t enable[2] = { AFE_GROUP_TERT_TDM_TX, 1 };
 	uint32_t clock_on[5] = { 1, AFE_CLK_TER_TDM_IBIT, 12288000, 1 /* attribute 1, root 0 */, 1 };
 	struct { uint32_t version, channels, rate, bits; uint16_t format, sync_mode, sync_src, slots, data_out, invert, delay, slot_width;
-		 uint32_t slot_mask; } __attribute__((packed)) tdm = { 1, MIC_CHANNELS, 48000, 16, 0, 0, 1, 8, 0, 0, 1, 32, 0x3 };
+		 uint32_t slot_mask; } __attribute__((packed)) tdm = { 1, MIC_CHANNELS, 48000, 16, 0, 0, 1, 8, 0, 0, 1, 32, 0x1 };
 	struct { uint32_t version; uint16_t channels, bits; uint32_t align; uint16_t offset[8]; } __attribute__((packed)) slots =
-	    { 1, MIC_CHANNELS, 16, 0, { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
+	    { 1, MIC_CHANNELS, 16, 0, { 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
 	struct { uint16_t pool, regions; uint32_t property, low, high, size; } __attribute__((packed)) map =
 	    { 3, 1, 0, (uint32_t)MIC_DSP_ADDRESS, (uint32_t)(MIC_DSP_ADDRESS >> 32), MIC_PERIODS * PERIOD_STRIDE };
 	struct { uint16_t flags, mode, endpoint1, endpoint2; uint32_t topology; uint16_t channels, bits; uint32_t rate; uint8_t channel_map[8]; }
-	__attribute__((packed)) path = { 0, 2 /* capture */, AFE_PORT_TERT_TDM_TX, 0xffff, 0x00010312, MIC_CHANNELS, 16, 48000, { 1, 2 } };
+	__attribute__((packed)) path = { 0, 2 /* capture */, AFE_PORT_TERT_TDM_TX, 0xffff, 0x00010312, MIC_CHANNELS, 16, 48000, { CHANNEL_MONO } };
 	struct { uint32_t flags, endpoint, topology, format; uint16_t bits, reserved; } __attribute__((packed)) open =
 	    { 0, 0 /* the device matrix */, 0x00010C68, 0x00010DA5, 16, 0 };
 	struct { uint32_t matrix, sessions; uint16_t session, paths, path[2]; } __attribute__((packed)) route = { 1, 1, 2, 1, { 0, 0 } };
 	struct { uint32_t param, size, frames_per_buffer, block_size; uint16_t channels, bits; uint32_t rate; uint16_t is_signed, reserved;
-		 uint8_t channel_map[8]; } __attribute__((packed)) encoder = { 0x00010DA3, 28, 0, 20, MIC_CHANNELS, 16, 48000, 1, 0, { 1, 2 } };
+		 uint8_t channel_map[8]; } __attribute__((packed)) encoder = { 0x00010DA3, 28, 0, 20, MIC_CHANNELS, 16, 48000, 1, 0, { CHANNEL_MONO } };
 	uint32_t run[3] = { 0, 0, 0 };
 	struct { uint32_t block; char name[8]; } vote = { 2, "hakmic" };
 	uint16_t start[2] = { AFE_PORT_TERT_TDM_TX, 0 };
@@ -2922,7 +2931,7 @@ mic_up(void)
 	mic.grouped = afe_svc_param("the TDM group: 8 slots of 32 bits at 48 kHz", 0x00010254, 0x0001029E, &group, sizeof(group)) &&
 	    afe_svc_param("the TDM group enabled", 0x00010254, 0x00010256, enable, sizeof(enable));
 	mic.clocked = mic.grouped && afe_svc_param("the TDM bit clock, 12.288 MHz, on", 0x0001028F, 0x00010290, clock_on, sizeof(clock_on));
-	if (mic.clocked && afe_port_param("the port's TDM format: 2 channels, 16 bits, slots 0 and 1", AFE_PORT_TERT_TDM_TX, 0x0001020C,
+	if (mic.clocked && afe_port_param("the port's TDM format: 1 channel, 16 bits, slot 0", AFE_PORT_TERT_TDM_TX, 0x0001020C,
 	    0x0001029D, &tdm, sizeof(tdm)) && afe_port_param("the port's slot mapping", AFE_PORT_TERT_TDM_TX, 0x0001028A, 0x00010297,
 	    &slots, sizeof(slots))) {
 		mic.started = afe_do("the port started", AFE_PORT_TERT_TDM_TX, AFE_PORT_START, start, sizeof(start));
@@ -2958,7 +2967,7 @@ mic_up(void)
 		mic.stream_open = basic_ok("the stream opened for reading", APR_SVC_ASM, MIC_PORT, 0x00010DB4u, &open, sizeof(open));
 	}
 	if (mic.stream_open && basic_ok("the stream routed from the path", APR_SVC_ADM, 0, ADM_ROUTE, &route, sizeof(route)) &&
-	    basic_ok("the encoder: 48 kHz, 16 bits, 2 channels", APR_SVC_ASM, MIC_PORT, 0x00010C10u, &encoder, sizeof(encoder))) {
+	    basic_ok("the encoder: 48 kHz, 16 bits, 1 channel", APR_SVC_ASM, MIC_PORT, 0x00010C10u, &encoder, sizeof(encoder))) {
 		mic.running = basic_ok("the stream run", APR_SVC_ASM, MIC_PORT, ASM_RUN, run, sizeof(run));
 	}
 	apr.read_done = apr.read_errors = 0;
@@ -3058,7 +3067,14 @@ mic_down(void)
 		(void)afe_do("the vote for LPASS's core given back", 0, AFE_HW_DEVOTE, devote, sizeof(devote));
 	}
 	if (mic.running) {
-		say("adsp: mic: the microphone stopped after %u periods (%u with an error)\n", mic.periods, apr.read_errors);
+		uint64_t mean = mic.count != 0 ? mic.sum[0] / mic.count : 0;
+		uint32_t rms = 0;
+
+		while (rms < 32768 && (uint64_t)(rms + 1) * (rms + 1) <= mean) {
+			rms++;
+		}
+		say("adsp: mic: the microphone stopped after %u periods (%u with an error): rms %u, peak %d of 32768\n", mic.periods,
+		    apr.read_errors, rms, mic.peak[0]);
 	}
 	mic.voted = mic.grouped = mic.clocked = mic.started = mic.codec = mic.mapped = mic.path_open = mic.stream_open = false;
 	mic.running = false;
@@ -3090,10 +3106,10 @@ step_mic(uint32_t seconds)
 				}
 				mic.sum[c] = 0;
 			}
-			say("adsp: mic: %u s: %u periods (%u errors): slot 0 rms %u peak %d, slot 1 rms %u peak %d\n", waited / 1000,
-			    mic.periods, apr.read_errors, rms[0], mic.peak[0], rms[1], mic.peak[1]);
+			say("adsp: mic: %u s: %u periods (%u errors): rms %u peak %d\n", waited / 1000, mic.periods, apr.read_errors, rms[0],
+			    mic.peak[0]);
 			mic.count = 0;
-			mic.peak[0] = mic.peak[1] = 0;
+			mic.peak[0] = 0;
 		}
 	}
 	mic_down();
