@@ -1059,3 +1059,66 @@ set_as_root(const char *name, int32_t value)
 		*(volatile int32_t *)oid->arg1 = value;
 	}
 }
+
+/*
+ * ---- the Pixel 4a's own drivers, which the shared ones hand over to on its board: none here, unless a test has the real
+ * file or a stand-in of its own (these are weak). A board of the tests is not that phone, so none of them is to be called.
+ */
+#define NOT_HERE        __attribute__((weak))
+void a618_adreno_quiesce(void);
+NOT_HERE void a618_adreno_quiesce(void) {}
+void a618_gpu_stop(void);
+NOT_HERE void a618_gpu_stop(void) {}
+void a618_adreno_stop(void);
+NOT_HERE void a618_adreno_stop(void) {}
+bool a618_gpu_ready(void);
+NOT_HERE bool a618_gpu_ready(void) { return false; }
+bool a618_gpu_parameter(uint32_t which, uint64_t *value);
+NOT_HERE bool a618_gpu_parameter(uint32_t which __unused, uint64_t *value __unused) { return false; }
+uint64_t a618_gpu_address(uint64_t size);
+NOT_HERE uint64_t a618_gpu_address(uint64_t size __unused) { return 0; }
+void a618_gpu_address_free(uint64_t address, uint64_t size);
+NOT_HERE void a618_gpu_address_free(uint64_t address __unused, uint64_t size __unused) {}
+void a618_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost, uint32_t *refused);
+NOT_HERE void a618_gpu_space(uint64_t *used __unused, uint32_t *live __unused, uint64_t *largest __unused, unsigned *holes __unused,
+    unsigned *most __unused, uint64_t *lost __unused, uint32_t *refused __unused) {}
+bool a618_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+NOT_HERE bool a618_gpu_map(uint64_t address __unused, uint64_t phys __unused, bool read_only __unused) { return false; }
+void a618_gpu_mapped(void);
+NOT_HERE void a618_gpu_mapped(void) {}
+void a618_gpu_unmap(uint64_t address, uint64_t size);
+NOT_HERE void a618_gpu_unmap(uint64_t address __unused, uint64_t size __unused) {}
+void a618_gpu_to_memory(void *start, uint64_t size);
+NOT_HERE void a618_gpu_to_memory(void *start __unused, uint64_t size __unused) {}
+bool a618_gpu_done(uint32_t fence);
+NOT_HERE bool a618_gpu_done(uint32_t fence __unused) { return false; }
+uint32_t a618_gpu_last(void);
+NOT_HERE uint32_t a618_gpu_last(void) { return 0; }
+void a618_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+NOT_HERE void a618_gpu_worked(uint64_t *microseconds __unused, uint32_t *submissions __unused, uint32_t by[7] __unused) {}
+uint32_t a618_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+NOT_HERE uint32_t a618_gpu_submit(const uint64_t *addresses __unused, const uint32_t *words __unused, uint32_t count __unused) { return 0; }
+void a618_gpu_report(const char *why);
+NOT_HERE void a618_gpu_report(const char *why __unused) {}
+bool a618_gpu_recover(void);
+NOT_HERE bool a618_gpu_recover(void) { return false; }
+void a618_adreno_minute(void);
+NOT_HERE void a618_adreno_minute(void) {}
+void a618_adreno_init(void);
+NOT_HERE void a618_adreno_init(void) {}
+void hakios_adsp_sm7150_quiesce(void);
+NOT_HERE void hakios_adsp_sm7150_quiesce(void) {}
+void hakios_camera_sm7150_init(void);
+NOT_HERE void hakios_camera_sm7150_init(void) {}
+void hakios_camera_sm7150_quiesce(void);
+NOT_HERE void hakios_camera_sm7150_quiesce(void) {}
+void hakios_haptic_drv2624_init(uint32_t level_asked);
+NOT_HERE void hakios_haptic_drv2624_init(uint32_t level_asked __unused) {}
+void hakios_haptic_drv2624_quiesce(void);
+NOT_HERE void hakios_haptic_drv2624_quiesce(void) {}
+
+/* the system's sleep (arch/arm64/kernel/psci_smp.c), whose sysctls the battery's driver has */
+int hakios_sleep_say(char *out, size_t size);
+NOT_HERE int hakios_sleep_say(char *out, size_t size) { return snprintf(out, size, "no sleep here"); }
+extern uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag;
+NOT_HERE uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag = 1;

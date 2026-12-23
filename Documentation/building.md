@@ -97,7 +97,7 @@ Requirements:
   flex bison m4 autoconf automake gawk`. GNU awk is needed even where another awk is the default (Debian's
   and Ubuntu's mawk): the syscall table's generator writes an escape that mawk keeps as it is. On
   Ubuntu: `apt-get install build-essential git curl clang lld python3 perl xz-utils flex bison m4 autoconf
-  automake gawk`.
+  automake gawk uuid-dev`.
 - clang 19 or newer for the kernel itself: xnu-12377's headers use `__builtin_clzg` and `__builtin_ctzg`,
   which clang 18 does not have (`kern/bits.h`: "use of undeclared identifier"). Where the system's
   `clang` is older, install a newer one beside it and point `XNU_CLANG_DIR` at it; on Ubuntu 24.04:
@@ -125,7 +125,7 @@ Requirements:
 
   ```sh
   sudo apt-get install build-essential git curl clang lld python3 perl xz-utils flex bison m4 autoconf \
-      automake gawk clang-20 lld-20 llvm-20
+      automake gawk uuid-dev clang-20 lld-20 llvm-20
   XNU_CLANG_DIR=/usr/lib/llvm-20/bin DARWIN_SDK=$PWD/../sdks/iPhoneOS16.5.sdk kernel/build.sh
   ```
 

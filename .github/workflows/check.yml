@@ -12,7 +12,9 @@ name: check
 
 on:
   push:
+    branches: ['**']          # (a tag's checks are run by release.yml)
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -20,8 +22,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    # (the whole job takes three minutes; one that hangs is over in twenty, not in the runner's six hours)
-    timeout-minutes: 20
+    # (one that hangs is over in forty-five minutes, not in the runner's six hours)
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Tools

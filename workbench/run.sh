@@ -229,7 +229,7 @@ fi
 DARWIN_STUBS=$WORK/darwin-headers
 for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreAudioTypes/CoreAudioTypes.h mach/mach_time.h \
 	sys/ioccom.h objc/message.h objc/runtime.h dispatch/dispatch.h sys/sysctl.h CoreMedia/CoreMedia.h CoreVideo/CoreVideo.h \
-	IOSurface/IOSurfaceRef.h; do
+	IOSurface/IOSurfaceRef.h os/log.h malloc/malloc.h; do
 	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
 	: > "$DARWIN_STUBS/$header"
 done

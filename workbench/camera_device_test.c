@@ -767,6 +767,21 @@ static void *test_dlsym(void *handle, const char *name);
 #pragma clang diagnostic ignored "-Wformat"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #include "../components/camera/src/camera_isp.c"
+/* (os/log.h is an empty file here: what the device says goes to the test's own log as well, where it is looked at) */
+#define OS_LOG_DEFAULT          0
+#define os_log(log, ...)        ((void)(log))
+/* no trace asked for, no surface behind a picture; and a handler is always a live block of the heap: what it was before the
+ * device looked (objc's classes are not here, so only the size is asked) */
+#define sysctlbyname(name, old, size, new, newsize)     ((void)(old), (void)(size), -1)
+#define malloc_size(p)                  ((size_t)((p) != NULL))
+typedef struct test_surface *IOSurfaceRef;
+#define CVPixelBufferGetIOSurface(pb)   ((IOSurfaceRef)NULL)
+#define IOSurfaceGetSeed(surface)       ((void)(surface), 0u)
+#define IOSurfaceGetID(surface)         ((void)(surface), 0u)
+void *objc_getClass(const char *name);
+void *objc_getClass(const char *name) { (void)name; return NULL; }
+void *object_getClass(const void *object);
+void *object_getClass(const void *object) { (void)object; return NULL; }
 #include "../components/camera/src/camera_device.c"
 #pragma clang diagnostic pop
 #undef malloc

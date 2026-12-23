@@ -291,6 +291,12 @@ int proc_pid(proc_t p);                 /* (fake_pid, whichever process it is) *
 /* (a request's pages, given a kernel address: here they have one already) */
 static inline int buf_map(buf_t bp, caddr_t *io_addr) { *io_addr = (caddr_t)bp->data; return 0; }
 static inline int buf_unmap(buf_t bp) { (void)bp; return 0; }
+#ifndef VM_PROT_READ
+#define VM_PROT_READ            1
+#define VM_PROT_WRITE           2
+#endif
+static inline int buf_map_range_with_prot(buf_t bp, caddr_t *io_addr, int prot) { (void)prot; *io_addr = (caddr_t)bp->data; return 0; }
+static inline void buf_unmap_range(buf_t bp) { (void)bp; }
 struct bdevsw {
 	int (*d_open)(dev_t dev, int flags, int type, proc_t p);
 	int (*d_close)(dev_t dev, int flags, int type, proc_t p);

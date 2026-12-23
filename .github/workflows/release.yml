@@ -1,0 +1,97 @@
+# A release, made and published by GitHub: push a tag "vVERSION" (scripts/release.sh VERSION --tag makes one), or start
+# this by hand under Actions with a version, which makes the tag. The checks of check.yml come first; a release is
+# published only when they and the build pass. What it holds:
+#   hakios-kernel-VERSION.tar.gz   the sources of the commit (scripts/release.sh)
+#   kernel-sunfish-VERSION.gz      the kernel for the Pixel 4a (its board package from the phone's own repository), built from
+#                                  nothing with LLVM's tools, as Documentation/building.md's "Linux" says
+#   loader-VERSION.efi             the loader, with a placeholder identity: Darwin needs one made from your own IPSW
+#   SHA256SUMS
+# Nothing of Apple's but its open sources, and no firmware: a system image is made on your own machine.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, without the v (0.2.0)'
+        required: true
+      prerelease:
+        description: 'A pre-release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
+  release:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write           # (the release and, started by hand, its tag)
+    env:
+      DEVICE_REPOSITORY: https://github.com/lopro104/hakios_device_google_sunfish
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: hakios
+      - name: The version
+        env:
+          ASKED: ${{ inputs.version }}
+        run: |
+          version=${ASKED:-${GITHUB_REF_NAME#v}}
+          [[ $version =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "::error::not a version: $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: The sources
+        run: hakios/scripts/release.sh "$VERSION" --no-check
+        # (before the board package comes in: the tarball is the commit's)
+      - name: Tools
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 400 apt-get install -y -q build-essential git curl clang lld python3 perl xz-utils flex bison m4 \
+                   autoconf automake gawk uuid-dev clang-20 lld-20 llvm-20; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: The headers of the iPhoneOS SDK (theos')
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks
+          git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+      - name: The Pixel 4a's board package
+        run: hakios/tools/device.py add sunfish --from "$DEVICE_REPOSITORY"
+      - name: The kernel
+        env:
+          XNU_CLANG_DIR: /usr/lib/llvm-20/bin
+          XNU_SRC: ${{ github.workspace }}/xnu
+        run: |
+          DARWIN_SDK=$PWD/sdks/iPhoneOS16.5.sdk hakios/kernel/build.sh
+          gzip -n -9 < xnu/BUILD/obj/mach.development.bcm2837 > "hakios/build/release/kernel-sunfish-$VERSION.gz"
+      - name: The loader
+        run: |
+          hakios/arch/arm64/boot/build.sh
+          cp hakios/arch/arm64/boot/loader.efi "hakios/build/release/loader-$VERSION.efi"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          cd hakios/build/release
+          rm -f SHA256SUMS
+          sha256sum hakios-kernel-* kernel-* loader-* > SHA256SUMS
+          options=(--title "HakiOS for the Pixel 4a, $VERSION" --notes-file NOTES.md --target "$GITHUB_SHA")
+          [ "$PRERELEASE" != true ] || options+=(--prerelease)
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" "${options[@]}" hakios-kernel-* kernel-* loader-* SHA256SUMS

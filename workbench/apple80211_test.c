@@ -100,6 +100,10 @@ printed_has(const char *text)
 #define set apple80211_set
 #define printf driver_printf
 #include "board/apple80211.c"
+
+/* no board of the Pixel 4a's kind, whose modem answers for its radio (board/sm7150_mpss.c) */
+bool hakios_board_has(uint32_t feature __unused) { return false; }
+errno_t hakios_sm7150_apple80211_ioctl(u_long command __unused, void *data __unused) { return ENXIO; }
 #undef get
 #undef set
 #undef printf

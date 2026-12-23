@@ -391,6 +391,18 @@ struct __IOHIDEvent {
 #define TEST_NAME       "backboard_input_test"
 #endif
 
+/* Darwin's: the wait measured from now, not until a time of day */
+UNUSED_STUB int
+pthread_cond_timedwait_relative_np(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *from_now)
+{
+	struct timespec until;
+
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += from_now->tv_sec + (until.tv_nsec + from_now->tv_nsec) / 1000000000;
+	until.tv_nsec = (until.tv_nsec + from_now->tv_nsec) % 1000000000;
+	return pthread_cond_timedwait(cond, mutex, &until);
+}
+
 #define open    test_open
 #define read    test_read
 #define close   test_close
@@ -403,6 +415,21 @@ struct __IOHIDEvent {
 #undef close
 #undef sleep
 #undef usleep
+
+/* the compass's and the proximity sensor's events: no scenario here has either sensor */
+IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef allocator, uint64_t time, double x, double y, double z, uint32_t options);
+IOHIDEventRef
+IOHIDEventCreateCompassEvent(CFAllocatorRef allocator __unused, uint64_t time __unused, double x __unused, double y __unused, double z __unused,
+    uint32_t options __unused)
+{
+	return NULL;
+}
+IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uint64_t time, uint32_t mask, uint32_t options);
+IOHIDEventRef
+IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator __unused, uint64_t time __unused, uint32_t mask __unused, uint32_t options __unused)
+{
+	return NULL;
+}
 
 static int live_events;                 /* made and not yet let go of */
 

@@ -117,6 +117,7 @@ void hakios_spmi_unlock(void) { pthread_mutex_unlock(&bus); }
 #define get torch_get
 #define alarm torch_alarm
 #include "board/board.c"
+#define __builtin_arm_dmb(what)                 ((void)(what), __sync_synchronize())
 #include "board/torch.c"
 #undef get
 #undef alarm
@@ -824,7 +825,7 @@ board_without_the_part(void)
 	boot_args = "torch=3";
 	hakios_torch_init();
 	usleep(200 * 1000);
-	CHECK(logged("lists no \"torch-pm8350c\""), "said in the log: %s", log_text);
+	CHECK(logged("lists neither \"torch-pm8350c\" nor \"torch-pm6150l\""), "said in the log: %s", log_text);
 	CHECK(spmi.transfers == 0 && spmi.elsewhere == 0, "nothing read or written");
 }
 
