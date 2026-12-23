@@ -162,7 +162,7 @@ enum {
 	kAudioDevicePropertyRelatedDevices = 'akin', kAudioDevicePropertyClockDomain = 'clkd',
 	kAudioDevicePropertyDeviceIsAlive = 'livn', kAudioDevicePropertyDeviceIsRunning = 'goin',
 	kAudioDevicePropertyDeviceCanBeDefaultDevice = 'dflt', kAudioDevicePropertyDeviceCanBeDefaultSystemDevice = 'sflt',
-	kAudioDevicePropertyJackIsConnected = 'jack',
+	kAudioJackControlClassID = 'jack',
 	kAudioDevicePropertyLatency = 'ltnc', kAudioDevicePropertyStreams = 'stm#', kAudioObjectPropertyControlList = 'ctrl',
 	kAudioDevicePropertySafetyOffset = 'saft', kAudioDevicePropertyNominalSampleRate = 'nsrt',
 	kAudioDevicePropertyAvailableNominalSampleRates = 'nsr#', kAudioDevicePropertyIsHidden = 'hidn',
@@ -206,7 +206,8 @@ enum {
 	OBJECT_RECEIVER_MUTE,           /* ... its mute control ... */
 	OBJECT_BASEBAND, OBJECT_BASEBAND_OUTPUT, OBJECT_BASEBAND_INPUT, /* ... and the radio's end of a phone call */
 	OBJECT_HEADPHONES_MUTE,         /* the codec output's other mute control: the headphones' */
-	OBJECT_LAST = OBJECT_HEADPHONES_MUTE
+	OBJECT_JACK,                    /* ... and its jack control: whether a plug is in */
+	OBJECT_LAST = OBJECT_JACK
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -306,9 +307,9 @@ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched 
  * A call's voice does not pass here -- the audio DSP carries it between the modem, the microphone and the speakers -- so
  * its output goes nowhere and its input is silent; what the DSP needs to know is which speaker (HAKIOS_AUDIO_SET_RECEIVER).
  *
- * The headphone jack (a phone that has one: HAKIOS_AUDIO_WAIT_JACK answers): the codec's output is then stereo, it has the
- * property 'jack' on its output scope, of which the virtual audio device makes its port "Headphones", and a mute control on
- * element 1, lifted when it routes there. A thread waits for the plug and says the change. The kernel sends what it is given to
+ * The headphone jack (a phone that has one: HAKIOS_AUDIO_WAIT_JACK answers): the codec's output is then stereo, it has a
+ * jack control, from which the HAL answers the device's property 'jack' (it does not ask a plug-in for that one) and of which
+ * the virtual audio device makes its port "Headphones", and a mute control on element 1, lifted when it routes there. A thread waits for the plug and says the change. The kernel sends what it is given to
  * the headphones while they are in. When they are pulled the codec's samples are dropped at once, until Darwin has stopped or
  * moved them: the music is not to come out of the speaker.
  */
@@ -446,7 +447,7 @@ jack_thread(void *arg)
 	uint32_t state = __atomic_load_n(&jack, __ATOMIC_ACQUIRE);
 
 	for (;;) {
-		AudioObjectPropertyAddress changed = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
+		AudioObjectPropertyAddress changed = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
 
 		if (ioctl(fd, HAKIOS_AUDIO_WAIT_JACK, &state) < 0) {
 			if (errno == EINTR) {
@@ -458,7 +459,7 @@ jack_thread(void *arg)
 		}
 		__atomic_store_n(&jack, state, __ATOMIC_RELEASE);
 		say("hakios: audio: the headphone jack: %s\n", state ? "a plug is in" : "empty");
-		host->PropertiesChanged(host, OBJECT_CODEC, 1, &changed);
+		host->PropertiesChanged(host, OBJECT_JACK, 1, &changed);
 	}
 }
 
@@ -651,13 +652,13 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		}
 		return v;
 	}
-	if ((object == OBJECT_RECEIVER_MUTE && device_of(OBJECT_CODEC_OUTPUT) != NULL) || (object == OBJECT_HEADPHONES_MUTE && jack_here)) {
+	if ((object == OBJECT_RECEIVER_MUTE && device_of(OBJECT_CODEC_OUTPUT) != NULL) || ((object == OBJECT_HEADPHONES_MUTE || object == OBJECT_JACK) && jack_here)) {
 		switch (selector) {
 		case kAudioObjectPropertyBaseClass:
 			WORD(kAudioBooleanControlClassID);
 			break;
 		case kAudioObjectPropertyClass:
-			WORD(kAudioMuteControlClassID);
+			WORD(object == OBJECT_JACK ? kAudioJackControlClassID : kAudioMuteControlClassID);
 			break;
 		case kAudioObjectPropertyOwner:
 			WORD(OBJECT_CODEC);
@@ -669,10 +670,11 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioObjectPropertyScopeOutput);
 			break;
 		case kAudioControlPropertyElement:
-			WORD(object == OBJECT_HEADPHONES_MUTE ? 1 : 3); /* (VirtualAudio's Device_Codec_Aspen: 1 the headphones, 3 the receiver, 4 a speaker, 5 the hearing aid coil) */
+			WORD(object == OBJECT_JACK ? 0 : object == OBJECT_HEADPHONES_MUTE ? 1 : 3); /* (VirtualAudio's Device_Codec_Aspen: 1 the headphones, 3 the receiver, 4 a speaker, 5 the hearing aid coil) */
 			break;
 		case kAudioBooleanControlPropertyValue:
-			WORD(object == OBJECT_HEADPHONES_MUTE ? headphones_muted : receiver_muted);
+			WORD(object == OBJECT_JACK ? __atomic_load_n(&jack, __ATOMIC_ACQUIRE) != 0 :
+			    object == OBJECT_HEADPHONES_MUTE ? headphones_muted : receiver_muted);
 			break;
 		}
 		return v;
@@ -773,6 +775,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				LIST(OBJECT_RECEIVER_MUTE);
 				if (jack_here) {
 					LIST(OBJECT_HEADPHONES_MUTE);
+					LIST(OBJECT_JACK);
 				}
 			}
 			v.empty = v.size == 0;
@@ -788,6 +791,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				}
 				if (jack_here) {
 					LIST(OBJECT_HEADPHONES_MUTE);
+					LIST(OBJECT_JACK);
 				}
 			}
 			v.empty = v.size == 0;
@@ -846,11 +850,6 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			}
 			break;
 #endif
-		case kAudioDevicePropertyJackIsConnected:
-			if (d->object == OBJECT_CODEC && jack_here && scope == kAudioObjectPropertyScopeOutput) {
-				WORD(__atomic_load_n(&jack, __ATOMIC_ACQUIRE) != 0);
-			}
-			break;
 		case kAudioDevicePropertyPreferredChannelsForStereo:
 			v.u.words[0] = 1;
 			v.u.words[1] = 2;
@@ -971,7 +970,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
 	} else if (object == OBJECT_RECEIVER_MUTE || object == OBJECT_HEADPHONES_MUTE) {
 		*settable = address->mSelector == kAudioBooleanControlPropertyValue;
-	} else if (object == OBJECT_PLUGIN) {
+	} else if (object == OBJECT_PLUGIN || object == OBJECT_JACK) {
 		*settable = false;
 	} else if (object == d->object) {
 		*settable = address->mSelector == kAudioDevicePropertyNominalSampleRate;

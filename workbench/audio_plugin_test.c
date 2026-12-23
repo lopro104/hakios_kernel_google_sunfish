@@ -481,9 +481,7 @@ scenario_earpiece(void)
 	hz = 4000;
 	CHECK((*d)->SetPropertyData(d, OBJECT_BASEBAND, 0, &rate, 0, NULL, 8, &hz) != 0, "4 kHz taken");
 	{
-		AudioObjectPropertyAddress plug = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
-
-		CHECK(!(*d)->HasProperty(d, OBJECT_CODEC, 0, &plug), "a phone without a jack has one");
+		CHECK(!(*d)->HasProperty(d, OBJECT_JACK, 0, &mute), "a phone without a jack has one");
 	}
 }
 
@@ -499,8 +497,7 @@ scenario_headphones(void)
 	AudioObjectPropertyAddress mute = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
 	AudioObjectPropertyAddress element = { kAudioControlPropertyElement, kAudioObjectPropertyScopeGlobal, 0 };
 	AudioObjectPropertyAddress owned = { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 };
-	AudioObjectPropertyAddress plug = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeOutput, 0 };
-	AudioObjectPropertyAddress plug_in = { kAudioDevicePropertyJackIsConnected, kAudioObjectPropertyScopeInput, 0 };
+	AudioObjectPropertyAddress class = { kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, 0 };
 	static int16_t stereo[1200];
 	UInt32 objects[16], size = 0, word = 0;
 
@@ -510,10 +507,11 @@ scenario_headphones(void)
 		stereo[2 * i] = 1000;
 		stereo[2 * i + 1] = 3000;
 	}
-	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &plug, 0, NULL, 4, &size, &word) == 0 && word == 1, "the plug is in: %u", word);
-	CHECK(!(*d)->HasProperty(d, OBJECT_CODEC, 0, &plug_in) && !(*d)->HasProperty(d, OBJECT_SPEAKER, 0, &plug), "a jack elsewhere");
-	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &owned, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 20 &&
-	    objects[4] == OBJECT_HEADPHONES_MUTE, "the codec's objects: %u bytes", size);
+	CHECK((*d)->GetPropertyData(d, OBJECT_JACK, 0, &class, 0, NULL, 4, &size, &word) == 0 && word == kAudioJackControlClassID, "a jack");
+	CHECK((*d)->GetPropertyData(d, OBJECT_JACK, 0, &mute, 0, NULL, 4, &size, &word) == 0 && word == 1, "the plug is in: %u", word);
+	CHECK((*d)->SetPropertyData(d, OBJECT_JACK, 0, &mute, 0, NULL, 4, &word) != 0, "the plug can be set");
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &owned, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 24 &&
+	    objects[4] == OBJECT_HEADPHONES_MUTE && objects[5] == OBJECT_JACK, "the codec's objects: %u bytes", size);
 	CHECK((*d)->GetPropertyData(d, OBJECT_HEADPHONES_MUTE, 0, &element, 0, NULL, 4, &size, &word) == 0 && word == 1, "element %u", word);
 	CHECK(format_of(OBJECT_CODEC_OUTPUT).mChannelsPerFrame == 2, "stereo");
 	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, stereo);
