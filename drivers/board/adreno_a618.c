@@ -122,7 +122,13 @@ static uint32_t newest_step;            /* the highest one asked for: the one no
 static char last_write[96] = "nothing written";
 static bool quiet;                      /* repeated accesses that are known to work: say nothing */
 static bool again;                      /* the steps run again after a rest (a618_gpu_rest): their memory is there; say nothing */
-#define hakios_say(...)                 do { if (!again) { (hakios_say)(__VA_ARGS__); } } while (0)
+static void said_before(const char *format, ...) __printflike(1, 2);
+static void
+said_before(__unused const char *format, ...)
+{
+}
+/* (what a line asks for is asked for all the same: some lines have the call itself in their arguments) */
+#define hakios_say(...)                 (again ? said_before(__VA_ARGS__) : (hakios_say)(__VA_ARGS__))
 
 static void
 sleep_us(uint32_t us)
@@ -2593,6 +2599,9 @@ step_zap_load(void)
 		hakios_say("adreno: %u: no zap shader (adreno_zap=0): the 3D core stays as it starts\n", step);
 		return true;
 	}
+	if (again && zap_is_loaded) {
+		return true;            /* TrustZone has kept it: nothing to load, no votes for the crypto engine's path */
+	}
 	if (!zap_load()) {
 		hakios_say("adreno: %u: NO ZAP SHADER; going on without one, as ios-surya's A618 runs commands without one\n", step);
 	}
@@ -2987,7 +2996,7 @@ gpu_core_stop(void)
 			get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 		}
 	}
-	if (zap_is_loaded) {
+	if (zap_is_loaded && !again) {  /* (through a rest it stays loaded: the vendor's driver loads it once too) */
 		hakios_say("adreno: the zap shader: %s\n", zap_unload() ? "TrustZone has given it up" :
 		    "TrustZone does not give it up; the next start will find it there");
 		zap_is_loaded = false;
