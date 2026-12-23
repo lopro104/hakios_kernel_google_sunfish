@@ -121,6 +121,8 @@ static uint32_t step;                   /* the one being performed */
 static uint32_t newest_step;            /* the highest one asked for: the one not yet seen to work */
 static char last_write[96] = "nothing written";
 static bool quiet;                      /* repeated accesses that are known to work: say nothing */
+static bool again;                      /* the steps run again after a rest (a618_gpu_rest): their memory is there; say nothing */
+#define hakios_say(...)                 do { if (!again) { (hakios_say)(__VA_ARGS__); } } while (0)
 
 static void
 sleep_us(uint32_t us)
@@ -202,7 +204,7 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	need(b);
-	if (quiet) {
+	if (quiet || again) {
 		return rd(b->base + offset);
 	}
 	if (step == newest_step) {
@@ -233,7 +235,7 @@ static void
 put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 {
 	need(b);
-	if (!quiet) {
+	if (!quiet && !again) {
 		hakios_say("adreno: %u: about to write %s %s at %#x: %#x\n", step, b->name, name, b->phys + offset, value);
 		snprintf(last_write, sizeof(last_write), "step %u wrote %#x to %s %s at %#x", step, value, b->name, name,
 		    b->phys + offset);
@@ -854,6 +856,9 @@ cx_ready(void)
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
 	}
+	if (again) {
+		return true;            /* (14 ms a measurement, and it ran like this before) */
+	}
 	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
 	if (ahb_hz == MEASURE_FAILED || ahb_hz < 1000000) {
 		hakios_say("adreno: %u: the GPU block's register bus clock measures %u: not touching the block\n", step, ahb_hz);
@@ -1298,6 +1303,9 @@ struct gpu_block {
 static bool
 block_new(struct gpu_space *space, struct gpu_block *block, uint64_t address, uint32_t size, uint64_t attributes)
 {
+	if (block->memory != 0) {
+		return again;           /* kept through the rest, and so are the tables that name it */
+	}
 	block->address = address;
 	block->size = (size + 4095) & ~4095u;
 	if (kmem_alloc_contig(kernel_map, &block->memory, round_page(block->size), 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
@@ -1553,7 +1561,7 @@ static uint64_t zap_mdt_size;
 static bool
 zap_header(uint64_t *phys)
 {
-	vm_offset_t page = 0;
+	static vm_offset_t page;
 	uint32_t segments;
 
 	if (zap_mdt == NULL && (zap_mdt = fw_file(FW_ZAP ".mdt", &zap_mdt_size)) == NULL) {
@@ -1577,7 +1585,8 @@ zap_header(uint64_t *phys)
 		hakios_say("adreno: %u: the zap shader's header at %#llx, below 4 GiB (adreno_zap_meta)\n", step, zap_meta);
 		return true;
 	}
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (page == 0 &&
+	    kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return false;
 	}
 	memcpy((void *)page, zap_mdt, zap_mdt_size);
@@ -1812,17 +1821,13 @@ struct hfi_table {
 
 static volatile struct hfi_table *hfi;  /* the uncached view */
 
+/* The programs of the GMU's RPMh channel and of its part of the always-on sequencer: written once a run. */
 static bool
-step_gmu_start(void)
+rsc_programs(void)
 {
 	static const uint32_t rsc_program[5] = { 0xa7a506a0, 0xa1e6a6e7, 0xa2e081e1, 0xe9a982e2, 0x0020e8a8 };
 	static const uint32_t pdc_program[5] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
-	static const uint8_t queue_id[HFI_QUEUES] = { 0, 4, 5 };        /* the legacy firmware's numbers */
-	uint32_t result = 0;
 
-	if (!cx_ready() || !gmu_space_is_on) {
-		return false;
-	}
 	announce("give the GMU's RPMh channel its sleep and wake program (rscc, 0x508d000)");
 	rscc_show();
 	put(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0, 1u << 24);
@@ -1856,11 +1861,53 @@ step_gmu_start(void)
 	put(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR, 0);
 	put(&pdc, "gpu_enable_pdc", PDC_GPU_ENABLE_PDC, 0x80000001);
 	get(&pdc, "gpu_enable_pdc", PDC_GPU_ENABLE_PDC);
+	return true;
+}
+
+/*
+ * The channel awake again after gpu_core_stop() has put it to sleep; its programs are still there. msm-4.14
+ * a6xx_rpmh_power_on_gpu, which it does after every sleep and never before the first start.
+ */
+static bool
+rsc_wake(void)
+{
+	put(&gmu, "general_7", GMU_GENERAL_7, 1);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1u << 1);
+	settle();
+	if (!wait_for(&gmu, GMU_RSCC_CONTROL_ACK, 1u << 1, 1u << 1, 100) || !wait_for(&rscc, RSCC_SEQ_BUSY_DRV0, 0xffffffff, 0, 100)) {
+		(hakios_say)("adreno: the GMU's RPMh channel does not wake: answer %#x, busy %#x, status %#x, program %#x\n",
+		    rd(gmu.base + GMU_RSCC_CONTROL_ACK), rd(rscc.base + RSCC_SEQ_BUSY_DRV0), rd(rscc.base + RSCC_RSC_STATUS0_DRV0),
+		    rd(rscc.base + RSCC_SEQ_MEM_0_DRV0));
+		return false;
+	}
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+	put(&gmu, "power_counter_enable", GMU_POWER_COUNTER_ENABLE, 1);
+	return true;
+}
+
+static bool
+step_gmu_start(void)
+{
+	static const uint8_t queue_id[HFI_QUEUES] = { 0, 4, 5 };        /* the legacy firmware's numbers */
+	uint32_t result = 0;
+
+	if (!cx_ready() || !gmu_space_is_on) {
+		return false;
+	}
+	if (again) {
+		if (!rsc_wake()) {
+			return false;
+		}
+	} else if (!rsc_programs()) {
+		return false;
+	}
 	rsc_awake = true;
 
-	hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
-	if (hfi == NULL) {
+	if (hfi == NULL && (hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi)) == NULL) {
 		return false;
+	}
+	for (uint32_t i = 0; i < GMU_HFI_SIZE / 4; i++) {
+		((volatile uint32_t *)hfi)[i] = 0;      /* (after a rest the last run's messages are in it) */
 	}
 	hfi->version = 0;
 	hfi->words = sizeof(struct hfi_table) / 4;
@@ -2556,7 +2603,7 @@ static bool
 zap_load(void)
 {
 	struct elf32_phdr segment;
-	volatile uint8_t *memory;
+	static volatile uint8_t *memory;
 	uint64_t header = 0, answer = ~0ull, low = ~0ull, high = 0;
 	uint32_t segments;
 
@@ -2608,7 +2655,9 @@ zap_load(void)
 		hakios_say("adreno: %u: TrustZone does not take the place (%#llx)\n", step, answer);
 		return false;
 	}
-	memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
+	if (memory == NULL) {
+		memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
+	}
 	for (uint32_t i = 0; i < ZAP_MEMORY_SIZE; i++) {
 		memory[i] = 0;
 	}
@@ -3485,6 +3534,74 @@ a618_gpu_stop(void)
 		    a618_gpu_done(gpu_fence) ? "it had finished what it was given" : "STILL AT WORK", 100 * waited);
 		gpu_block_stop();
 	}
+}
+
+/*
+ * The GPU at rest while the system sleeps (drivers/iokit/BoardGPU.cpp calls both with its lock held): given back as at the end
+ * of a run, less its memory -- the tables with every client's buffers, the ring, the fence's word stay --, and started again
+ * by the same steps, which then find that memory there (`again`). Measured asleep on the Pixel 4a: 51-56 mA without it.
+ * Not run again: the steps that only look (1, 2, 6 to 9, 11), the memory's test (10) and the signature's (12).
+ */
+bool a618_gpu_rest(void);
+bool a618_gpu_wake(void);
+
+bool
+a618_gpu_rest(void)
+{
+	if (!gpu_kept) {
+		return false;
+	}
+	for (int i = 0; !a618_gpu_done(gpu_fence); i++) {
+		if (i == 1000) {
+			return false;           /* (at work, for 100 ms and more: it stays) */
+		}
+		delay(100);
+	}
+	gpu_kept = false;                       /* (the speed's two askers look at it: as in a618_gpu_stop) */
+	for (int i = 0; i < 2000 && __atomic_load_n(&th_gpu_busy, __ATOMIC_SEQ_CST); i++) {
+		delay(100);
+	}
+	again = true;
+	gpu_block_stop();
+	again = false;
+	return true;
+}
+
+bool
+a618_gpu_wake(void)
+{
+	static const uint8_t todo[] = { 3, 4, 5, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
+	static uint32_t wakes;
+	uint64_t began = mach_absolute_time(), ns;
+	uint32_t failed = 0;
+
+	again = true;
+	gpu_speed = gpu_full;
+	ring_at = ring_sent = 0;
+	for (unsigned i = 0; i < sizeof(todo) && failed == 0; i++) {
+		step = todo[i];
+		if (!steps[step - 1]()) {
+			failed = step;
+		}
+	}
+	step = 0;
+	again = false;
+	quiet = true;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	if (failed != 0) {
+		hakios_say("adreno: THE GPU DOES NOT COME BACK FROM ITS REST: step %u failed after %llu us; last: %s\n", failed, ns / 1000,
+		    last_write);
+		gpu_block_stop();
+		return false;
+	}
+	gpu_kept = true;
+	if (th_gpu_call != NULL) {
+		thread_call_enter(th_gpu_call);
+	}
+	if (wakes++ == 0) {
+		hakios_say("adreno: the GPU is back from its rest after %llu us (said once)\n", ns / 1000);
+	}
+	return true;
 }
 
 void

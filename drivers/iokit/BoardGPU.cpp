@@ -38,6 +38,8 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
@@ -73,6 +75,8 @@ void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
+bool hakios_gpu_rest(void);              /* false: this GPU does not, or it is at work */
+bool hakios_gpu_wake(void);
 
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
@@ -251,6 +255,83 @@ gpuRefusalSaid(void)
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
+
+/*
+ * Boot-arg and sysctl gpu_rest=1 (0, the default: as before): the GPU given back while the system sleeps, its clients' memory
+ * kept, and started again by the first who takes the lock once the system is awake -- at the latest the window server, so a
+ * wake with the screen dark leaves it at rest. Until then whoever wants the GPU waits.
+ */
+extern "C" uint32_t hakios_gpu_rest_wanted;
+uint32_t hakios_gpu_rest_wanted;
+static bool gGPUResting;                        /* (under gGPULock, both) */
+static bool gGPUAsleep;                         /* the system is on its way down, or down */
+
+static void
+gpuLock(void)
+{
+	IOLockLock(gGPULock);
+	while (gGPUResting) {
+		if (gGPUAsleep) {
+			IOLockSleep(gGPULock, &gGPUAsleep, THREAD_UNINT);
+			continue;
+		}
+		gGPUResting = false;
+		(void)hakios_gpu_wake();                /* (if not: the clients get errors, as after a stop) */
+	}
+}
+
+/* Is there a GPU to work with: also one at rest (asked without the lock). */
+static bool
+gpuThere(void)
+{
+	return gGPUResting || hakios_gpu_ready();
+}
+
+static void
+gpuSleep(bool asleep)
+{
+	if (gGPULock == NULL) {
+		return;
+	}
+	IOLockLock(gGPULock);
+	gGPUAsleep = asleep;
+	if (asleep && hakios_gpu_rest_wanted && !gGPUResting) {
+		gGPUResting = hakios_gpu_rest();
+	}
+	if (!asleep) {
+		IOLockWakeup(gGPULock, &gGPUAsleep, false);
+	}
+	IOLockUnlock(gGPULock);
+}
+
+/* The power manager's notice to drivers, as in BoardWLAN.cpp. */
+static IOReturn
+gpuPower(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+	if (type == kIOMessageSystemWillSleep) {
+		gpuSleep(true);
+	} else if (type == kIOMessageSystemWillPowerOn || type == kIOMessageSystemHasPoweredOn) {
+		gpuSleep(false);
+	}
+	return kIOReturnSuccess;
+}
+
+/* sysctl kern.hakios.gpu_rest=2: a rest and a start at once, to test the way there and back. 0: done; -1: it is at work or gone */
+extern "C" int
+hakios_gpu_rest_test(void)
+{
+	int result = -1;
+
+	if (gGPULock == NULL) {
+		return -1;
+	}
+	gpuLock();
+	if (hakios_gpu_rest()) {
+		result = hakios_gpu_wake() ? 0 : -2;
+	}
+	IOLockUnlock(gGPULock);
+	return result;
+}
 static bool gGPUReported;
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 /*
@@ -296,7 +377,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		}
 		IOLockUnlock(gGPULock);
 		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
-		IOLockLock(gGPULock);
+		gpuLock();
 	}
 	/*
 	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
@@ -343,7 +424,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	bool done = true;
 
 	if (fence != 0 && gGPULock != NULL) {
-		IOLockLock(gGPULock);
+		gpuLock();
 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
 		IOLockUnlock(gGPULock);
 	}
@@ -449,6 +530,10 @@ HakiosGPUStart(void)
 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
 	gGPULock = IOLockAlloc();
+	(void)PE_parse_boot_argn("gpu_rest", &hakios_gpu_rest_wanted, sizeof(hakios_gpu_rest_wanted));
+	if (registerPrioritySleepWakeInterest(gpuPower, NULL) == NULL) {
+		IOLog("HakiosGPU: no notice of the system's sleep: the GPU stays on\n");
+	}
 	gpu = OSTypeAlloc(HakiosGPU);
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
 		OSSafeReleaseNULL(gpu);
@@ -466,8 +551,9 @@ HakiosGPUStart(void)
 void
 HakiosGPUStop(void)
 {
-	IOLockLock(gGPULock);
+	IOLockLock(gGPULock);           /* (at rest: it is given back already, and hakios_gpu_stop() finds nothing kept) */
 	hakios_gpu_stop();
+	gGPUResting = false;
 	IOLockUnlock(gGPULock);
 }
 
@@ -722,7 +808,7 @@ hakios_gpu_trim_all(void)
 		return 0;
 	}
 	IOLockLock(gGPULock);
-	for (unsigned i = 0; i < GPU_CLIENTS; i++) {
+	for (unsigned i = 0; i < GPU_CLIENTS && !gGPUResting; i++) {    /* (not worth waking it: next time) */
 		if (gGPUClients[i] != NULL) {
 			freed += gGPUClients[i]->trimKept(now, 0);
 		}
@@ -745,7 +831,7 @@ gpuTrim(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unus
 
 		nanoseconds_to_absolutetime((uint64_t) seconds * NSEC_PER_SEC, &age);
 		IOLockLock(gGPULock);
-		for (unsigned i = 0; i < GPU_CLIENTS; i++) {
+		for (unsigned i = 0; i < GPU_CLIENTS && !gGPUResting; i++) {
 			if (gGPUClients[i] != NULL) {
 				freed += gGPUClients[i]->trimKept(now, age);
 			}
@@ -772,7 +858,7 @@ hakios_gpu_memory_report(char * out, size_t room)
 	if (gGPULock == NULL || room == 0) {
 		return 0;
 	}
-	IOLockLock(gGPULock);
+	gpuLock();
 	for (unsigned i = 0; i < GPU_CLIENTS; i++) {
 		HakiosGPUUserClient * c = gGPUClients[i];
 		uint64_t own, surfaces, kept;
@@ -874,7 +960,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 bool
 HakiosGPUUserClient::start(IOService * provider)
 {
-	if (!hakios_gpu_ready() || !IOUserClient::start(provider)) {
+	if (!gpuThere() || !IOUserClient::start(provider)) {
 		return false;
 	}
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
@@ -886,7 +972,7 @@ HakiosGPUUserClient::start(IOService * provider)
 	if (fBuffers != NULL) {
 		bool first = false;
 
-		IOLockLock(gGPULock);
+		gpuLock();
 		for (unsigned i = 0; i < GPU_CLIENTS; i++) {
 			if (gGPUClients[i] == NULL) {
 				gGPUClients[i] = this;
@@ -1059,7 +1145,7 @@ IOReturn
 HakiosGPUUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
-		IOLockLock(gGPULock);
+		gpuLock();
 		for (unsigned i = 0; i < GPU_CLIENTS; i++) {
 			if (gGPUClients[i] == this) {
 				gGPUClients[i] = NULL;
@@ -1102,7 +1188,7 @@ HakiosGPUUserClient::free(void)
 		 * the table is empty after clientClose() otherwise, as nothing is put into it once it has closed.)
 		 */
 		if (gGPULock != NULL) {
-			IOLockLock(gGPULock);
+			gpuLock();
 			fClosed = true;
 			giveBack();
 			IOLockUnlock(gGPULock);
@@ -1288,7 +1374,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		return kIOReturnBadArgument;
 	}
 	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
-	IOLockLock(gGPULock);
+	gpuLock();
 	if (fClosed) {
 		IOLockUnlock(gGPULock);
 		return kIOReturnNotOpen;                /* (nothing is put in the table once the client has closed: newBuffer) */
@@ -1376,7 +1462,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		    fBufferBytes >> 20);
 		return kIOReturnNoMemory;
 	}
-	IOLockLock(gGPULock);
+	gpuLock();
 	b = newBuffer(memory, 0, size, request->flags, &request->handle);
 	if (b != NULL) {
 		b->memory = memory;
@@ -1423,7 +1509,7 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 		memory->release();
 		return kIOReturnVMError;
 	}
-	IOLockLock(gGPULock);
+	gpuLock();
 	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle);
 	if (b != NULL) {
 		b->memory = memory;
@@ -1508,7 +1594,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return kIOReturnSuccess;
 	}
 
-	IOLockLock(gGPULock);
+	gpuLock();
 	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
 			b = &fBuffers[i];
@@ -1576,7 +1662,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		return kIOReturnSuccess;
 	}
 
-	IOLockLock(gGPULock);
+	gpuLock();
 	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
 			b = &fBuffers[i];
@@ -1700,7 +1786,7 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		}
 		return kIOReturnVMError;
 	}
-	IOLockLock(gGPULock);
+	gpuLock();
 	b = newBuffer(memory, 0, request->size, request->flags, &request->handle);
 	if (b != NULL) {
 		b->memory = memory;             /* (its pages unwired as it goes: IOGeneralMemoryDescriptor::free) */
@@ -1731,7 +1817,7 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	struct gpu_buffer * b;
 	IOReturn ret = kIOReturnSuccess;
 
-	IOLockLock(gGPULock);
+	gpuLock();
 	b = buffer(request->handle);
 	if (b == NULL) {
 		ret = kIOReturnBadArgument;
@@ -1797,7 +1883,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		ret = kIOReturnVMError;
 		goto out;
 	}
-	IOLockLock(gGPULock);
+	gpuLock();
 	/*
 	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
@@ -1821,7 +1907,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		IOLockUnlock(gGPULock);
 		delay_for_interval(100, NSEC_PER_USEC);
-		IOLockLock(gGPULock);
+		gpuLock();
 	}
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
 		uint64_t waited = mach_absolute_time();
@@ -2135,7 +2221,7 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	struct gpu_buffer * b;
 	IOReturn ret = kIOReturnBadArgument;
 
-	IOLockLock(gGPULock);
+	gpuLock();
 	b = fClosed ? NULL : buffer(type);
 	if (b != NULL) {
 		b->memory->retain();
@@ -2182,7 +2268,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		 * the client closed is refused under the lock, where a buffer would go into the table: newBuffer, gemNew) */
 		return kIOReturnNotOpen;
 	}
-	if (!hakios_gpu_ready() && selector != kHakiosShow) {
+	if (!gpuThere() && selector != kHakiosShow) {
 		return kIOReturnNotReady;                       /* given back: the run is ending */
 	}
 	bzero(&r, sizeof(r));
@@ -2208,7 +2294,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		 * 40-55 ms frames too. A surface's last submission may be another program's: the later of the two.)
 		 */
 		waitBegan = mach_absolute_time();
-		IOLockLock(gGPULock);
+		gpuLock();
 		patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
 		{
 			struct gpu_buffer * b = buffer(r.cpuPrep.handle);
@@ -2234,7 +2320,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		break;
 	case kMsmWaitFence:
 		waitBegan = mach_absolute_time();
-		IOLockLock(gGPULock);
+		gpuLock();
 		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client */
 		if ((int32_t)(r.waitFence.fence - hakios_gpu_last()) > 0) {
 			IOLockUnlock(gGPULock);
@@ -2257,7 +2343,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		 * is kept and counted (kern.hakios.gpu_memory's "volatile"). Nothing is purged yet -- a purge must first take
 		 * the pages out of the GPU's tables, after its last submission -- so the contents are always retained.
 		 */
-		IOLockLock(gGPULock);
+		gpuLock();
 		if ((b = buffer(r.madvise.handle)) == NULL || r.madvise.madv > MSM_MADV_DONTNEED) {
 			ret = kIOReturnBadArgument;
 		} else {
@@ -2275,7 +2361,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		}
 		break;
 	case kDrmGemClose:
-		IOLockLock(gGPULock);
+		gpuLock();
 		b = buffer(r.close.handle);
 		if (b == NULL) {
 			ret = kIOReturnBadArgument;
@@ -2295,7 +2381,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		 * bytes gets as many as it asked for, and the rest of the numbers are lost with
 		 * the reset, which is the one way to misuse this request.
 		 */
-		IOLockLock(gGPULock);
+		gpuLock();
 		hakios_gpu_worked(&r.worked.microseconds, &r.worked.submissions, r.worked.by);
 		IOLockUnlock(gGPULock);
 		break;

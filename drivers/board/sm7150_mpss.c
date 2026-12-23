@@ -3998,6 +3998,34 @@ hakios_sm7150_aop_send(const char *msg)
 	return aop_send(msg);
 }
 
+/*
+ * kern.hakios.qdss: the debug blocks' clock ("qdss"), which this file asks for before the modem starts because the Wi-Fi's
+ * firmware wants it, and never gives back. A clock asked for keeps the crystal running: 0 gives it back, 1 asks again (a test
+ * of what keeps the chip up in sleep; root).
+ */
+static int
+sysctl_qdss SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	static int qdss = 1;
+	int value = qdss, changed = 0, error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	if (!aop_send(value ? "{class: clock, res: qdss, val: 1}" : "{class: clock, res: qdss, val: 0}")) {
+		return EIO;
+	}
+	qdss = value;
+	return 0;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, qdss, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_qdss, "I",
+    "the debug blocks' clock asked for (a test)");
+
 /* map the 2 MiB around a faulting address to a host buffer, to see what the firmware writes there */
 static void
 wp_sink_map(uint64_t far)

@@ -136,6 +136,8 @@ void a618_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[
 uint32_t a618_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 void a618_gpu_report(const char *why);
 bool a618_gpu_recover(void);
+bool a618_gpu_rest(void);
+bool a618_gpu_wake(void);
 void a618_adreno_minute(void);
 void a618_adreno_init(void);
 
@@ -3439,6 +3441,18 @@ static void gpu_block_stop(void);
  * next kernel's step 4 takes it down (stale_stop()). Boot-arg adreno_dirty=1 makes every ending
  * a panic's in this respect, to see that work.
  */
+bool
+hakios_gpu_rest(void)
+{
+	return gpu_is_a618() && a618_gpu_rest();
+}
+
+bool
+hakios_gpu_wake(void)
+{
+	return gpu_is_a618() && a618_gpu_wake();
+}
+
 void
 hakios_gpu_stop(void)
 {
@@ -3779,6 +3793,28 @@ sysctl_gpu_memory SYSCTL_HANDLER_ARGS
 	kfree_data(text, room);
 	return error;
 }
+extern uint32_t hakios_gpu_rest_wanted;          /* BoardGPU.cpp */
+extern int hakios_gpu_rest_test(void);
+static int
+sysctl_gpu_rest SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	int value = (int)hakios_gpu_rest_wanted, changed = 0, error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value == 2) {
+		return hakios_gpu_rest_test() == 0 ? 0 : EIO;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	hakios_gpu_rest_wanted = (uint32_t)value;
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_rest, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_rest, "I",
+    "1: the GPU given back while the system sleeps (A618); 2: once, now, as a test");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_memory, "A",
     "what each program of the GPU holds: its own buffers, the surfaces it draws into, what it keeps; and the surfaces");
 
