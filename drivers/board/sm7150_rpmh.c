@@ -239,6 +239,7 @@ rh_free(unsigned t)
 static int
 rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers, unsigned n, const char *what)
 {
+	const bool loud = answers == NULL;      /* (reads come forty at a time: only their failures are said) */
 	int chosen = -1;
 
 	if (n == 0 || n > rh_ncpt || n > 3) {
@@ -247,9 +248,11 @@ rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers
 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
 		uint32_t b = t * RH_TCS_STRIDE;
 		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
-		printf("rpmh: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
-		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
-		    enabled, rh_read(rh_tcs, b + RH_WAIT));
+		if (loud) {
+			printf("rpmh: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
+			    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
+			    enabled, rh_read(rh_tcs, b + RH_WAIT));
+		}
 		if (enabled & ~((1u << rh_ncpt) - 1u)) {
 			return EIO;
 		}
@@ -291,10 +294,14 @@ rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers
 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
 	rh_poisoned = true;
 	uint32_t mask = (1u << n) - 1u;
-	printf("rpmh: TCS%u ACTIVE %s: %u commands, irq-enable=%#x\n", t, what, n, irq_en);
+	if (loud) {
+		printf("rpmh: TCS%u ACTIVE %s: %u commands, irq-enable=%#x\n", t, what, n, irq_en);
+	}
 	for (unsigned c = 0; c < n; ++c) {
 		uint32_t cmd = b + c * RH_CMD_STRIDE;
-		printf("rpmh:   addr=%#x data=%#x\n", addresses[c], values[c]);
+		if (loud) {
+			printf("rpmh:   addr=%#x data=%#x\n", addresses[c], values[c]);
+		}
 		if (!rh_sync(cmd + RH_MSGID, answers != NULL ? RH_READ : RH_WRITE_ACK) ||
 		    !rh_sync(cmd + RH_ADDR, addresses[c]) ||
 		    !rh_sync(cmd + RH_DATA, values[c])) {
@@ -306,6 +313,7 @@ rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers
 		return EIO;
 	}
 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+	(void)rh_read(rh_tcs, b + RH_CONTROL);
 	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
 	bool done = false, progress = false;
 	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
@@ -317,8 +325,12 @@ rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers
 			complete &= status[c] != 0xffffffffu &&
 			    (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
 		}
-		/* A fresh IRQ or observed execution transition excludes stale CMD_STATUS. */
-		progress |= idle == 0 || !complete;
+		/*
+		 * A fresh IRQ or observed execution transition excludes stale CMD_STATUS. So does time: the set is at work
+		 * at once after the trigger (read back above), and an answer that was there before the first look here was
+		 * taken for a stale one until the timeout, and no vote went out any more (Pixel 4a, 2026-12-23).
+		 */
+		progress |= idle == 0 || !complete || us >= 50;
 		if (idle && idle != 0xffffffffu && irq != 0xffffffffu &&
 		    ((irq & bit) || progress) && complete) {
 			done = true;
@@ -326,7 +338,7 @@ rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers
 		}
 		delay(1);
 	}
-	printf("rpmh: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
+	if (loud || !done) printf("rpmh: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
 	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
 	if (!done) {
 		printf("rpmh: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
@@ -346,7 +358,9 @@ rh_transfer(const uint32_t *addresses, const uint32_t *values, uint32_t *answers
 		return EIO;
 	}
 	rh_poisoned = false;
-	printf("rpmh: %s ACTIVE vote complete\n", what);
+	if (loud) {
+		printf("rpmh: %s ACTIVE vote complete\n", what);
+	}
 	return 0;
 }
 
@@ -935,6 +949,7 @@ rh_bus_votes(struct bus_vote *found, unsigned *n)
 				continue;
 			}
 			if ((error = rh_transfer(&address, &answer, &answer, 1, "a look")) != 0) {
+				printf("rpmh: no answer to the read of %#x\n", address);
 				return error;
 			}
 			if (answer != 0 && *n < BUS_VOTES) {
