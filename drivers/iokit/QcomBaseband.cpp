@@ -60,6 +60,10 @@
 #include "coachz_bb_pdp.h"
 #include "coachz_bb_esim.h"
 #include "coachz_bb_uim.h"
+#include "coachz_bb_voice.h"
+
+// the DSP's driver (board/sm7150_adsp.c); absent on other boards
+extern "C" void hakios_voice_calls(bool sound, uint32_t states) __attribute__((weak));
 
 #define BB_FRAME_MAX (64u * 1024u)       // one read or write: a QMUX frame, a SAHARA packet or a READ_DATA answer
 // Frames waiting for ABM, per channel. At boot the 53 clients' registrations and indications arrive faster than ABM reads; with 64 the
@@ -1707,11 +1711,20 @@ extern "C" void coachz_baseband_del_server(uint32_t service, uint32_t node, uint
     bzero(bb_pdc_hw_id, sizeof bb_pdc_hw_id);
   }
   if (service == CBD_SVC_WDS) bzero(bb_pdp_clients, sizeof bb_pdp_clients);
+  if (service == CBV_SVC_VOICE && hakios_voice_calls) hakios_voice_calls(false, 0);   // the modem is gone, its calls with it
   if (service == CBE_SVC_UIM) bzero(&bb_uim, sizeof bb_uim);
   IOLockUnlock(bb_lock);
 }
 
 // QRTR data for one of the bridge's client ports: 1 when the port is the bridge's.
+
+// Calls: the DSP carries their sound (board/sm7150_adsp.c); it is told when the modem's word changes. Never waits.
+static void bb_calls(uint32_t service, const uint8_t *sdu, uint32_t n)
+{
+  uint32_t states = 0;
+  const int sound = cbv_calls(service, sdu, n, &states);
+  if (sound >= 0 && hakios_voice_calls) hakios_voice_calls(sound != 0, states);
+}
 
 // One QMI message for one of ABM's clients (its own port), under bb_lock.
 static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body, uint32_t size)
@@ -1731,6 +1744,7 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
   } else if (r.kind == CBQ_TO_HOST) {
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
     bb_format_note(r.service, static_cast<const uint8_t *>(body), size);
+    bb_calls(r.service, static_cast<const uint8_t *>(body), size);
     // A temporary eUICC card-status indication is not the restored logical SIM.
     const uint8_t *sdu = static_cast<const uint8_t *>(body);
     if (bb_esim.freeze && r.service == CBE_SVC_UIM && size >= 7 &&

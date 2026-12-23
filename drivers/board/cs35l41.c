@@ -1522,6 +1522,37 @@ hakios_amp_healthy(void)
 	return each(one_healthy);
 }
 
+/* The digital volume of the amplifier at `address', in dB (0 to -102), also while it plays; what it was in *before. */
+bool hakios_amp_volume(uint8_t address, int vol_db, int *before);
+bool
+hakios_amp_volume(uint8_t address, int vol_db, int *before)
+{
+	uint32_t field;
+
+	cur = &slots[address == 0x41 ? 1 : 0];
+	if (cur->gpio == NULL) {
+		return false;
+	}
+	vol_db = MAX(MIN(vol_db, VOL_CEIL_DB), VOL_FLOOR_DB);
+	field = (0x800u - (uint32_t)(-vol_db * 8)) & 0x7ffu;
+	for (int i = 0; i < the_amp.nexp; i++) {
+		if (the_amp.exp[i].reg == AMP_DIG_VOL) {
+			const uint32_t old = the_amp.exp[i].val >> 3 & 0x7ffu;
+
+			if (before != NULL) {
+				*before = old == 0 ? 0 : -(int)((0x800u - old) / 8u);
+			}
+			if (upd(&the_amp, AMP_DIG_VOL, 0x7ffu << 3, field << 3) != 0) {
+				return false;
+			}
+			/* (what a power-up from standby expects to find: cs_resume_check) */
+			the_amp.exp[i].val = (the_amp.exp[i].val & ~(0x7ffu << 3)) | field << 3;
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 amp_thread(__unused void *parameter, __unused wait_result_t result)
 {
