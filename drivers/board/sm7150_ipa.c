@@ -145,7 +145,7 @@ sm7150_ipa_modem_ready(void)
 		(void)fail("the modem's endpoints", error);
 		return;
 	}
-	for (uint32_t mux = 1; mux <= 4; mux++) {       /* pdp_ip0 to pdp_ip3 */
+	for (uint32_t mux = 1; mux <= 5; mux++) {       /* pdp_ip0 to pdp_ip3, and the IMS link (coachz_bb_ims.h) */
 		(void)coachz_ipa_modem_mux_add(&g_modem, mux);
 	}
 	g_modem.mux_deliver = deliver;

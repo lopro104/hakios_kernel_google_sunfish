@@ -2276,6 +2276,7 @@ extern void coachz_baseband_new_server(uint32_t service, uint32_t version_instan
 extern void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port);
 extern int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size);
 extern void coachz_baseband_poll(void);
+extern int coachz_baseband_ims(void);
 extern void coachz_baseband_data_poll(void);
 extern void coachz_baseband_report(unsigned second);
 
@@ -10410,6 +10411,22 @@ static bool g_ipa_modem_known, g_ipa_peer_known, g_ipa_init_sent;
 static bool g_ipa_uc_loaded;
 static uint16_t g_ipa_txn;
 
+/* Calls over 4G (ims=1, or kern.hakios.ims_on=1 while it runs): the modem's IMS finds the two services it asks here
+ * (iokit/coachz_bb_ims.h). Once after each HELLO of the modem's. */
+static struct sweet_glink_channel *g_ims_ch;
+static uint32_t g_ims_node;
+
+static void
+ims_announce(void)
+{
+	if (g_ims_ch == NULL || !coachz_baseband_ims()) {
+		return;
+	}
+	sweet_qrtr_announce_server(g_ims_ch, g_ims_node, 0x302, 1, 0x4010);     /* CBI_PORT_DCM */
+	sweet_qrtr_announce_server(g_ims_ch, g_ims_node, 0x28, 1, 0x4011);      /* CBI_PORT_RTP */
+	g_ims_ch = NULL;
+}
+
 static void
 ipa_init_driver(void)
 {
@@ -10877,6 +10894,8 @@ sweet_glink_poll(void)
 						sweet_qrtr_announce_server(ch, qhdr->src_node_id, CI_IPA_SERVICE, CI_QRTR_INSTANCE(CI_HOST_INSTANCE),
 						    IPA_HOST_PORT);
 					}
+					g_ims_ch = ch;
+					g_ims_node = qhdr->src_node_id;
 					coachz_baseband_configure(bb_qrtr_send, bb_qrtr_del_client);  /* (only with baseband=1, once) */
 				} else if (qtype == QRTR_TYPE_NEW_SERVER) {
 					struct qrtr_ctrl_pkt *cp = (struct qrtr_ctrl_pkt *)(payload + sizeof(*qhdr));
@@ -11164,6 +11183,7 @@ mpss_run(void)
 				MPSS_AT();
 				(void)qrtr_ctl_pump();          /* RESUME_TX / DEL_CLIENT GLINK couldn't take earlier */
 				MPSS_AT();
+				ims_announce();
 				coachz_baseband_poll();         /* the bridge's QMI requests and released clients (baseband=1) */
 				if (tick % 600 == 0) {
 					sm7150_ipa_report((unsigned)(tick / 20));

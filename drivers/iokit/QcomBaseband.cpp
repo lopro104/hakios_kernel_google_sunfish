@@ -52,6 +52,7 @@
 #include <pexpert/pexpert.h>                // HakiOS: PE_parse_boot_argn
 #include <sys/sysctl.h>
 
+#include "coachz_bb_ims.h"
 #include "coachz_bb_qmux.h"
 #include "coachz_bb_sahara.h"
 #include "coachz_bb_control.h"
@@ -685,6 +686,96 @@ static int sysctl_baseband_services(struct sysctl_oid *, void *, int, struct sys
   IOFree(text, room);
   return error;
 }
+// ------------------------------------------------------------------ calls over 4G (ims=1; coachz_bb_ims.h; bb_lock held)
+static struct cbi bb_ims;
+static int bb_ims_slot[3] = { -1, -1, -1 };   // our clients of WDS, IMSS and IMSA
+static uint32_t bb_ims_on = 2;                // 0 off, 1 on, 2: the boot argument is not read yet
+static const uint32_t bb_ims_service[3] = { CBD_SVC_WDS, CBI_SVC_IMSS, CBI_SVC_IMSA };
+
+extern "C" int coachz_baseband_ims(void)
+{
+  if (bb_ims_on == 2) {
+    /* ims=1: calls over 4G (VoLTE): the modem's IMS is given the data connection it asks for (off by default while it is new) */
+    uint32_t on = 0;
+    PE_parse_boot_argn("ims", &on, sizeof on);
+    cbi_init(&bb_ims);
+    bb_ims_on = on != 0 && coachz_baseband_enabled();
+  }
+  return bb_ims_on == 1;
+}
+
+// The modem or its WDS is gone: everything starts over with the next one.
+static void bb_ims_reset(void)
+{
+  if (!coachz_baseband_ims()) return;
+  cbi_init(&bb_ims);
+}
+
+static void bb_ims_step(void)
+{
+  static uint32_t told_state, told_registered = 0xff;
+  if (!coachz_baseband_ims()) return;
+  if (bb_ims.wanted && cbq_server_find(&bb_qmux, CBD_SVC_WDS)) bb_data_start();
+  cbi_step(&bb_ims, bb_data.step == CBD_DONE && cbq_server_find(&bb_qmux, CBD_SVC_WDS), cbq_server_find(&bb_qmux, CBI_SVC_IMSA) != nullptr,
+           cbq_server_find(&bb_qmux, CBI_SVC_IMSS) != nullptr, bb_now_ms());
+  static struct cbi_msg m;
+  while (bb_tx_count < BB_TX && cbi_next(&bb_ims, &m)) {
+    if (m.service == CBI_SVC_DCM || m.service == CBI_SVC_RTP) {
+      bb_queue_tx(m.service == CBI_SVC_DCM ? CBI_PORT_DCM : CBI_PORT_RTP, m.node, m.port, m.sdu, m.n);
+      continue;
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+      if (bb_ims_service[i] != m.service) continue;
+      const struct cbq_server *server = cbq_server_find(&bb_qmux, m.service);
+      const struct cbq_client *mine = bb_ims_slot[i] < 0 ? nullptr : &bb_qmux.client[bb_ims_slot[i]];
+      if (!mine || !mine->used || mine->channel != CBQ_INTERNAL || mine->service != m.service)
+        bb_ims_slot[i] = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, m.service);
+      if (server && bb_ims_slot[i] >= 0) bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_ims_slot[i], server->node, server->port, m.sdu, m.n);
+    }
+  }
+  if ((bb_ims.state == CBI_UP) != told_state || bb_ims.registered != told_registered) {   // (a few a boot)
+    told_state = bb_ims.state == CBI_UP;
+    told_registered = bb_ims.registered;
+    printf("COACHZ ims: connection %s, registration %u (2: registered), error %u\n", told_state ? "up" : "down", told_registered, bb_ims.reg_error);
+  }
+}
+
+// kern.hakios.ims: where VoLTE is. No addresses and no numbers.
+static int sysctl_ims(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  static const char *const state[] = { "none", "binding", "binding the SIM", "setting IPv6 or IPv4", "looking for the profile", "starting",
+    "asking its address", "claiming the address", "telling the modem", "up" };
+  static const char *const registration[] = { "no", "registering", "YES", "limited" };
+  char line[500];
+  if (!bb_lock || !coachz_baseband_ims()) {
+    snprintf(line, sizeof line, "off");
+  } else {
+    IOLockLock(bb_lock);
+    const struct cbi *c = &bb_ims;
+    snprintf(line, sizeof line, "asked for %u times%s; connection: %s%s, up %u times, refused %u (error %u), ended by reason %u; %u packets sent; "
+             "registered: %s (error %u); calls over 4G: %s, messages: %s; setting %s (error %u); lost %u", c->asks, c->wanted ? ", wanted" : "", state[c->state],
+             c->ipv4 ? " (IPv4)" : "", c->ups, c->refused, c->start_error, c->end_reason, c->sent, c->registered < 4 ? registration[c->registered] : "not told",
+             c->reg_error, c->voice == 2 ? "YES" : c->voice == 1 ? "limited" : c->voice == 0 ? "no" : "not told",
+             c->sms == 2 ? "yes" : c->sms == 1 ? "limited" : c->sms == 0 ? "no" : "not told",
+             c->set_error == 0 ? "taken" : c->set_error == 0xffff ? "not answered" : "refused", c->set_error == 0xffff ? 0u : c->set_error, c->lost);
+    IOLockUnlock(bb_lock);
+  }
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+// kern.hakios.ims_on=1 (root): as ims=1, from now on. Never off again before a restart: the modem holds on to it.
+static int sysctl_ims_on(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int on = coachz_baseband_ims();
+  const int error = sysctl_handle_int(oidp, &on, 0, req);
+  if (error || !req->newptr) return error;
+  if (on != 1 || !coachz_baseband_enabled()) return EINVAL;
+  __atomic_store_n(&bb_ims_on, 1u, __ATOMIC_RELEASE);
+  sm7150_mpss_wake();
+  return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ims_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctl_ims_on, "I", "calls over 4G: 1 starts them");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ims, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, sysctl_ims, "A", "calls over 4G: the connection and the registration");
 SYSCTL_PROC(_kern, OID_AUTO, baseband_services, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, sysctl_baseband_services, "A", "the modem's QMI services and iOS's use of them");
 static uint8_t bb_start_sdu[512];
 static uint32_t bb_start_fix(const struct cbq_result &r, const uint8_t *sdu)
@@ -1693,6 +1784,7 @@ extern "C" void coachz_baseband_new_server(uint32_t service, uint32_t version_in
   if (!coachz_baseband_enabled()) return;
   bb_init();
   IOLockLock(bb_lock);
+  if (service == CBD_SVC_WDS) bb_ims_reset();   // (a restarted modem's)
   cbq_server_new(&bb_qmux, service, version_instance, node, port);
   IOLockUnlock(bb_lock);
 }
@@ -1710,7 +1802,7 @@ extern "C" void coachz_baseband_del_server(uint32_t service, uint32_t node, uint
     bb_pdc_dsds_index = -1;
     bzero(bb_pdc_hw_id, sizeof bb_pdc_hw_id);
   }
-  if (service == CBD_SVC_WDS) bzero(bb_pdp_clients, sizeof bb_pdp_clients);
+  if (service == CBD_SVC_WDS) { bzero(bb_pdp_clients, sizeof bb_pdp_clients); bb_ims_reset(); }
   if (service == CBV_SVC_VOICE && hakios_voice_calls) hakios_voice_calls(false, 0);   // the modem is gone, its calls with it
   if (service == CBE_SVC_UIM) bzero(&bb_uim, sizeof bb_uim);
   IOLockUnlock(bb_lock);
@@ -1724,6 +1816,13 @@ static void bb_calls(uint32_t service, const uint8_t *sdu, uint32_t n)
   uint32_t states = 0;
   const int sound = cbv_calls(service, sdu, n, &states);
   if (sound >= 0 && hakios_voice_calls) hakios_voice_calls(sound != 0, states);
+}
+
+static bool bb_ims_client(uint32_t port)
+{
+  if (bb_ims_on != 1) return false;
+  for (int slot : bb_ims_slot) if (slot >= 0 && port == CBQ_PORT_BASE + (uint32_t)slot) return true;
+  return false;
 }
 
 // One QMI message for one of ABM's clients (its own port), under bb_lock.
@@ -1740,6 +1839,8 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
         printf("COACHZ sim: activation answered, error %u\n", cbd_error(a, size));
     } else if (bb_esim_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_esim_slot) {
       cbe_answer(&bb_esim, static_cast<const uint8_t *>(body), size, bb_now_ms());
+    } else if (bb_ims_client(dst_port)) {
+      cbi_from_modem(&bb_ims, r.service, 0, 0, static_cast<const uint8_t *>(body), size, bb_now_ms());
     } else if (cbd_answer(&bb_data, r.service, static_cast<const uint8_t *>(body), size)) bb_data_step();
   } else if (r.kind == CBQ_TO_HOST) {
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
@@ -1763,8 +1864,15 @@ static void bb_from_modem(uint32_t dst_port, uint32_t src_node, const void *body
   }
 }
 
-extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t, const void *body, uint32_t size)
+extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size)
 {
+  if (dst_port == CBI_PORT_DCM || dst_port == CBI_PORT_RTP) {   // the modem's IMS asks us
+    if (!bb_lock || !coachz_baseband_ims()) return 1;
+    IOLockLock(bb_lock);
+    cbi_from_modem(&bb_ims, dst_port == CBI_PORT_DCM ? CBI_SVC_DCM : CBI_SVC_RTP, src_node, src_port, static_cast<const uint8_t *>(body), size, bb_now_ms());
+    IOLockUnlock(bb_lock);
+    return 1;
+  }
   if (dst_port < CBQ_PORT_BASE || dst_port >= CBQ_SHARED_BASE + CBQ_SHARED) return 0;
   if (!bb_lock) return 1;
   IOLockLock(bb_lock);
@@ -1871,6 +1979,8 @@ extern "C" void coachz_baseband_poll(void)
   BB_AT();
   bb_uim_step();
   BB_AT();
+  bb_ims_step();
+  BB_AT();
   while (bb_tx_count && n < 16) {
     batch[n++] = bb_txq[bb_tx_head];
     bb_tx_head = (bb_tx_head + 1) % BB_TX;
@@ -1922,6 +2032,7 @@ extern "C" void coachz_baseband_poll(void)
     if (bb_del_client) bb_del_client(released[i]);
   }
   BB_AT();
+  bb_ims_packets();
   bb_pdp_poll();
   g_coachz_bb_line = 0;
 }

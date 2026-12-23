@@ -139,8 +139,32 @@ static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m)
   if (first_in) sm7150_mpss_wake();   // the rest go along with it
   return 0;
 }
+// The IMS connection's link (coachz_bb_ims.h): the modem's own; only neighbour discovery is ours. On the modem's thread.
+static void bb_ims_packets()
+{
+  if (bb_ims_on != 1) return;
+  for (unsigned tries = 0; tries < 4; tries++) {
+    uint8_t packet[CBI_PACKET];
+    uint32_t which = 0, n = 0;
+    IOLockLock(bb_lock);
+    const uint8_t *p = cbi_packet_next(&bb_ims, &which, &n);
+    if (p) memcpy(packet, p, n);
+    IOLockUnlock(bb_lock);
+    if (!p || coachz_modem_data_send(CBI_MUX, packet, n)) return;   // (not taken now: the next poll)
+    IOLockLock(bb_lock);
+    cbi_packet_sent(&bb_ims, which);
+    IOLockUnlock(bb_lock);
+  }
+}
 static void bb_pdp_receive(uint32_t mux, const uint8_t *ip, uint32_t n, uint32_t version)
 {
+  if (mux == CBI_MUX) {
+    if (bb_ims_on != 1 || !bb_lock) return;
+    IOLockLock(bb_lock);
+    cbi_packet(&bb_ims, ip, n);
+    IOLockUnlock(bb_lock);
+    return;
+  }
   if (!bb_pdp_lock || !cbp_mux_ok(mux) || !n || (version != 4 && version != 6)) return;
   auto *p = &bb_pdp_ifaces[mux - 1u];
   IOLockLock(bb_pdp_lock);
