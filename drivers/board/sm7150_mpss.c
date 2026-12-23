@@ -4862,6 +4862,8 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
+static bool wow_wants_the_system(void);
+static volatile uint32_t g_wow_suspended;
 static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
 static uint64_t wp_irq_rings;
 /* kern.hakios.wlanloop: the connected loop's looks, and why one was not quiet */
@@ -4898,6 +4900,7 @@ wp_irq_setup(void)
 
 		ce[0x2c / 4] |= 1u;             /* copy complete raises the CE's interrupt */
 	}
+	gic_v3_spi_wakes(WP_CE_SPI(2), wow_wants_the_system);    /* (looks at both rings) */
 	wp_irq_state = 1;
 	ev("EW: copy engine interrupts CE1, CE2 (SPI %u, %u) attached: the quiet wait lasts up to 100 ms", 414 + 1, 414 + 2);
 }
@@ -6009,6 +6012,9 @@ jn_mgmt(const uint8_t *fr, uint32_t frl)
 	return false;
 }
 
+static void wow_event(uint32_t reason, const uint8_t *tlvs, uint32_t length);
+static uint64_t nt_us(void);
+
 static bool
 jn_wmi_event(uint32_t evid, const uint8_t *t, uint32_t len)
 {
@@ -6057,6 +6063,10 @@ jn_wmi_event(uint32_t evid, const uint8_t *t, uint32_t len)
 	case 0xb001:                                            /* ROAM_EVENTID */
 		ev("JOIN: ROAM event reason %u rssi %d", v[1], (int)v[2]);
 		return true;
+	case 0x13001:                                           /* WOW_WAKEUP_HOST {vdev, flag, reason, length} */
+		wow_event(v[2], t, len);
+		return true;
+	case 0x13003:                                           /* WOW_INITIAL_WAKEUP */
 	case 0x5003:                                            /* INSTALL_KEY_COMPLETE */
 	case 0x6006:                                            /* PEER_ASSOC_CONF */
 	case 0x4005:                                            /* TX_PAUSE */
@@ -7645,6 +7655,323 @@ jn_ps_request(uint32_t r)
 }
 
 /*
+ * A wake by Wi-Fi: "wake on wireless" as ath10k (wow.c) and qcacld do it. Before the system sleeps the firmware is told what is worth
+ * a wake: a frame to our own address, the network lost. It answers ARP and neighbour solicitations for us, keeps us known to
+ * the network, drops the rest, and says when it is ready (HTC message 6). A frame that counts then raises the copy engine's
+ * interrupt, and wow_wants_the_system() is what the sleeping processor asks. Awake again, the firmware is told so.
+ * Layouts: the vendor's fw-api, wmi_unified.h. kern.hakios.wlan_wake / boot-arg wlan_wake: 1 on, 0 (default) as before.
+ */
+#define WOW_SVC                 13
+#define WOW_SVC_ARP_NS          16
+#define WOW_SVC_KEEP_ALIVE      29
+#define WOW_EVENTS              ((1u << 0) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 14))  /* beacons lost, deauth, disassoc, pattern, channel switch, HTT */
+#define WOW_ARMED_MOST_US       10000000ull     /* awake for so long though armed: the sleep did not come */
+enum { WOW_AWAKE = 0, WOW_ARMING, WOW_ARMED, WOW_FAILED = -1 };
+static volatile bool g_wow_wanted;
+static volatile int g_wow_state;
+static volatile uint32_t g_wow_suspended;       /* HTC: 1 the firmware is ready for our sleep, 2 it refuses */
+static uint32_t g_wow_events, g_wow_armed, g_wow_failed, g_wow_woke;
+static int32_t g_wow_reason = -1;
+static const char *g_wow_last = "never armed";
+uint32_t hakios_wlan_wake;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
+
+/* asked by the last processor, with interrupts off, ten times a second: has the firmware put something in our rings? */
+static bool
+wow_wants_the_system(void)
+{
+	if (g_wow_state != WOW_ARMED || g_wlan_halt || g_wlan_crashed || g_modem_crashed || wp.regs == NULL || !wp_irq_rings_waiting()) {
+		return false;
+	}
+	g_wow_woke++;
+	return true;
+}
+
+/* the last frames that woke us, as the firmware gives them with its event (the array of bytes): kern.hakios.wlan_wake_frames */
+#define WOW_FRAMES              8
+#define WOW_FRAME_MOST          96
+static struct {
+	uint8_t bytes[WOW_FRAME_MOST];
+	uint32_t length;                /* of all of it */
+} g_wow_frames[WOW_FRAMES];
+static uint32_t g_wow_frame_count;
+
+static void
+wow_event(uint32_t reason, const uint8_t *tlvs, uint32_t length)
+{
+	for (uint32_t at = 0; at + 4 <= length;) {
+		uint16_t size, tag;
+
+		memcpy(&size, tlvs + at, 2);
+		memcpy(&tag, tlvs + at + 2, 2);
+		if (at + 4 + size > length) {
+			break;
+		}
+		if (tag == 17 && size != 0) {
+			unsigned k = g_wow_frame_count++ % WOW_FRAMES;
+
+			memset(g_wow_frames[k].bytes, 0, WOW_FRAME_MOST);
+			memcpy(g_wow_frames[k].bytes, tlvs + at + 4, MIN(size, WOW_FRAME_MOST));
+			g_wow_frames[k].length = size;
+		}
+		at += 4u + size;
+	}
+	g_wow_events++;
+	g_wow_reason = (int32_t)reason;
+	if (reason == 1 || reason == 3 || reason == 4) {        /* the network lost, deauthenticated, disassociated */
+		jn.kicked = true;
+	}
+}
+
+/* the addresses the firmware answers for: the IPv4 one, and up to two of IPv6, the newest first, a link-local one last */
+static void
+wow_answer_for_us(bool on)
+{
+	struct { uint32_t head, flags; uint8_t target[2][16], solicited[16], remote[16], mac[8]; } ns[2];
+	struct { uint32_t head, flags; uint8_t target[4], remote[4], mac[8]; } arp[2];
+	uint32_t fixed[3] = { 0, 0, 0 };
+	uint8_t c[320];
+	uint32_t n;
+	unsigned v4 = 0, v6 = 0;
+	ifnet_t ifp = NULL;
+	ifaddr_t *list = NULL;
+
+	if (!wp_svc_on(WOW_SVC_ARP_NS)) {
+		return;
+	}
+	memset(ns, 0, sizeof(ns));
+	memset(arp, 0, sizeof(arp));
+	for (unsigned i = 0; i < 2; i++) {
+		ns[i].head = 125u << 16 | (sizeof(ns[i]) - 4);
+		arp[i].head = 124u << 16 | (sizeof(arp[i]) - 4);
+	}
+	if (on && ifnet_find_by_name("en0", &ifp) == 0) {
+		if (ifnet_get_address_list(ifp, &list) == 0) {
+			unsigned count = 0;
+
+			while (list[count] != NULL) {
+				count++;
+			}
+			for (unsigned pass = 0; pass < 2; pass++) {
+				for (unsigned i = count; i-- > 0;) {
+					struct sockaddr_storage ss;
+					struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+
+					if (ifaddr_address(list[i], (struct sockaddr *)&ss, sizeof(ss)) != 0) {
+						continue;
+					}
+					if (pass == 0 && ss.ss_family == AF_INET && v4 < 2) {
+						arp[v4].flags = 3;      /* valid, with our address */
+						memcpy(arp[v4].target, &((struct sockaddr_in *)&ss)->sin_addr, 4);
+						memcpy(arp[v4].mac, wp_mac, 6);
+						v4++;
+					} else if (ss.ss_family == AF_INET6 && v6 < 2 &&
+					    (s6->sin6_addr.s6_addr[0] == 0xfe && (s6->sin6_addr.s6_addr[1] & 0xc0) == 0x80) == (pass == 1)) {
+						static const uint8_t solicited[13] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff };
+
+						ns[v6].flags = 3;
+						memcpy(ns[v6].target[0], &s6->sin6_addr, 16);
+						if (pass == 1) {
+							ns[v6].target[0][2] = ns[v6].target[0][3] = 0;  /* (the kernel keeps the interface's number there) */
+						}
+						memcpy(ns[v6].solicited, solicited, 13);
+						memcpy(ns[v6].solicited + 13, ns[v6].target[0] + 13, 3);
+						memcpy(ns[v6].mac, wp_mac, 6);
+						v6++;
+					}
+				}
+			}
+			ifnet_free_address_list(list);
+		}
+		ifnet_release(ifp);
+	}
+	n = wp_cmd(c, 0x17001, 123, fixed, sizeof(fixed));
+	wp_tlv(c, &n, 18, ns, sizeof(ns));
+	wp_tlv(c, &n, 18, arp, sizeof(arp));
+	wp_tlv(c, &n, 18, NULL, 0);
+	(void)wp_wmi("arp/ns offload", c, n);
+}
+
+static bool
+wow_events_set(bool on)
+{
+	uint8_t c[64];
+	uint32_t v[6] = { 0, on, WOW_EVENTS, 0, 0, 0 };
+
+	return wp_wmi("wow events", c, wp_cmd(c, 0x13003, 137, v, sizeof(v)));
+}
+
+static void
+wow_keep_alive(uint32_t seconds)
+{
+	uint8_t c[64];
+	uint32_t ka[4] = { 0, 1, 1, seconds }, arp[4] = { 0, 0, 0, 0 }, n;
+
+	if (wp_svc_on(WOW_SVC_KEEP_ALIVE)) {
+		n = wp_cmd(c, 0x1c005, 127, ka, 16);
+		wp_tlv(c, &n, 128, arp, 16);
+		(void)wp_wmi("sta keepalive", c, n);
+	}
+}
+
+/* frames to our own address: in the native Wi-Fi header the firmware gives us (rx_decap_mode 1) it is the first one, at 4 */
+static bool
+wow_pattern_set(bool on)
+{
+	uint8_t c[420];
+	uint32_t v[3] = { 0, 0, 0 }, n, limit = 0;
+	struct { uint32_t head; uint8_t pattern[148], mask[148]; uint32_t offset, length, mask_length, id; } bitmap;
+
+	if (!on) {
+		return wp_wmi("wow pattern gone", c, wp_cmd(c, 0x13002, 136, v, sizeof(v)));
+	}
+	memset(&bitmap, 0, sizeof(bitmap));
+	bitmap.head = 180u << 16 | (sizeof(bitmap) - 4);
+	memcpy(bitmap.pattern, wp_mac, 6);
+	memset(bitmap.mask, 0xff, 6);
+	bitmap.offset = 4;
+	bitmap.length = bitmap.mask_length = 6;
+	n = wp_cmd(c, 0x13001, 179, v, sizeof(v));
+	wp_tlv(c, &n, 18, &bitmap, sizeof(bitmap));
+	wp_tlv(c, &n, 18, NULL, 0);                     /* no IPv4, IPv6 or magic pattern, no timeout */
+	wp_tlv(c, &n, 18, NULL, 0);
+	wp_tlv(c, &n, 18, NULL, 0);
+	wp_tlv(c, &n, 16, NULL, 0);
+	wp_tlv(c, &n, 16, &limit, 4);
+	return wp_wmi("wow pattern", c, n);
+}
+
+/* the service loop's wait for the radio, MS at most (as the loop's own) */
+static void
+wow_wait(uint32_t ms)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+	assert_wait_deadline(&wlan_kick_chan, THREAD_UNINT, deadline);
+	for (unsigned i = 0; i < 2; i++) {
+		wp_ce(wp_irq_ce[i])[0x30 / 4] = 0x1f;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (unsigned i = 0; i < 2; i++) {
+		gic_v3_spi_unmask(WP_CE_SPI(wp_irq_ce[i]));
+	}
+	__builtin_arm_dmb(11);
+	if (wp_irq_rings_waiting() || !g_wow_wanted) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
+/* in the service loop, connected: armed, the sleep waited out (nothing is sent meanwhile), and the firmware told that we are back */
+static void
+wow_sleep(void)
+{
+	uint8_t c[64];
+	uint32_t enable[3] = { 1, 1, 0 }, wakeup = 0, before;   /* on; the copy engines stay powered */
+	const uint64_t began = nt_us();
+	uint64_t since;
+	bool asked = false;
+
+	g_wow_state = WOW_ARMING;
+	g_wow_suspended = 0;
+	if (wp_irq_state == 0) {
+		wp_irq_setup();
+	}
+	if (!wp_svc_on(WOW_SVC) || wp_irq_state <= 0) {
+		g_wow_last = wp_irq_state <= 0 ? "no interrupt of the copy engines" : "the firmware has no WoW";
+		goto failed;
+	}
+	wow_answer_for_us(true);
+	wow_keep_alive(30);
+	if (!wow_pattern_set(true) || !wow_events_set(true)) {
+		g_wow_last = "a command could not be sent";
+		goto failed;
+	}
+	asked = wp_wmi("wow enable", c, wp_cmd(c, 0x13004, 119, enable, sizeof(enable)));
+	for (unsigned ms = 0; asked && g_wow_suspended == 0 && ms < 500; ms += 2) {
+		wp_poll();
+		sleep_ms(2);
+	}
+	if (g_wow_suspended != 1) {
+		g_wow_last = !asked ? "not enabled" : g_wow_suspended == 2 ? "the firmware refused" : "no answer to the enable";
+		goto failed;
+	}
+	g_wow_armed++;
+	g_wow_last = "armed";
+	g_wow_state = WOW_ARMED;
+	ev("EW: wake by Wi-Fi armed in %llu ms", (unsigned long long)((nt_us() - began) / 1000));
+	since = nt_us();
+	while (g_wow_wanted && !g_wlan_crashed && !g_modem_crashed && g_a80211_power != 0 && nt_us() - since < WOW_ARMED_MOST_US) {
+		wp_poll();
+		wow_wait(100);
+	}
+	g_wow_last = "awake again";
+	goto wake;
+failed:
+	g_wow_failed++;
+	ev("EW: wake by Wi-Fi NOT armed: %s", g_wow_last);
+wake:
+	g_wow_state = g_wow_state == WOW_ARMED ? WOW_AWAKE : WOW_FAILED;
+	if (asked) {
+		before = g_wow_events;
+		if (wp_wmi("host wakeup", c, wp_cmd(c, 0x13005, 120, &wakeup, 4))) {
+			for (unsigned ms = 0; g_wow_events == before && ms < 500; ms += 2) {
+				wp_poll();
+				sleep_ms(2);
+			}
+		}
+		if (g_wow_events == before) {
+			g_wow_last = "no answer to the wakeup";
+			ev("EW: the firmware did not answer that we are awake");
+		}
+	}
+	(void)wow_events_set(false);
+	(void)wow_pattern_set(false);
+	wow_keep_alive(0);
+	wow_answer_for_us(false);
+	g_wow_wanted = false;
+}
+
+/* kern.hakios.wlan_wake_frames: the start of the last frames that woke the system, in hex, the newest last (root: they are private) */
+static int
+sysctl_wlan_wake_frames SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const uint32_t count = g_wow_frame_count, first = count > WOW_FRAMES ? count - WOW_FRAMES : 0;
+	char line[2 * WOW_FRAME_MOST + 24];
+	int err = kauth_cred_issuser(kauth_cred_get()) ? 0 : EPERM;
+
+	for (uint32_t i = first; err == 0 && i < count; i++) {
+		const unsigned k = i % WOW_FRAMES;
+		size_t at = (size_t)scnprintf(line, sizeof(line), "%u:", g_wow_frames[k].length);
+
+		for (unsigned b = 0; b < MIN(g_wow_frames[k].length, WOW_FRAME_MOST); b++) {
+			at += (size_t)scnprintf(line + at, sizeof(line) - at, "%02x", g_wow_frames[k].bytes[b]);
+		}
+		at += (size_t)scnprintf(line + at, sizeof(line) - at, "\n");
+		err = SYSCTL_OUT(req, line, at);
+	}
+	return err != 0 ? err : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_wake_frames, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_wake_frames, "A",
+    "the frames that woke the system last");
+
+/* kern.hakios.wlan_wakes: how it went */
+static int
+sysctl_wlan_wakes SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[200];
+	int n = scnprintf(text, sizeof(text), "armed %u, failed %u, woke the system %u; %u events, the last one's reason %d; %s",
+	    g_wow_armed, g_wow_failed, g_wow_woke, g_wow_events, g_wow_reason, g_wow_last);
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wlan_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_wakes, "A", "the wakes by Wi-Fi");
+
+/*
  * The system goes to sleep, or is awake again (drivers/iokit/BoardWLAN.cpp, from the power manager's notice): the
  * station's power save on for the sleep on 5 GHz too, where it is off awake because the AP goes on sending (see where
  * the join turns it on). Asleep nobody reads what the AP sends anyway, and the radio awake cost 100 mA (2026-12-23).
@@ -7652,9 +7979,13 @@ jn_ps_request(uint32_t r)
 void
 sm7150_wlan_sleep(bool asleep)
 {
+	if (!asleep) {
+		g_wow_wanted = false;
+	}
 	g_ps_req = asleep || g_wifi_ps > 1 || (g_wifi_ps == 1 && jn.mhz < 4900) ? 1 : 0;
 	g_ps_req_set = true;
 	sm7150_mpss_wake();
+	thread_wakeup(&wlan_kick_chan);
 	if (asleep) {
 		/* the service loop has to send it, and the firmware to tell the AP, before the processors go: bounded, and said */
 		unsigned ms = 0;
@@ -7665,6 +7996,15 @@ sm7150_wlan_sleep(bool asleep)
 		printf("wlan: power save for the system's sleep %s after %u ms\n", g_ps_req_set ? "NOT SENT" : "sent", ms);
 		if (!g_ps_req_set) {
 			delay_for_interval(50, NSEC_PER_MSEC);
+		}
+		if (hakios_wlan_wake != 0 && ew.up && !g_ps_req_set) {
+			g_wow_state = WOW_AWAKE;
+			g_wow_wanted = true;
+			thread_wakeup(&wlan_kick_chan);
+			for (ms = 0; g_wow_state != WOW_ARMED && g_wow_state != WOW_FAILED && ms < 1500; ms += 5) {
+				delay_for_interval(5, NSEC_PER_MSEC);
+			}
+			printf("wlan: wake by Wi-Fi: %s after %u ms\n", g_wow_state == WOW_ARMED ? "armed" : g_wow_last, ms);
 		}
 	}
 }
@@ -8092,6 +8432,8 @@ wp_rx(unsigned ce, const uint8_t *p, uint32_t len)
 			wp.conn_eid = pl[5];
 			wp.got_conn = true;
 			ev("WMI: HTC connect %#x -> status %u endpoint %u max message %u", wp.conn_svc, wp.conn_st, wp.conn_eid, wp.conn_max);
+		} else if (id == 6 || id == 7) {        /* the firmware is ready for our sleep, or refuses it (wow_sleep()) */
+			g_wow_suspended = id == 6 ? 1 : 2;
 		}
 		return;
 	}
@@ -8474,6 +8816,10 @@ wlan_station_loop(void)
 			if (g_ps_req_set) {
 				g_ps_req_set = false;
 				jn_ps_request(g_ps_req);
+			}
+			if (g_wow_wanted) {
+				wow_sleep();
+				continue;
 			}
 			if (g_vparam != 0) {
 				uint32_t vp = g_vparam;
@@ -10571,6 +10917,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlanprobe", &g_wlan_probe, sizeof(g_wlan_probe));
 	PE_parse_boot_argn("mpss_log", &g_ev_log, sizeof(g_ev_log));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
+	PE_parse_boot_argn("wlan_wake", &hakios_wlan_wake, sizeof(hakios_wlan_wake));
 	PE_parse_boot_argn("wifi_nss", &g_wifi_nss, sizeof(g_wifi_nss));
 	/* HakiOS: with the baseband bridge CommCenter sets the operating mode (online, airplane mode's LPM): not this file. */
 	if (!PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm)) && coachz_baseband_enabled()) {
