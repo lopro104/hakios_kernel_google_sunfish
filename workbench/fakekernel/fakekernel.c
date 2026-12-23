@@ -1122,3 +1122,7 @@ int hakios_sleep_say(char *out, size_t size);
 NOT_HERE int hakios_sleep_say(char *out, size_t size) { return snprintf(out, size, "no sleep here"); }
 extern uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag;
 NOT_HERE uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag = 1;
+
+/* what the loader starts next (arch/arm64/kernel/loader_return.c), whose sysctl the input queue's file has */
+extern int hakios_next_start;
+NOT_HERE int hakios_next_start;
