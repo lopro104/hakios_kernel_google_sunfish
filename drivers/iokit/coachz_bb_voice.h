@@ -51,4 +51,24 @@ static inline int cbv_calls(uint32_t service, const uint8_t *sdu, uint32_t n, ui
     return want == 0x10u ? 0 : -1;                               /* the answer names no call: there is none */
 }
 
+/*
+ * iOS's mute button in a call: a request to Apple's AUDIO service (0xe1, which only Apple's modems have), message 0x3b, TLV 0x01
+ * one byte, 1 = muted (CommCenter's QMIAudioRoutingCommandDriver::setVoiceMute(bool), iOS 27.3.1). -1: not that; else muted.
+ */
+#define CBV_SVC_AUDIO 0xe1u
+#define CBV_AUDIO_SET_MUTE 0x3bu
+static inline int cbv_set_mute(uint32_t service, const uint8_t *sdu, uint32_t n)
+{
+    if (service != CBV_SVC_AUDIO || n < 7u || sdu[0] != 0u || (uint32_t)(sdu[3] | sdu[4] << 8) != CBV_AUDIO_SET_MUTE) return -1;
+    const uint32_t len = (uint32_t)(sdu[5] | sdu[6] << 8);
+    if (len > n - 7u) return -1;
+    for (uint32_t at = 7u; at + 3u <= 7u + len;) {
+        const uint32_t size = (uint32_t)(sdu[at + 1] | sdu[at + 2] << 8);
+        if (size > 7u + len - at - 3u) return -1;
+        if (sdu[at] == 0x01u) return size == 1u ? sdu[at + 3u] != 0 : -1;
+        at += 3u + size;
+    }
+    return -1;
+}
+
 #endif

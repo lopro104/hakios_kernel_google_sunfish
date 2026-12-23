@@ -2302,6 +2302,7 @@ static struct {
 	uint16_t cvp;                           /* a call's path */
 	bool attached, started, running, failed;
 	bool quiet;                             /* a trial: the amplifiers muted */
+	bool at_muted;                          /* what the DSP was last told of the mute button */
 	bool loud_set;                          /* the amplifiers' volumes are a call's; what they were: */
 	int before[2];
 	int at_volume, at_speaker;
@@ -2310,6 +2311,7 @@ static struct {
 } voice;
 static volatile bool voice_wanted;              /* the modem: a call wants sound */
 static volatile uint32_t voice_states;          /* its calls' states, a byte each */
+static volatile bool voice_muted;               /* iOS's mute button, for the call that runs */
 static uint32_t voice_call_on;                  /* boot-arg and sysctl voice_call */
 static int voice_volume = -14, voice_speaker = -1;
 static uint32_t voice_tx_topology = TOPOLOGY_NONE;     /* for trials; 0x10F89 (Qualcomm's echo and noise) wants a calibration */
@@ -2490,6 +2492,26 @@ voice_loudness(void)
 	voice.at_speaker = speaker;
 }
 
+/* The mute button in a call: nothing more to the network (Android's voc_set_tx_mute); the microphone itself runs on. */
+static void
+voice_mute(void)
+{
+	const bool muted = voice_muted;
+	uint16_t mute[3] = { 0, muted, 20 };    /* direction (0 to the network), muted, ramp in ms */
+
+	if (voice.quiet || muted == voice.at_muted) {
+		return;
+	}
+	voice.at_muted = muted;                 /* once, whatever the answer */
+	if (!apr_call(APR_SVC_CVS, voice.cvs, VOLUME_MUTE, mute, sizeof(mute)) || apr.last_opcode != APR_BASIC_RESULT ||
+	    apr.last_words[1] != 0) {
+		say("adsp: voice: the DSP did NOT take \"%s\" (%#x: %#x, %#x)\n", muted ? "muted" : "unmuted", apr.last_opcode,
+		    apr.last_words[0], apr.last_words[1]);
+	} else {
+		say("adsp: voice: %s\n", muted ? "muted" : "unmuted");
+	}
+}
+
 /* A call's sound, in the order of Android's voc_start_voice_call. The microphone's port and codec run already. */
 static bool
 voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
@@ -2500,6 +2522,8 @@ voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
 	struct { uint32_t index; uint16_t out, in, out_map[2], in_map, weight[2], reserved; } __attribute__((packed)) mixer =
 	    { 0, 2, 1, { 1, 2 }, 1, { 1u << 14, 1u << 14 }, 0 };
 
+	voice.at_muted = !quiet && voice_muted;
+	unmute[0][1] = voice.at_muted;
 	voice.quiet = quiet;
 	voice_loudness();
 	if (!voice_sessions()) {
@@ -2567,6 +2591,17 @@ hakios_voice_calls(bool sound, uint32_t states)
 	}
 	voice_states = states;
 	voice_wanted = sound;
+	if (!sound) {
+		voice_muted = false;            /* a mute ends with its call */
+	}
+}
+
+void hakios_voice_mute(bool muted);
+/* The mute button, from the same place; done by the sound's thread. */
+void
+hakios_voice_mute(bool muted)
+{
+	voice_muted = muted;
 }
 
 static int
@@ -3329,6 +3364,7 @@ step_tone(bool darwin)
 			}
 			if (voice.running) {
 				voice_loudness();
+				voice_mute();
 				sound_now = true;               /* the amplifiers stay on: the voice does not pass through here */
 			}
 			if (trial_ms != 0) {

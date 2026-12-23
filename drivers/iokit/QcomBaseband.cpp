@@ -65,6 +65,7 @@
 
 // the DSP's driver (board/sm7150_adsp.c); absent on other boards
 extern "C" void hakios_voice_calls(bool sound, uint32_t states) __attribute__((weak));
+extern "C" void hakios_voice_mute(bool muted) __attribute__((weak));
 
 #define BB_FRAME_MAX (64u * 1024u)       // one read or write: a QMUX frame, a SAHARA packet or a READ_DATA answer
 // Frames waiting for ABM, per channel. At boot the 53 clients' registrations and indications arrive faster than ABM reads; with 64 the
@@ -1011,6 +1012,14 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
       cbq_private_answer(sdu, r.service, r.cid, CBE_ERR_NO_MEMORY, nullptr, 0, bb_out, sizeof bb_out);
     if (!n) return 0;
     if (n != CBE_DEFERRED) bb_push(channel, bb_out, n);
+    return 1;
+  }
+  // The mute button: the DSP carries the call's sound here, so it mutes (board/sm7150_adsp.c).
+  const int muted = cbv_set_mute(r.service, sdu, r.len);
+  if (muted >= 0 && hakios_voice_mute) {
+    hakios_voice_mute(muted != 0);
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
     return 1;
   }
   // Carrier bundle files (coachz_bb_data.h): accepted and dropped, each segment acknowledged with the next segment number.
