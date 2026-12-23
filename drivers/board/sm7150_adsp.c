@@ -3729,6 +3729,7 @@ amps_ready(int volume, bool stereo)
 }
 
 static void macros_poll(void);
+extern void hakios_jack_start(void);            /* sm7150_jack.c */
 
 static void
 step_tone(bool darwin)
@@ -3836,6 +3837,7 @@ step_tone(bool darwin)
 		}
 		hakios_audio_set_sink("the Pixel 4a's bottom speaker, through the audio DSP", darwin_sink);
 		mic_make_node();
+		hakios_jack_start();
 		say("adsp: sound: DARWIN'S SOUND GOES TO THE SPEAKER from here on (amplifier %d dB down%s)\n", -volume,
 		    dead ? "; THE AMPLIFIER IS NOT READY: nothing will be heard" : "");
 		while (wrote) {

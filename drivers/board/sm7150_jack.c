@@ -13,12 +13,15 @@
  * RX macro read with that one alone was an SError on 2026-11-27) and their own clocks: hakios_lpass_macros() in sm7150_adsp.c
  * asks the DSP for them, and nothing here is touched unless it said yes.
  *
- * By hand so far, nothing at a start: sysctl kern.hakios.jack_check=N
+ * boot-arg jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the
+ * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin does not know of the headphones yet.
+ *
+ * By hand (with jack=0, or after jack_check=0): sysctl kern.hakios.jack_check=N
  *   1   the TX bus up, the codec out of reset, its ID read; all undone
  *   2   ... and the plug detector watched for kern.hakios.jack_secs (60): kern.hakios.jack is 0 empty, 1 headphones, 2 headset
  *   3   the RX macro's registers read and the RX bus up, the codec's second device looked for; all undone. No sound.
  *   4   as 2, and while a plug is in, the sound goes to it instead of the speaker: first two seconds of a tone, left then right, then
- *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-40; Android's is -10).
+ *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-20; Android's is -10).
  * What a run found: kern.hakios.jack_log.
  *
  * The way of the samples: the DSP's stream -> AFE port 0xb030 (RX_CDC_DMA_RX_0) -> the RX macro's inputs RX0 and RX1 -> its two
@@ -35,6 +38,7 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
 #include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -64,7 +68,8 @@ static uint32_t jack_log_used;
 static uint32_t jack_secs = 60;
 static int jack_state = -1;
 static uint32_t jack_running;           /* one run at a time */
-static int jack_volume = -40;
+static int jack_volume = -20;
+static volatile bool jack_stop;
 static bool lax;                        /* the headphones' steps: what does not read back is said, not a stop */
 static bool broken;                     /* something did not read back: no more steps, only the way back */
 
@@ -80,6 +85,9 @@ say(const char *format, ...)
 	va_end(args);
 	printf("jack: %s\n", line);
 	length = (uint32_t)strlen(line);
+	if (jack_log_used + length + 2 > sizeof(jack_log)) {
+		jack_log_used = 0;                      /* full: from the beginning again */
+	}
 	if (jack_log_used + length + 2 <= sizeof(jack_log)) {
 		memcpy(jack_log + jack_log_used, line, length);
 		jack_log[jack_log_used + length] = '\n';
@@ -686,7 +694,7 @@ sound_down(void)
 }
 
 static bool
-sound_up(void)
+sound_up(bool tone)
 {
 	bool up;
 
@@ -718,8 +726,8 @@ sound_up(void)
 	for (uint32_t n = 0; n < 2; n++) {
 		wr(RX(n), rd(RX(n)) & ~0x10u);          /* and heard */
 	}
-	hakios_jack_tone = 200;
-	say("THE HEADPHONES ARE ON at %d dB: a tone left, then right, then the phone's sound", volume_now);
+	hakios_jack_tone = tone ? 200 : 0;
+	say("THE HEADPHONES ARE ON at %d dB%s", volume_now, tone ? ": a tone left, then right, then the phone's sound" : "");
 	return true;
 }
 
@@ -740,8 +748,9 @@ sound_look(void)
 }
 
 static void
-mbhc_watch(bool with_sound)
+mbhc_watch(uint32_t level)
 {
+	const bool with_sound = level >= 4, automatic = level == 5;
 	uint8_t last = 0;
 	bool first = true;
 	uint32_t looked = 0;
@@ -750,8 +759,8 @@ mbhc_watch(bool with_sound)
 		say("the plug detector could not be set up");
 		return;
 	}
-	say("the plug detector is on; watching for %u s", jack_secs);
-	for (uint32_t ms = 0; ms < jack_secs * 1000 && !broken; ms += 100) {
+	say("the plug detector is on; watching %s", automatic ? "from now on" : "for kern.hakios.jack_secs");
+	for (uint32_t ms = 0; (automatic || ms < jack_secs * 1000) && !broken && !jack_stop; ms += 100) {
 		uint8_t now = 0;
 
 		if (!bus_read(&tx_bus, MBHC_RESULT, &now)) {
@@ -773,7 +782,7 @@ mbhc_watch(bool with_sound)
 				jack_state = mv >= 113 && mv <= 2650 ? 2 : 1;
 				say("%u.%u s: A PLUG IS IN (%#x), %d mV on its microphone ring: %s", ms / 1000, ms / 100 % 10, now, mv,
 				    jack_state == 2 ? "a headset" : "headphones");
-				if (with_sound && !broken && sound_up()) {
+				if (with_sound && !broken && sound_up(!automatic)) {
 					looked = ms + 500;
 				}
 			}
@@ -808,6 +817,7 @@ jack_thread(void *parameter, __unused wait_result_t result)
 	};
 
 	broken = lax = false;
+	jack_stop = false;
 	say("run %u: the DSP is asked for the macros' clocks", level);
 	if (!hakios_lpass_macros(level == 3 ? 3 : 1)) {
 		say("the clocks were not given: nothing is touched");
@@ -839,8 +849,8 @@ jack_thread(void *parameter, __unused wait_result_t result)
 	if (level >= 2 && !codec_sets(codec_init, sizeof(codec_init) / sizeof(codec_init[0]))) {
 		goto back;
 	}
-	if (level == 2 || level == 4) {
-		mbhc_watch(level == 4);
+	if (level == 2 || level >= 4) {
+		mbhc_watch(level);
 	} else if (level == 3 && bus_up(&rx_bus)) {
 		(void)bus_find(&rx_bus);
 	}
@@ -857,6 +867,25 @@ over:
 	thread_terminate(current_thread());
 }
 
+/* sm7150_adsp.c: Darwin's sound runs */
+void hakios_jack_start(void);
+void
+hakios_jack_start(void)
+{
+	uint32_t on = 1;
+	thread_t thread;
+
+	PE_parse_boot_argn("jack", &on, sizeof(on));
+	if (on == 0 || __atomic_exchange_n(&jack_running, 1, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (kernel_thread_start(jack_thread, (void *)5, &thread) != KERN_SUCCESS) {
+		__atomic_store_n(&jack_running, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	thread_deallocate(thread);
+}
+
 static int
 sysctl_jack_check SYSCTL_HANDLER_ARGS
 {
@@ -871,8 +900,12 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
 		return ENODEV;          /* (the Pixel 4a's parts, as in sm7150_adsp.c) */
 	}
-	if (value < 1 || value > 4) {
+	if (value > 4) {
 		return EINVAL;
+	}
+	if (value == 0) {
+		jack_stop = true;
+		return 0;
 	}
 	if (__atomic_exchange_n(&jack_running, 1, __ATOMIC_ACQUIRE) != 0) {
 		return EBUSY;
@@ -887,7 +920,7 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, jack_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_jack_check, "I",
-    "the headphone jack by hand: 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus, 4 the sound too");
+    "the headphone jack by hand: 0 what runs is ended, 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus, 4 the sound too");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_volume, 0, "jack_check=4: the headphones' volume, -84 to 0 dB (Android's: -10)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_secs, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_secs, 0, "jack_check=2: how long the detector is watched");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack, CTLFLAG_RD | CTLFLAG_LOCKED, &jack_state, 0, "-1 not watched, 0 empty, 1 headphones, 2 a headset");
