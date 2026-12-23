@@ -587,7 +587,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #else
  		__builtin_arm_wfi();
  #endif
-@@ -1275,6 +1296,27 @@ cpu_machine_idle_init(boolean_t from_boot)
+@@ -1275,6 +1296,51 @@ cpu_machine_idle_init(boolean_t from_boot)
  	clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
  }
  
@@ -596,6 +596,30 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +void (*hakios_idle_enter)(int cpu, uint64_t deadline, bool big);
 +void (*hakios_idle_resumed)(int cpu);
 +uint64_t hakios_sigp_count[MAX_CPUS][13];
++
++/*
++ * hakios: how the calling processor comes back from a power-down in the system's sleep: as from an idle (IDLE), into the loop
++ * that waits there (bsd/dev/board/cpuidle.c sleep_core()), or as cpu_sleep() left it. That loop is on the interrupt stack
++ * itself (processor_offline_intstack()), where the reset path starts at the top: it gets a stack of its own meanwhile.
++ */
++void hakios_sleep_reset_handler(bool idle);
++void
++hakios_sleep_reset_handler(bool idle)
++{
++	static uint8_t stack[16384] __attribute__((aligned(16)));
++	static vm_offset_t intstack_top;
++	cpu_data_t *cdp = getCpuDatap();
++
++	if (idle && intstack_top == 0) {
++		intstack_top = cdp->intstack_top;
++		cdp->intstack_top = (vm_offset_t)(stack + sizeof(stack));
++	} else if (!idle && intstack_top != 0) {
++		cdp->intstack_top = intstack_top;
++		intstack_top = 0;
++	}
++	cdp->cpu_reset_handler = idle ? (uintptr_t)ml_static_vtop((vm_offset_t)&resume_idle_cpu) : (uintptr_t)start_cpu_paddr;
++	clean_dcache((vm_offset_t)cdp, sizeof(cpu_data_t), FALSE);
++}
 +
 +/* hakios: a core's interrupts so far -- all, from other cores (by SIGP bit, [12] none), its timer's (kern.hakios.cpuidle) */
 +void hakios_cpu_wakes(int cpu, uint64_t *irq, uint64_t *timer, uint64_t sigp[13]);

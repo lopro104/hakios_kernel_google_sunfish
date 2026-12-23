@@ -518,6 +518,45 @@ gic_v3_irq_sleep_exit(void)
 	__builtin_arm_isb(ISB_SY);
 }
 
+/*
+ * A processor that is powered down asleep is woken by any enabled SPI routed to it, whatever the priority mask was: so
+ * only INTID stays enabled meanwhile, the others are as if masked. What they were is what gic_v3_irq_sleep_pending()
+ * goes by. gic_v3_irq_sleep_all() puts them back. (No other processor runs then.)
+ */
+static uint32_t gic_sleep_was[32];
+static bool gic_sleep_masked;
+
+void
+gic_v3_irq_sleep_only(uint32_t intid)
+{
+	for (uint32_t n = 1; n < 32 && 32 * n <= gic_intid_most; n++) {
+		uint32_t keep = intid / 32 == n ? 1u << (intid % 32) : 0;
+
+		gic_sleep_was[n] = gic_read32(gicd_base + GICD_ISENABLER(n));
+		gic_write32(gicd_base + GICD_ICENABLER(n), gic_sleep_was[n] & ~keep);
+		if (keep != 0) {
+			gic_write32(gicd_base + GICD_ISENABLER(n), keep);
+		}
+	}
+	gic_sleep_masked = true;
+	while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+	}
+	__builtin_arm_dsb(DSB_SY);
+}
+
+void
+gic_v3_irq_sleep_all(void)
+{
+	if (!gic_sleep_masked) {
+		return;
+	}
+	for (uint32_t n = 1; n < 32 && 32 * n <= gic_intid_most; n++) {
+		gic_write32(gicd_base + GICD_ISENABLER(n), gic_sleep_was[n]);
+	}
+	gic_sleep_masked = false;
+	__builtin_arm_dsb(DSB_SY);
+}
+
 uint32_t
 gic_v3_vtimer_intid(void)
 {
@@ -557,7 +596,8 @@ gic_v3_irq_sleep_pending(void)
 			}
 			continue;
 		}
-		if (intid != 0 && gic_spi[i].wakes && (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & bit) &&
+		if (intid != 0 && gic_spi[i].wakes &&
+		    ((gic_sleep_masked && intid < 1024 ? gic_sleep_was[intid / 32] : gic_read32(gicd_base + GICD_ISENABLER(intid / 32))) & bit) &&
 		    (gic_read32(gicd_base + GICD_ISPENDR(intid / 32)) & bit)) {
 			return intid;
 		}

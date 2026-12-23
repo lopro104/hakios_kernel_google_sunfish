@@ -175,6 +175,98 @@ idle_enter(int cpu, uint64_t deadline, bool big)
 	}
 }
 
+/*
+ * The system's sleep (osfmk/arm64/psci_smp.c psci_smp_sleep_boot_cpu(), hakios_sleep_core): the boot processor powered down
+ * between its looks. Its frame of the timer is 0, the one the cores' idle leaves alone (it is not in cpuidle's mask). It
+ * goes down from the middle of a loop and has to come back to it: what the loop's code expects a call to leave alone
+ * (x19-x30, sp, d8-d15) is put into memory, the reset path brings the processor up as after an idle -- on a stack
+ * of its own, the loop is on the interrupt stack (hakios_sleep_reset_handler()) -- and idle_resumed() goes back into the loop from there, as if the call returned 1.
+ */
+extern int64_t hakios_sleep_suspend(uint64_t *context, uint32_t power_state);
+extern void hakios_sleep_resume(uint64_t *context) __attribute__((noreturn));
+__asm__ (
+	".text\n"
+	".p2align 2\n"
+	".globl _hakios_sleep_suspend\n"
+	"_hakios_sleep_suspend:\n"
+	"	stp x19, x20, [x0]\n"
+	"	stp x21, x22, [x0, #16]\n"
+	"	stp x23, x24, [x0, #32]\n"
+	"	stp x25, x26, [x0, #48]\n"
+	"	stp x27, x28, [x0, #64]\n"
+	"	stp x29, x30, [x0, #80]\n"
+	"	mov x9, sp\n"
+	"	str x9, [x0, #96]\n"
+	"	stp d8, d9, [x0, #112]\n"
+	"	stp d10, d11, [x0, #128]\n"
+	"	stp d12, d13, [x0, #144]\n"
+	"	stp d14, d15, [x0, #160]\n"
+	"	mov w0, w1\n"
+	"	b _psci_smp_cpu_suspend\n"
+	".p2align 2\n"
+	".globl _hakios_sleep_resume\n"
+	"_hakios_sleep_resume:\n"
+	"	ldp x19, x20, [x0]\n"
+	"	ldp x21, x22, [x0, #16]\n"
+	"	ldp x23, x24, [x0, #32]\n"
+	"	ldp x25, x26, [x0, #48]\n"
+	"	ldp x27, x28, [x0, #64]\n"
+	"	ldp x29, x30, [x0, #80]\n"
+	"	ldr x9, [x0, #96]\n"
+	"	ldp d8, d9, [x0, #112]\n"
+	"	ldp d10, d11, [x0, #128]\n"
+	"	ldp d12, d13, [x0, #144]\n"
+	"	ldp d14, d15, [x0, #160]\n"
+	"	mov sp, x9\n"
+	"	mov x0, #1\n"
+	"	ret\n"
+);
+
+extern int64_t (*hakios_sleep_core)(uint64_t ticks);
+extern uint32_t hakios_sleep_deep, hakios_sleep_brought_by;
+extern void hakios_sleep_reset_handler(bool idle);
+extern void gic_v3_irq_sleep_only(uint32_t intid);
+extern void gic_v3_irq_sleep_all(void);
+#define SLEEP_CORE              0
+#define SLEEP_INTID             (32 + 8 + SLEEP_CORE)
+
+static uint64_t sleep_context[22] __attribute__((aligned(16)));
+static volatile bool sleep_is_down;
+static bool sleep_begun;
+
+static int64_t
+sleep_core(uint64_t ticks)
+{
+	struct idle_core *c = &idle_cores[SLEEP_CORE];
+	int64_t rc;
+
+	if (ticks == 0) {
+		if (sleep_begun) {
+			sleep_begun = false;
+			frame_disarm(c);
+			gic_v3_irq_sleep_all();
+			hakios_sleep_reset_handler(false);
+		}
+		return 0;
+	}
+	if (!sleep_begun) {
+		sleep_begun = true;
+		gic_v3_irq_sleep_only(SLEEP_INTID);
+		hakios_sleep_reset_handler(true);
+	}
+	/* (the processor's own timer quiet: the way back switches it on again, and what it was last set for is long past) */
+	__builtin_arm_wsr64("CNTV_CTL_EL0", 2);
+	__builtin_arm_isb(15);
+	*(volatile uint32_t *)(c->frame + CNTP_TVAL) = ticks > 0x7fffffffull ? 0x7fffffffu : (uint32_t)ticks;
+	*(volatile uint32_t *)(c->frame + CNTP_CTL) = CNTP_CTL_ENABLE;
+	sleep_is_down = true;
+	__builtin_arm_dsb(15);   /* dsb sy */
+	rc = hakios_sleep_suspend(sleep_context, hakios_sleep_deep);
+	sleep_is_down = false;
+	frame_disarm(c);
+	return rc;
+}
+
 static void
 idle_resumed(int cpu)
 {
@@ -182,6 +274,10 @@ idle_resumed(int cpu)
 	uint64_t ns;
 
 	gic_v3_irq_cpu_resume();
+	if (cpu == SLEEP_CORE && sleep_is_down) {
+		hakios_sleep_brought_by = __builtin_arm_rsr64("ICC_HPPIR1_EL1") & 0xffffff;
+		hakios_sleep_resume(sleep_context);
+	}
 	if (cpu < 0 || cpu >= IDLE_CORES || !idle_cores[cpu].ready) {
 		return;
 	}
@@ -252,6 +348,12 @@ hakios_cpuidle_start(void)
 			idle_core_setup(cpu);
 		}
 	}
+	if (!(idle_mask & (1u << SLEEP_CORE)) && !idle_cores[SLEEP_CORE].ready) {
+		idle_core_setup(SLEEP_CORE);            /* (its frame alone: idle_enter() goes by the mask) */
+		if (idle_cores[SLEEP_CORE].ready) {
+			hakios_sleep_core = sleep_core;
+		}
+	}
 	hakios_idle_resumed = idle_resumed;
 	__builtin_arm_dmb(11);   /* dmb ish */
 	hakios_idle_enter = idle_enter;
@@ -294,6 +396,30 @@ sysctl_cpuidle SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_DECL(_kern_hakios);
+
+/* kern.hakios.sleep_deep: the power state the boot processor sleeps in: 0 WFI, or one of the stock device tree's for a core */
+static int
+sysctl_sleep_deep SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	unsigned value = hakios_sleep_deep;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && value != 0x40000003u && value != 0x40000004u) {
+		return EINVAL;
+	}
+	if (value != 0 && hakios_sleep_core == NULL) {
+		return ENOTSUP;
+	}
+	hakios_sleep_deep = value;
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_deep, "IU",
+    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail");
 
 extern size_t hakios_wakewho_print(char *out, size_t size);     /* osfmk/kern/timer_call.c, boot-arg wakewho=1 */
 

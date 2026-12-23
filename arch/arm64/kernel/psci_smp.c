@@ -548,6 +548,8 @@ extern uint32_t gic_v3_vtimer_intid(void);
 static struct {
 	uint32_t sleeps, by_button, by_alarm, by_interrupt, by_other, last_interrupt, last_ms, readings;
 	uint64_t asleep_ms;
+	uint32_t downs, misses;
+	int64_t  down_rc;
 	int64_t  ma_sum;
 	int      last_ma;
 	const char *last_reason;
@@ -569,6 +571,17 @@ void (*hakios_sleep_memory)(bool asleep);
 /* every group of cores at its lowest clock, and back (bsd/dev/board/cpufreq.c sets it) */
 extern void (*hakios_sleep_cores)(bool asleep);
 void (*hakios_sleep_cores)(bool asleep);
+/*
+ * The boot processor itself powered down between two looks, not only in WFI (bsd/dev/board/cpuidle.c sets it, kern.hakios.sleep_deep
+ * says whether and how deep): down for TICKS of the counter. 1: it was, and is back; 0: it came back at once, it never
+ * was; below 0: the firmware's refusal. With 0 ticks: the sleep is over, everything as it was before.
+ */
+extern int64_t (*hakios_sleep_core)(uint64_t ticks);
+int64_t (*hakios_sleep_core)(uint64_t ticks);
+extern uint32_t hakios_sleep_deep, hakios_sleep_brought_by;
+uint32_t hakios_sleep_brought_by;       /* the interrupt that brought it up again (its wake timer's is 40; 1023 none) */
+TUNABLE_WRITEABLE(uint32_t, hakios_sleep_deep, "sleep_deep", 0);
+#define PSCI_SLEEP_DEEP_MISSES  20              /* so many in a row that never were: WFI for the rest of this sleep */
 extern uint64_t wake_abstime;
 extern void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys);
 
@@ -598,7 +611,9 @@ psci_smp_sleep_boot_cpu(void)
 	uint64_t began, now, next, last_alive, wake_at = 0, test_at = 0, pending = 0, isr = 0, iar, other = 0;
 	uint32_t after = 0, others_on = 0, looks = 0, early = 0, others = 0, woken_by = 0, readings = 0;
 	int64_t ma_sum = 0;
-	bool memory_down, cores_down;
+	bool memory_down, cores_down, deep;
+	uint32_t downs = 0, misses = 0, missed = 0;
+	int64_t down_rc = 0;
 	const char *reason = NULL;
 	char line[256];
 
@@ -658,10 +673,35 @@ psci_smp_sleep_boot_cpu(void)
 	if (cores_down) {
 		hakios_sleep_cores(true);
 	}
+	deep = hakios_sleep_deep != 0 && hakios_sleep_core != NULL;
 	next = now + tick;
 	while (reason == NULL) {
 		bool feed;
 
+		if (deep) {
+			if (downs + missed == 0) {
+				loader_log_line("hakios: sleep: the boot processor powers down\n");
+			}
+			down_rc = hakios_sleep_core(next - now);
+			if (down_rc == 1) {
+				if (downs++ == 0) {
+					loader_log_line("hakios: sleep: the boot processor is back\n");
+				}
+				misses = 0;
+				gic_v3_irq_sleep_enter();       /* (the priority mask went with the CPU interface) */
+			} else {
+				missed++;
+				if (down_rc < 0 || ++misses >= PSCI_SLEEP_DEEP_MISSES) {
+					deep = false;
+					(void)hakios_sleep_core(0);
+				}
+			}
+			now = psci_sleep_counter();
+			if (now + frequency / 500 < next) {
+				continue;
+			}
+			goto look;
+		}
 		__builtin_arm_wsr64("CNTV_CVAL_EL0", next);
 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE);
 		__builtin_arm_isb(ISB_SY);
@@ -692,6 +732,7 @@ psci_smp_sleep_boot_cpu(void)
 		}
 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
 		__builtin_arm_isb(ISB_SY);
+look:
 		looks++;
 		next = now + tick;
 		feed = now - last_alive >= alive;
@@ -719,6 +760,9 @@ psci_smp_sleep_boot_cpu(void)
 			}
 		}
 	}
+	if (deep) {
+		(void)hakios_sleep_core(0);
+	}
 	if (cores_down) {
 		hakios_sleep_cores(false);
 	}
@@ -741,6 +785,9 @@ psci_smp_sleep_boot_cpu(void)
 	sleep_record.last_ms = (uint32_t)((now - began) * 1000 / frequency);
 	sleep_record.asleep_ms += sleep_record.last_ms;
 	sleep_record.last_reason = reason;
+	sleep_record.downs = downs;
+	sleep_record.misses = missed;
+	sleep_record.down_rc = down_rc;
 	if (woken_by != 0) {
 		sleep_record.by_interrupt++;
 		sleep_record.last_interrupt = woken_by;
@@ -762,12 +809,14 @@ int
 hakios_sleep_say(char *out, size_t size)
 {
 	return snprintf(out, size, "%u sleeps, %llu s asleep in all; woken by the power button %u, an alarm %u, an interrupt %u "
-	    "(the last %u), else %u; the last sleep %u.%u s, ended by %s, %d mA; all %lld mA over %u readings",
+	    "(the last %u), else %u; the last sleep %u.%u s, ended by %s, %d mA; all %lld mA over %u readings; the core powered down "
+	    "%u times in the last, not %u (the last answer %lld), brought up by %u",
 	    sleep_record.sleeps, sleep_record.asleep_ms / 1000, sleep_record.by_button, sleep_record.by_alarm,
 	    sleep_record.by_interrupt, sleep_record.last_interrupt, sleep_record.by_other, sleep_record.last_ms / 1000,
 	    sleep_record.last_ms / 100 % 10, sleep_record.last_reason != NULL ? sleep_record.last_reason : "nothing",
 	    sleep_record.last_ma, sleep_record.readings != 0 ? sleep_record.ma_sum / sleep_record.readings : 0LL,
-	    sleep_record.readings);
+	    sleep_record.readings, sleep_record.downs, sleep_record.misses, sleep_record.down_rc,
+	    hakios_sleep_brought_by);
 }
 
 /*
