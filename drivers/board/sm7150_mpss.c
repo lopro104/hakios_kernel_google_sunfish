@@ -7013,7 +7013,7 @@ ew_a80211_scanrec(uint8_t out[1160], unsigned k)
 	}
 }
 
-static uint32_t g_hotspot;              /* boot-arg / kern.hakios.wlan_hotspot: iOS is told that the radio can be an access point */
+static uint32_t g_hotspot = 1;          /* boot-arg wlan_hotspot / kern.hakios.wlan_hotspot, 0: iOS is not told that the radio can be an access point */
 static bool ap_en0_request(bool set, struct sweet_a80211req *rq, int *error);
 static void ap_if_create(void);
 
