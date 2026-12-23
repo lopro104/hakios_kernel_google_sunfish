@@ -180,7 +180,7 @@ mach_absolute_time(void)
 
 #define FAKE_SINK       1000    /* the file descriptor /dev/hakios-audio is given as */
 static int ioctls;
-static uint32_t ioctl_below, ioctl_muted, ioctl_receiver, ioctl_headphones;
+static uint32_t ioctl_below, ioctl_muted, ioctl_receiver, ioctl_headphones, ioctl_ears_below;
 static int fake_jack = -1;              /* the kernel's jack: -1 this phone has none; a wait for its change ends at once, with an error */
 static int16_t sink_last[2];            /* the last frame written to it */
 static size_t sink_frames;
@@ -224,6 +224,10 @@ test_ioctl(int fd, unsigned long request, ...)
 			return -1;
 		}
 		v[0] = (uint32_t)fake_jack;
+		return 0;
+	}
+	if (request == _IOW('r', 5, uint64_t)) {   /* HAKIOS_AUDIO_SET_HEADPHONES_VOLUME */
+		ioctl_ears_below = v[1] ? UINT32_MAX : v[0];
 		return 0;
 	}
 	ioctls++;
@@ -510,10 +514,25 @@ scenario_headphones(void)
 	CHECK((*d)->GetPropertyData(d, OBJECT_JACK, 0, &class, 0, NULL, 4, &size, &word) == 0 && word == kAudioJackControlClassID, "a jack");
 	CHECK((*d)->GetPropertyData(d, OBJECT_JACK, 0, &mute, 0, NULL, 4, &size, &word) == 0 && word == 1, "the plug is in: %u", word);
 	CHECK((*d)->SetPropertyData(d, OBJECT_JACK, 0, &mute, 0, NULL, 4, &word) != 0, "the plug can be set");
-	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &owned, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 24 &&
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &owned, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 32 &&
 	    objects[4] == OBJECT_HEADPHONES_MUTE && objects[5] == OBJECT_JACK, "the codec's objects: %u bytes", size);
 	CHECK((*d)->GetPropertyData(d, OBJECT_HEADPHONES_MUTE, 0, &element, 0, NULL, 4, &size, &word) == 0 && word == 1, "element %u", word);
 	CHECK(format_of(OBJECT_CODEC_OUTPUT).mChannelsPerFrame == 2, "stereo");
+	for (AudioObjectID object = OBJECT_HEADPHONES_VOLUME; object <= OBJECT_HEADPHONES_VOLUME_1; object++) {
+		AudioObjectPropertyAddress db = { kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 };
+		AudioObjectPropertyAddress range = { kAudioLevelControlPropertyDecibelRange, kAudioObjectPropertyScopeGlobal, 0 };
+		AudioValueRange r;
+		Float32 level = -10, now = 0;
+		int spoken = ioctls;
+
+		CHECK((*d)->GetPropertyData(d, object, 0, &element, 0, NULL, 4, &size, &word) == 0 && word == object - OBJECT_HEADPHONES_VOLUME,
+		    "element %u", word);
+		CHECK((*d)->GetPropertyData(d, object, 0, &range, 0, NULL, sizeof(r), &size, &r) == 0 && r.mMinimum <= -30 && r.mMaximum == 2,
+		    "the range VirtualAudio has: %f to %f", r.mMinimum, r.mMaximum);
+		CHECK((*d)->SetPropertyData(d, object, 0, &db, 0, NULL, 4, &level) == 0 && ioctl_ears_below == 96 && ioctls == spoken,
+		    "12 dB under the loudest: %u eighths, the speaker's left alone", ioctl_ears_below);
+		CHECK((*d)->GetPropertyData(d, object, 0, &db, 0, NULL, 4, &size, &now) == 0 && fabsf(now - level) < 0.01f, "reads %f", now);
+	}
 	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, stereo);
 	CHECK(sink_frames == 0, "muted headphones are heard");
 	word = 0;

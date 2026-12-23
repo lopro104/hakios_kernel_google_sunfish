@@ -44,8 +44,9 @@ _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (
 /* ioctl(HAKIOS_AUDIO_WAIT_JACK): given the state last seen (any other number at first), it returns when the headphone jack's is
  * another one: 0 empty, 1 headphones, 2 a headset. ENODEV: this phone has no jack that works. */
 #define HAKIOS_AUDIO_WAIT_JACK _IOWR('r', 3, uint32_t)
-/* ioctl(HAKIOS_AUDIO_SET_HEADPHONES): 1 while Darwin's route is the headphones: the samples then have their volume already */
+/* ioctl(HAKIOS_AUDIO_SET_HEADPHONES): 1 while Darwin's route is the headphones: their volume is then the next one's, else the speakers' */
 #define HAKIOS_AUDIO_SET_HEADPHONES _IOW('r', 4, uint32_t)
+#define HAKIOS_AUDIO_SET_HEADPHONES_VOLUME _IOW('r', 5, struct hakios_audio_volume)
 
 #ifdef KERNEL
 #include <stdbool.h>
@@ -63,6 +64,7 @@ bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 bool hakios_audio_receiver(void);
 /* Darwin's route is the headphones (HAKIOS_AUDIO_SET_HEADPHONES) */
 bool hakios_audio_headphones(void);
+void hakios_audio_headphones_volume(uint32_t *below, bool *muted);
 /* drivers/board/sm7150_jack.c: there is a jack and it is watched (jack=1); it says each change here, for Darwin */
 bool hakios_jack_here(void);
 void hakios_audio_set_jack(uint32_t state);

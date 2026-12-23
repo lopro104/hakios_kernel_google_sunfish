@@ -259,12 +259,23 @@ static bool volume_muted;
 
 static bool receiver;                   /* Darwin's route is the earpiece */
 static bool headphones;                 /* ... the headphones */
+static uint32_t headphones_below = 24 * 8;      /* their volume, until Darwin sets it */
+static bool headphones_muted;
 static uint32_t jack;                   /* what is in the jack (HAKIOS_AUDIO_WAIT_JACK) */
 
 bool
 hakios_audio_headphones(void)
 {
 	return __atomic_load_n(&headphones, __ATOMIC_RELAXED);
+}
+
+void
+hakios_audio_headphones_volume(uint32_t *below, bool *muted)
+{
+	lck_mtx_lock(&audio_lock);
+	*below = headphones_below;
+	*muted = headphones_muted;
+	lck_mtx_unlock(&audio_lock);
 }
 
 void
@@ -324,12 +335,19 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 		}
 		return 0;
 	}
-	if (command != HAKIOS_AUDIO_SET_VOLUME) {
+	if (command != HAKIOS_AUDIO_SET_VOLUME && command != HAKIOS_AUDIO_SET_HEADPHONES_VOLUME) {
 		return ENOTTY;
 	}
 	if (volume->below > HAKIOS_AUDIO_BELOW_MOST) {
 		/* (any process may open the node: a value that wraps the driver's sum would undo the ceiling under it) */
 		return EINVAL;
+	}
+	if (command == HAKIOS_AUDIO_SET_HEADPHONES_VOLUME) {
+		lck_mtx_lock(&audio_lock);
+		headphones_below = volume->below;
+		headphones_muted = volume->muted != 0;
+		lck_mtx_unlock(&audio_lock);
+		return 0;
 	}
 	lck_mtx_lock(&audio_lock);
 	/* (said when it changes: any process may open the node, and one setting the same level in a loop filled the log) */

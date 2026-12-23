@@ -207,9 +207,11 @@ enum {
 	OBJECT_BASEBAND, OBJECT_BASEBAND_OUTPUT, OBJECT_BASEBAND_INPUT, /* ... and the radio's end of a phone call */
 	OBJECT_HEADPHONES_MUTE,         /* the codec output's other mute control: the headphones' */
 	OBJECT_JACK,                    /* ... and its jack control: whether a plug is in */
-	OBJECT_LAST = OBJECT_JACK
+	OBJECT_HEADPHONES_VOLUME, OBJECT_HEADPHONES_VOLUME_1,   /* ... and their volume, on element 0 and on element 1 */
+	OBJECT_LAST = OBJECT_HEADPHONES_VOLUME_1
 };
 
+#define HEADPHONES_MOST_DB      2.0     /* the loudest of the headphones' range as VirtualAudio has it for its mix of hardware and software (-30 to 2) */
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
 
 struct device {
@@ -332,6 +334,7 @@ typedef int16_t mic_sample_t;
 static UInt32 receiver_muted = 1;       /* (read by the I/O threads without the lock: a word) */
 static UInt32 headphones_muted = 1, jack;       /* (as well) */
 static Boolean jack_here;
+static Float32 headphones_volume = 0.5f;
 static Float64 baseband_rate = HAKIOS_AUDIO_RATE;
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
 
@@ -368,6 +371,12 @@ db_to_scalar(Float32 db)
 	Float32 scalar = (Float32)(1.0 + db / VOLUME_RANGE_DB);
 
 	return !(scalar > 0) ? 0 : scalar > 1 ? 1 : scalar;
+}
+
+static bool
+is_headphones_volume(AudioObjectID object)
+{
+	return object == OBJECT_HEADPHONES_VOLUME || object == OBJECT_HEADPHONES_VOLUME_1;
 }
 
 /* The volume, to the kernel. With volume_lock held. */
@@ -546,7 +555,7 @@ struct value {
 	bool empty;
 	bool string;                    /* a CFString: whoever is given it gets a reference of their own */
 	union {
-		UInt32 words[8];
+		UInt32 words[10];
 		Float64 number;
 		Float32 decimal;
 		CFStringRef string;
@@ -568,7 +577,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 #define LIST(x)         (v.u.words[v.size / sizeof(UInt32)] = (x), v.size += sizeof(UInt32))
 #define STRING(x)       (v.u.string = (x), v.string = true, v.size = sizeof(CFStringRef))
 #define FLOAT(x)        (v.u.decimal = (x), v.size = sizeof(Float32))
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || (is_headphones_volume(object) && jack_here)) {
+		const bool ears = object != OBJECT_SPEAKER_VOLUME;
+
 		switch (selector) {
 		case kAudioObjectPropertyBaseClass:
 			WORD(kAudioLevelControlClassID);
@@ -577,7 +588,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioVolumeControlClassID);
 			break;
 		case kAudioObjectPropertyOwner:
-			WORD(OBJECT_SPEAKER);
+			WORD(ears ? OBJECT_CODEC : OBJECT_SPEAKER);
 			break;
 		case kAudioObjectPropertyOwnedObjects:
 			v.empty = true;
@@ -586,17 +597,17 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioObjectPropertyScopeOutput);
 			break;
 		case kAudioControlPropertyElement:
-			WORD(0);
+			WORD(object == OBJECT_HEADPHONES_VOLUME_1);
 			break;
 		case kAudioLevelControlPropertyScalarValue:
-			FLOAT(volume);
+			FLOAT(ears ? headphones_volume : volume);
 			break;
 		case kAudioLevelControlPropertyDecibelValue:
-			FLOAT(scalar_to_db(volume));
+			FLOAT(scalar_to_db(ears ? headphones_volume : volume) + (ears ? (Float32)HEADPHONES_MOST_DB : 0));
 			break;
 		case kAudioLevelControlPropertyDecibelRange:
-			v.u.range.mMinimum = -VOLUME_RANGE_DB;
-			v.u.range.mMaximum = 0;
+			v.u.range.mMinimum = -VOLUME_RANGE_DB + (ears ? HEADPHONES_MOST_DB : 0);
+			v.u.range.mMaximum = ears ? HEADPHONES_MOST_DB : 0;
 			v.size = sizeof(AudioValueRange);
 			break;
 		case kAudioLevelControlPropertyConvertScalarToDecibels:
@@ -776,6 +787,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				if (jack_here) {
 					LIST(OBJECT_HEADPHONES_MUTE);
 					LIST(OBJECT_JACK);
+					LIST(OBJECT_HEADPHONES_VOLUME);
+					LIST(OBJECT_HEADPHONES_VOLUME_1);
 				}
 			}
 			v.empty = v.size == 0;
@@ -792,6 +805,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				if (jack_here) {
 					LIST(OBJECT_HEADPHONES_MUTE);
 					LIST(OBJECT_JACK);
+					LIST(OBJECT_HEADPHONES_VOLUME);
+					LIST(OBJECT_HEADPHONES_VOLUME_1);
 				}
 			}
 			v.empty = v.size == 0;
@@ -963,7 +978,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		return kAudioHardwareUnknownPropertyError;
 	}
 	/* the rate and the formats can be "set", to the ones there are; the volume can be set */
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || is_headphones_volume(object)) {
 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
 	} else if (object == OBJECT_CODEC_SOURCE) {
@@ -1002,14 +1017,16 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
-	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+	if ((object == OBJECT_SPEAKER_VOLUME || is_headphones_volume(object)) && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
 		/* what is in the buffer, converted where it is */
 		if (room < sizeof(Float32)) {
 			return kAudioHardwareBadPropertySizeError;
 		}
+		const Float32 most = object == OBJECT_SPEAKER_VOLUME ? 0 : (Float32)HEADPHONES_MOST_DB;
+
 		*(Float32 *)data = address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ?
-		    scalar_to_db(*(Float32 *)data) : db_to_scalar(*(Float32 *)data);
+		    scalar_to_db(*(Float32 *)data) + most : db_to_scalar(*(Float32 *)data - most);
 		*size = sizeof(Float32);
 		return 0;
 	}
@@ -1066,6 +1083,36 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		pthread_mutex_unlock(&volume_lock);
 		if (host != NULL) {
 			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
+		}
+		return 0;
+	}
+	if (is_headphones_volume(object)) {
+		AudioObjectPropertyAddress changed[2] = {
+			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
+			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 },
+		};
+		struct hakios_audio_volume v;
+		Float32 wanted;
+
+		if (size != sizeof(Float32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		wanted = *(const Float32 *)data;
+		wanted = address->mSelector == kAudioLevelControlPropertyDecibelValue ? db_to_scalar(wanted - (Float32)HEADPHONES_MOST_DB) :
+		    !(wanted > 0) ? 0 : wanted > 1 ? 1 : wanted;
+		v.below = (uint32_t)lround(-scalar_to_db(wanted) * 8);
+		v.muted = wanted <= 0;
+		pthread_mutex_lock(&volume_lock);
+		pthread_mutex_lock(&lock);
+		headphones_volume = wanted;
+		pthread_mutex_unlock(&lock);
+		if (sink < 0 || ioctl(sink, HAKIOS_AUDIO_SET_HEADPHONES_VOLUME, &v) < 0) {
+			say("hakios: audio: the headphones' volume %.3f could not be given to the kernel (%s)\n", wanted, strerror(errno));
+		}
+		pthread_mutex_unlock(&volume_lock);
+		if (host != NULL) {
+			host->PropertiesChanged(host, OBJECT_HEADPHONES_VOLUME, 2, changed);
+			host->PropertiesChanged(host, OBJECT_HEADPHONES_VOLUME_1, 2, changed);
 		}
 		return 0;
 	}

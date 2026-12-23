@@ -16,7 +16,7 @@
  * boot-arg jack=1 (the default; 0 off): from when the sound runs until the end the detector is watched, and while a plug is in the
  * sound goes to it (level 5, below); jack_check=0 ends that until the next start. Darwin is told of the plug (HAKIOS_AUDIO_WAIT_JACK;
  * jack_darwin=0: it is not) once the headphones play, and before they stop. The volume here is jack_volume, the most there is; while
- * Darwin's route is the headphones it is in the samples, else (its speaker's is the amplifiers') it is taken from here too.
+ * Darwin's route is the headphones theirs is under that, else its speaker's (which only the speaker's amplifiers have) is.
  *
  * By hand (with jack=0, or after jack_check=0): sysctl kern.hakios.jack_check=N
  *   1   the TX bus up, the codec out of reset, its ID read; all undone
@@ -589,10 +589,12 @@ volume_wanted(void)
 	uint32_t below = 0, generation = 0;
 	bool muted = false;
 
-	if (!hakios_audio_headphones() && hakios_audio_volume(&below, &muted, &generation)) {
-		return muted ? -84 : MIN(MAX(jack_volume - (int)(below / 8), -84), 0);
+	if (hakios_audio_headphones()) {
+		hakios_audio_headphones_volume(&below, &muted);
+	} else {
+		(void)hakios_audio_volume(&below, &muted, &generation);
 	}
-	return MIN(MAX(jack_volume, -84), 0);
+	return muted ? -84 : MIN(MAX(jack_volume - (int)(below / 8), -84), 0);
 }
 
 static void
