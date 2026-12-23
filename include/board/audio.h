@@ -38,6 +38,9 @@ struct hakios_audio_volume {
 #define HAKIOS_AUDIO_BELOW_MOST (120 * 8)       /* further under than any amplifier goes (EINVAL past it) */
 _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (the ioctl's number carries the size)");
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
+/* ioctl(HAKIOS_AUDIO_SET_RECEIVER): 1 while Darwin's route is the earpiece, 0 while it is not (a call's voice, which does
+ * not come through here, goes the same way) */
+#define HAKIOS_AUDIO_SET_RECEIVER _IOW('r', 2, uint32_t)
 
 #ifdef KERNEL
 #include <stdbool.h>
@@ -51,6 +54,8 @@ typedef uint32_t (*hakios_audio_sink_t)(const int16_t *frames, uint32_t count);
 void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
 /* The volume Darwin has set last (HAKIOS_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
+/* Darwin's route is the earpiece (HAKIOS_AUDIO_SET_RECEIVER) */
+bool hakios_audio_receiver(void);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */

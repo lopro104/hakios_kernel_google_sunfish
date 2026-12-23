@@ -38,6 +38,9 @@ struct hakios_audio_volume {
 #define HAKIOS_AUDIO_BELOW_MOST (120 * 8)       /* further under than any amplifier goes (EINVAL past it) */
 _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (the ioctl's number carries the size)");
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
+/* ioctl(HAKIOS_AUDIO_SET_RECEIVER): 1 while Darwin's route is the earpiece, 0 while it is not (a call's voice, which does
+ * not come through here, goes the same way) */
+#define HAKIOS_AUDIO_SET_RECEIVER _IOW('r', 2, uint32_t)
 
 #ifdef KERNEL
 #include <stdbool.h>

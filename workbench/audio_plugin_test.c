@@ -180,7 +180,9 @@ mach_absolute_time(void)
 
 #define FAKE_SINK       1000    /* the file descriptor /dev/hakios-audio is given as */
 static int ioctls;
-static uint32_t ioctl_below, ioctl_muted;
+static uint32_t ioctl_below, ioctl_muted, ioctl_receiver;
+static int16_t sink_last[2];            /* the last frame written to it */
+static size_t sink_frames;
 static char said_text[16384];
 
 static int
@@ -207,6 +209,10 @@ test_ioctl(int fd, unsigned long request, ...)
 		errno = EBADF;
 		return -1;
 	}
+	if (request == _IOW('r', 2, uint32_t)) {        /* HAKIOS_AUDIO_SET_RECEIVER */
+		ioctl_receiver = v[0];
+		return 0;
+	}
 	ioctls++;
 	ioctl_below = v[0];
 	ioctl_muted = v[1];
@@ -225,6 +231,10 @@ test_write(int fd, const void *data, size_t size)
 			said_text[have + size] = 0;
 		}
 		return write(2, data, size);
+	}
+	if (fd == FAKE_SINK && size >= 4) {
+		memcpy(sink_last, (const char *)data + size - 4, 4);
+		sink_frames += size / 4;
 	}
 	return fd == FAKE_SINK ? (ssize_t)size : (errno = EBADF, -1);
 }
@@ -264,7 +274,20 @@ properties_changed(AudioServerPlugInHostRef the_host, AudioObjectID object, UInt
 	return 0;
 }
 
-static const AudioServerPlugInHostInterface host_interface = { .PropertiesChanged = properties_changed };
+static UInt64 change_wanted;
+
+static OSStatus
+request_change(AudioServerPlugInHostRef the_host, AudioObjectID object, UInt64 action, void *info)
+{
+	(void)the_host;
+	(void)object;
+	(void)info;
+	change_wanted = action;
+	return 0;
+}
+
+static const AudioServerPlugInHostInterface host_interface = { .PropertiesChanged = properties_changed,
+	                                                       .RequestDeviceConfigurationChange = request_change };
 
 /* the plug-in as the HAL has it: the factory's answer, and Initialize() called */
 static AudioServerPlugInDriverRef
@@ -388,12 +411,69 @@ scenario_speaker_and_actuator(void)
 	CHECK(times_said("hakios: audio: playing\n") == 1, "said to play %u times", times_said("hakios: audio: playing\n"));
 }
 
+#ifdef HAKIOS_EARPIECE
+/*
+ * The earpiece: the codec's output is heard only while its mute control (element 3) is lifted, on its own channel and
+ * quieter, and the speaker's is not heard meanwhile; the kernel is told; the lists that hold every object are whole.
+ * The baseband's rate changes when the HAL says so, not before.
+ */
+static void
+scenario_earpiece(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	AudioObjectPropertyAddress mute = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioObjectPropertyAddress owned = { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioObjectPropertyAddress list = { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioObjectPropertyAddress rate = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, 0 };
+	static int16_t mono[600], stereo[1200];
+	UInt32 objects[16], size = 0, word;
+	Float64 hz = 16000;
+
+	CHECK((*d)->GetPropertyData(d, OBJECT_PLUGIN, 0, &list, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 20 &&
+	    objects[4] == OBJECT_BASEBAND, "the devices: %u bytes", size);
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &owned, 0, NULL, sizeof(objects), &size, objects) == 0 && size == 16 &&
+	    objects[0] == OBJECT_CODEC_OUTPUT && objects[3] == OBJECT_RECEIVER_MUTE, "the codec's objects: %u bytes", size);
+	for (int i = 0; i < 600; i++) {
+		mono[i] = 2000;
+		stereo[2 * i] = stereo[2 * i + 1] = 1000;
+	}
+#define MIX(device, stream, samples) CHECK((*d)->DoIOOperation(d, device, stream, 1, kAudioServerPlugInIOOperationWriteMix, 600, \
+	    NULL, samples, NULL) == 0, "a mix")
+	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, mono);
+	CHECK(sink_frames == 0, "a muted earpiece is heard: %zu frames", sink_frames);
+	MIX(OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, stereo);
+	CHECK(sink_frames == 600 && sink_last[0] == 1000 && sink_last[1] == 1000, "the speaker: %zu", sink_frames);
+	word = 0;
+	CHECK((*d)->SetPropertyData(d, OBJECT_RECEIVER_MUTE, 0, &mute, 0, NULL, 4, &word) == 0 && ioctl_receiver == 1, "unmuted");
+	MIX(OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, stereo);
+	CHECK(sink_frames == 600, "both play: %zu", sink_frames);
+	MIX(OBJECT_CODEC, OBJECT_CODEC_OUTPUT, mono);
+	CHECK(sink_frames == 1200 && sink_last[HAKIOS_EARPIECE] == 1000 && sink_last[!HAKIOS_EARPIECE] == 0, "the earpiece: %zu, %d %d",
+	    sink_frames, sink_last[0], sink_last[1]);
+	MIX(OBJECT_BASEBAND, OBJECT_BASEBAND_OUTPUT, mono);
+	CHECK(sink_frames == 1200, "the baseband's end is heard");
+	word = 1;
+	CHECK((*d)->SetPropertyData(d, OBJECT_RECEIVER_MUTE, 0, &mute, 0, NULL, 4, &word) == 0 && ioctl_receiver == 0, "muted");
+	CHECK((*d)->GetPropertyData(d, OBJECT_RECEIVER_MUTE, 0, &mute, 0, NULL, 4, &size, &word) == 0 && word == 1, "reads muted");
+	CHECK((*d)->SetPropertyData(d, OBJECT_BASEBAND, 0, &rate, 0, NULL, 8, &hz) == 0 && change_wanted == 16000 &&
+	    baseband_rate == HAKIOS_AUDIO_RATE, "asked of the HAL first");
+	CHECK((*d)->PerformDeviceConfigurationChange(d, OBJECT_BASEBAND, change_wanted, NULL) == 0 &&
+	    format_of(OBJECT_BASEBAND_INPUT).mSampleRate == 16000 && format_of(OBJECT_CODEC_OUTPUT).mSampleRate == HAKIOS_AUDIO_RATE,
+	    "then changed");
+	hz = 4000;
+	CHECK((*d)->SetPropertyData(d, OBJECT_BASEBAND, 0, &rate, 0, NULL, 8, &hz) != 0, "4 kHz taken");
+}
+#endif
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "volume", scenario_volume },
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
+#ifdef HAKIOS_EARPIECE
+		{ "earpiece", scenario_earpiece },
+#endif
 	};
 
 	if (argc < 2) {

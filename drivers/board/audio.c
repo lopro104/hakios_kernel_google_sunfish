@@ -257,12 +257,28 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
+static bool receiver;                   /* Darwin's route is the earpiece */
+
+bool
+hakios_audio_receiver(void)
+{
+	return __atomic_load_n(&receiver, __ATOMIC_RELAXED);
+}
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
 	const struct hakios_audio_volume *volume = (const struct hakios_audio_volume *)data;
 	bool same;
 
+	if (command == HAKIOS_AUDIO_SET_RECEIVER) {
+		bool wanted = *(const uint32_t *)(const void *)data != 0;
+
+		if (__atomic_exchange_n(&receiver, wanted, __ATOMIC_RELAXED) != wanted) {
+			printf("hakios-audio: Darwin's route: %s\n", wanted ? "the earpiece" : "not the earpiece");
+		}
+		return 0;
+	}
 	if (command != HAKIOS_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
