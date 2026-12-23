@@ -31,6 +31,7 @@
 #define AOP_RAM_SIZE    0x00100000u
 #define AOP_OFFSET_WORD 0x0c3f0004u
 #define RECORD_SIZE     32u
+extern int64_t psci_smp_stat(uint32_t power_state, unsigned what);      /* osfmk/arm64/psci_smp.c */
 #define TICKS_PER_MS    19200u
 
 static bool
@@ -184,7 +185,8 @@ static int
 sysctl_sleep_votes SYSCTL_HANDLER_ARGS
 {
 #pragma unused(arg1, arg2, oidp)
-	static vm_offset_t rsc, pdc;
+	static vm_offset_t rsc, pdc, apss;
+	static const uint32_t states[] = { 0x40000003u, 0x40000004u, 0x41000044u, 0x41002244u, 0x4100c244u };
 	const size_t size = 8192;
 	size_t at = 0;
 	uint32_t config, commands;
@@ -218,8 +220,9 @@ sysctl_sleep_votes SYSCTL_HANDLER_ARGS
 		for (uint32_t c = 0; c < commands; c++) {
 			const vm_offset_t cmd = set + c * RSC_CMD_STRIDE;
 
-			if (enabled & (1u << c)) {
-				at += (size_t)scnprintf(text + at, size - at, " [%x]=%x", rd(cmd + 0x34), rd(cmd + 0x38));
+			/* (after a sleep the sets are off again, but what became of each command stays: 0x100 sent, 0x10000 done) */
+			if ((enabled & (1u << c)) || (t >= 2 && rd(cmd + 0x34) != 0)) {
+				at += (size_t)scnprintf(text + at, size - at, " [%x]=%x(%x)", rd(cmd + 0x34), rd(cmd + 0x38), rd(cmd + 0x3c));
 			}
 		}
 	}
@@ -228,6 +231,29 @@ sysctl_sleep_votes SYSCTL_HANDLER_ARGS
 		if (rd(pdc + 0x10 + i / 32 * 4) & (1u << (i % 32))) {
 			at += (size_t)scnprintf(text + at, size - at, " %u(%u)", i, rd(pdc + 0x110 + i * 4));
 		}
+	}
+	/*
+	 * The PDC's marks of the application processors' last way down and up (vendor rpmh_master_stat.c, 0x0b221200): only a
+	 * way through the RSC sets them.
+	 */
+	{
+		static const char *const marks[4] = { "down begun", "up ended", "down ended", "up begun" };
+
+		if (apss == 0) {
+			apss = ml_io_map(PDC_BASE + 0x1000u, 0x1000);
+		}
+		at += (size_t)scnprintf(text + at, size - at, "\nthe processors' way down and up, now %llu:", __builtin_arm_rsr64("CNTVCT_EL0"));
+		for (uint32_t u = 0; u < 4; u++) {
+			const vm_offset_t unit = apss + 0x200 + u * 0x14;
+
+			at += (size_t)scnprintf(text + at, size - at, " %s %llu(%x)", marks[u],
+			    (uint64_t)rd(unit + 8) << 32 | rd(unit + 4), rd(unit));
+		}
+	}
+	at += (size_t)scnprintf(text + at, size - at, "\nthe firmware's own counts (-1: it keeps none):");
+	for (unsigned i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+		at += (size_t)scnprintf(text + at, size - at, " %#x %lld times %lld us", states[i], psci_smp_stat(states[i], 0),
+		    psci_smp_stat(states[i], 1));
 	}
 	error = SYSCTL_OUT(req, text, at + 1);
 	kfree_data(text, size);

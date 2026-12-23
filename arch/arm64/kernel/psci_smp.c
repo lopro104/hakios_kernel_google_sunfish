@@ -840,6 +840,20 @@ psci_smp_cpu_suspend(uint32_t power_state)
 	return psci_call(PSCI_CPU_SUSPEND, power_state, entry, 0);
 }
 
+int64_t psci_smp_features(uint32_t function);
+int64_t psci_smp_stat(uint32_t power_state, unsigned what);
+/* the firmware's own count of a power state's uses (what 0), or the microseconds in it (what 1), of the boot processor; -1: it keeps none */
+int64_t
+psci_smp_stat(uint32_t power_state, unsigned what)
+{
+	const uint64_t function = what == 0 ? 0xc4000011ull : 0xc4000010ull;    /* PSCI_STAT_COUNT, PSCI_STAT_RESIDENCY */
+
+	if (psci_smp_features((uint32_t)function) != 0) {
+		return -1;
+	}
+	return psci_call(function, cpu_datap(0)->cpu_phys_id, power_state, 0);
+}
+
 /* PSCI_FEATURES of FUNCTION: < 0 not there; for CPU_SUSPEND bit 1 = the extended StateID format */
 int64_t
 psci_smp_features(uint32_t function)
