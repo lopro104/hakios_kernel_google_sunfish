@@ -3,6 +3,8 @@
  *
  *   sysctl kern.hakios.sleep_stats    the chip's own sleep records: how often it and its processors slept, and how long
  *   sysctl kern.hakios.clocks_on      the clocks and power domains that are on now, by name
+ *   sysctl kern.hakios.sleep_votes    what the chip would be told as the processors go down and come back (the RSC's sleep
+ *                                     and wake commands), and which interrupts would wake it (the PDC)
  *
  * The records (after 60ae2319 and 91456a1d of the davinci port, which logs them while the screen is dark):
  *  - aosd, cxsd, ddr: the always-on processor's, in its message RAM at 0x0c300000, where the word at 0x0c3f0004 says; 32
@@ -164,7 +166,77 @@ sysctl_clocks_on SYSCTL_HANDLER_ARGS
 	return error;
 }
 
+/*
+ * The application processors' RSC (0x18220000; vendor drivers/mailbox/qcom-rpmh-mailbox.c, sdmmagpie.dtsi): command sets
+ * 0-1 active, 2-4 sent as the last processor goes down, 5-7 as the first comes back. And the PDC (0x0b220000; pdc.c,
+ * pdc-sdmmagpie.c), which watches the interrupts while the GIC cannot: 126 inputs, an enable bit and a kind each.
+ */
+#define RSC_PAGE        0x18220000u
+#define RSC_SIZE        0x4000u
+#define RSC_TCS         0xd00u
+#define RSC_TCS_STRIDE  0x2a0u
+#define RSC_CMD_STRIDE  0x14u
+#define RSC_SETS        8u
+#define PDC_BASE        0x0b220000u
+#define PDC_INPUTS      126u
+
+static int
+sysctl_sleep_votes SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	static vm_offset_t rsc, pdc;
+	const size_t size = 8192;
+	size_t at = 0;
+	uint32_t config, commands;
+	char *text;
+	int error;
+
+	if (!is_sm7150()) {
+		return ENOTSUP;
+	}
+	if (rsc == 0) {
+		rsc = ml_io_map(RSC_PAGE, RSC_SIZE);
+	}
+	if (pdc == 0) {
+		pdc = ml_io_map(PDC_BASE, 0x1000);
+	}
+	if ((text = kalloc_data(size, Z_WAITOK | Z_ZERO)) == NULL) {
+		return ENOMEM;
+	}
+	config = rd(rsc + 0x0c);
+	commands = MIN((config >> 27) & 0x1fu, 16u);
+	at += (size_t)scnprintf(text, size, "rsc: id %#x, solver %#x, config %#x; its first words:", rd(rsc), rd(rsc + 4), config);
+	for (uint32_t o = 0x10; o < 0x60; o += 4) {
+		at += (size_t)scnprintf(text + at, size - at, " %x", rd(rsc + o));
+	}
+	for (uint32_t t = 0; t < RSC_SETS; t++) {
+		const vm_offset_t set = rsc + RSC_TCS + t * RSC_TCS_STRIDE;
+		const uint32_t enabled = rd(set + 0x1c);
+
+		at += (size_t)scnprintf(text + at, size - at, "\n%s %u: enable %#x wait %#x control %#x status %#x",
+		    t < 2 ? "active" : t < 5 ? "sleep" : "wake", t, enabled, rd(set + 0x10), rd(set + 0x14), rd(set + 0x18));
+		for (uint32_t c = 0; c < commands; c++) {
+			const vm_offset_t cmd = set + c * RSC_CMD_STRIDE;
+
+			if (enabled & (1u << c)) {
+				at += (size_t)scnprintf(text + at, size - at, " [%x]=%x", rd(cmd + 0x34), rd(cmd + 0x38));
+			}
+		}
+	}
+	at += (size_t)scnprintf(text + at, size - at, "\npdc: inputs on:");
+	for (uint32_t i = 0; i < PDC_INPUTS; i++) {
+		if (rd(pdc + 0x10 + i / 32 * 4) & (1u << (i % 32))) {
+			at += (size_t)scnprintf(text + at, size - at, " %u(%u)", i, rd(pdc + 0x110 + i * 4));
+		}
+	}
+	error = SYSCTL_OUT(req, text, at + 1);
+	kfree_data(text, size);
+	return error;
+}
+
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_votes, "A",
+    "the RSC's commands for sleep and waking, and the PDC's inputs that are on");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_stats, "A",
     "the SoC's own records of its sleep and its processors'");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, clocks_on, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_clocks_on, "A",
