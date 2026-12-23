@@ -54,6 +54,8 @@ extern void hakios_cpu_wakes(int cpu, uint64_t *irq, uint64_t *timer, uint64_t s
 #define TIMER_CTL_BASE          0x17c20000ul
 #define TIMER_FRAME(n)          (0x17c21000ul + 0x2000ul * (n))
 #define CNTACR(n)               (0x40 + 4 * (n))
+#define CNTP_CVAL_LO            0x20
+#define CNTP_CVAL_HI            0x24
 #define CNTP_TVAL               0x28
 #define CNTP_CTL                0x2c
 #define CNTP_CTL_ENABLE         1u
@@ -245,7 +247,9 @@ extern void hakios_sleep_loader(bool asleep);
 extern void gic_v3_spi_route_mpidr(uint32_t intid, uint32_t mpidr);
 #define SLEEP_GROUP             0x01000000u     /* a power state's: of the group of cores, not of the core alone */
 #define PSCI_DENIED             (-3)
-static uint32_t group_downs, group_denied;
+#define SLEEP_CHIP              0x00002000u     /* ... and the chip may follow ("cx-off"): the RSC has to know when to be back */
+extern int hakios_rpmh_wake_at(uint64_t ticks);         /* sm7150_rpmh.c */
+static uint32_t group_downs, group_denied, wake_untold;
 static bool loader_parked;
 static uint32_t loader_late;            /* wakes after which it still held the frame, 100 ms on */
 
@@ -298,27 +302,52 @@ static int
 sysctl_sleep_loader SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char out[240];
+	char out[320];
 	uint64_t parks, misses;
 	int64_t rc;
 
 	hakios_sleep_parks(&parks, &misses, &rc);
 	snprintf(out, sizeof(out), "the loader's core: powered down %llu times, not %llu (the last answer then %lld); late back %u times; "
-	    "the group asked down %u times, denied %u", parks, misses, rc, loader_late, group_downs, group_denied);
+	    "the group asked down %u times, denied %u; not asked for the chip %u times (no wake time)", parks, misses, rc, loader_late,
+	    group_downs, group_denied, wake_untold);
 	return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+
+static uint64_t
+frame_until(const struct idle_core *c)
+{
+	return (uint64_t)*(volatile uint32_t *)(c->frame + CNTP_CVAL_HI) << 32 | *(volatile uint32_t *)(c->frame + CNTP_CVAL_LO);
+}
+
+/* the first of the two wake timers, this processor's (just set) and the loader's core's (its next look), as the chip's time to be back */
+static bool
+chip_wake_at(const struct idle_core *c, uint64_t ticks)
+{
+	const struct idle_core *l = &idle_cores[LOADER_FRAME];
+	const uint64_t own = frame_until(c), now = own - MIN(ticks, 0x7fffffffull);
+	uint64_t at = own;
+
+	if (loader_parked && (*(volatile uint32_t *)(l->frame + CNTP_CTL) & CNTP_CTL_ENABLE)) {
+		at = MIN(at, frame_until(l));
+	}
+	/* (too close to be worth the way down, 3.6 ms, or no way to tell it: not that state) */
+	return at > now + FRAME_HZ / 50 && hakios_rpmh_wake_at(at) == 0;
 }
 
 static int64_t
 sleep_core(uint64_t ticks)
 {
 	struct idle_core *c = &idle_cores[SLEEP_CORE];
-	const uint32_t state = hakios_sleep_deep & ~SLEEP_LOADER_TOO;
+	uint32_t state = hakios_sleep_deep & ~SLEEP_LOADER_TOO;
 	int64_t rc;
 
 	if (ticks == 0) {
 		if (sleep_begun) {
 			sleep_begun = false;
 			loader_unpark();
+			if (state & SLEEP_CHIP) {
+				(void)hakios_rpmh_wake_at(0);
+			}
 			frame_disarm(c);
 			gic_v3_irq_sleep_all();
 			hakios_sleep_reset_handler(false);
@@ -336,6 +365,10 @@ sleep_core(uint64_t ticks)
 	__builtin_arm_isb(15);
 	*(volatile uint32_t *)(c->frame + CNTP_TVAL) = ticks > 0x7fffffffull ? 0x7fffffffu : (uint32_t)ticks;
 	*(volatile uint32_t *)(c->frame + CNTP_CTL) = CNTP_CTL_ENABLE;
+	if ((state & SLEEP_CHIP) && !chip_wake_at(c, ticks)) {
+		wake_untold++;
+		state = POWER_COLLAPSE + 1;
+	}
 	sleep_is_down = true;
 	__builtin_arm_dsb(15);   /* dsb sy */
 	rc = hakios_sleep_suspend(sleep_context, state);
@@ -497,8 +530,12 @@ sysctl_sleep_deep SYSCTL_HANDLER_ARGS
 	}
 	/* (0x41000044: the group's L3 cache too, "l3-pc"; only with the loader's core down as well) */
 	if (value != 0 && (value & ~SLEEP_LOADER_TOO) != 0x40000003u && (value & ~SLEEP_LOADER_TOO) != 0x40000004u &&
-	    value != (0x41000044u | SLEEP_LOADER_TOO)) {
+	    value != (0x41000044u | SLEEP_LOADER_TOO) && value != (0x41000244u | SLEEP_CHIP | SLEEP_LOADER_TOO)) {
 		return EINVAL;
+	}
+	/* (0x41002244: "cx-off"; here, not in the sleep, the registers are mapped and looked at) */
+	if ((value & SLEEP_CHIP) && hakios_rpmh_wake_at(0) != 0) {
+		return ENOTSUP;
 	}
 	if (value != 0 && hakios_sleep_core == NULL) {
 		return ENOTSUP;
@@ -508,7 +545,7 @@ sysctl_sleep_deep SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_deep, "IU",
-    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail; + 256 the loader's core too; 1090519364 all of them and the L3 cache");
+    "the boot processor powered down in the system's sleep: 0 no (WFI), 1073741827 power collapse, 1073741828 with its rail; + 256 the loader's core too; 1090519364 all of them and the L3 cache; 1090528068 and the chip may follow");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_deep_loader, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sleep_loader, "A",
     "how the loader's core did in the system's sleeps");
 

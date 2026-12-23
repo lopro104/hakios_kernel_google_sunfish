@@ -345,6 +345,35 @@ rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const cha
 	return 0;
 }
 
+/*
+ * When the chip has to be awake again, for the states in which the processors' own timers and the GIC are off too: the
+ * RSC gives it to the PDC as the last processor goes down (vendor drivers/soc/qcom/system_pm.c setup_wakeup and
+ * qcom-rpmh-mailbox.c __tcs_write_hidden: the words beside the addresses of the PDC's timer, 0x4514 and 0x4510). In the
+ * system counter's ticks; 0: none. EIO: these are not the registers they are taken for, and nothing was written.
+ * For the last processor up, interrupts off; the first call maps, so it comes before that (hakios_rpmh_wake_at(0)).
+ */
+#define RH_WAKE_HI_ADDR 0x34u
+#define RH_WAKE_HI      0x38u
+#define RH_WAKE_LO_ADDR 0x3cu
+#define RH_WAKE_LO      0x40u
+#define RH_WAKE_VALID   (1u << 31)
+
+int
+hakios_rpmh_wake_at(uint64_t ticks)
+{
+	static vm_offset_t rsc;
+
+	if (rsc == 0 && (rsc = ml_io_map(RH_RSC_PA, 0x100)) == 0) {
+		return EIO;
+	}
+	if ((rh_read(rsc, RH_WAKE_HI_ADDR) & 0xffffu) != 0x4514u || (rh_read(rsc, RH_WAKE_LO_ADDR) & 0xffffu) != 0x4510u) {
+		return EIO;
+	}
+	rh_write(rsc, RH_WAKE_HI, ticks == 0 ? 0 : ((uint32_t)(ticks >> 32) & 0xffffffu) | RH_WAKE_VALID);
+	rh_write(rsc, RH_WAKE_LO, (uint32_t)ticks);
+	return rh_read(rsc, RH_WAKE_LO) == (uint32_t)ticks ? 0 : EIO;
+}
+
 int
 hakios_rpmh_vreg_enable(const char *res, unsigned mv)
 {
