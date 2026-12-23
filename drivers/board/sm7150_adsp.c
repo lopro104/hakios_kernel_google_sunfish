@@ -66,6 +66,7 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/audio.h>
 #include <sys/conf.h>
+#include <sys/sysctl.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/ioccom.h>
 #include <kern/locks.h>
@@ -768,6 +769,7 @@ static struct {
 	uint32_t intent_id, intent_size;         /* one of the DSP's intents, 0: none yet */
 	uint32_t received;
 	uint32_t last_token, last_opcode, last_words[8], last_payload;      /* the newest packet received */
+	uint16_t last_from;                      /* ... and the port it came from: a voice session's handle */
 	bool intent_busy;                        /* sent into, and the DSP has not said it is done with it */
 	uint32_t written_done, write_errors, underflows;     /* the stream's events (step 8) */
 	uint32_t done_periods;                   /* bit p: period p's buffer is ours again */
@@ -863,9 +865,13 @@ apr_received(const uint8_t *p, uint32_t len)
 		say("adsp: APR: the write of period %u was refused (status %#x)\n", token & 7u, words[1]);
 		return;
 	}
+	if (opcode == 0x000100BEu) {                              /* "accepted" (the voice services say it): the answer is still to come */
+		return;
+	}
 	apr.last_token = token;
 	apr.last_opcode = opcode;
 	apr.last_payload = len - header;
+	memcpy(&apr.last_from, p + 6, 2);
 	memcpy(apr.last_words, words, sizeof(apr.last_words));
 	/* (the header's length is the packet's own to say: this DSP answers with 8 words of header, not the 5 we send) */
 	say("adsp: APR: RECEIVED opcode %#x token %u, header %u bytes (first word %#x), %u bytes of payload: %#x %#x %#x %#x %#x %#x %#x %#x\n",
@@ -2227,6 +2233,123 @@ basic_ok(const char *what, uint8_t service, uint16_t port, uint32_t opcode, cons
 	return ok;
 }
 
+/*
+ * The DSP's voice engine (CVD), which carries a phone call between the modem and the speaker and microphone without this
+ * processor. Three services: the manager (MVM), the stream (CVS), the path to the ports (CVP). Messages as in Google's
+ * kernel for this phone (techpack/audio/4.0, dsp/q6voice.c and q6voice.h), whose call path is "voicemmode1-call".
+ * kern.hakios.voice_check=N, a look without a call: 1 its version, 2 also the two sessions Android opens (passive ones, the
+ * modem has the say; kept, as Android keeps them), 3 also a path to our ports, configured and closed again, NEVER enabled.
+ */
+#define APR_SVC_MVM             0x09
+#define APR_SVC_CVS             0x0a
+#define APR_SVC_CVP             0x0b
+#define CVD_GET_VERSION         0x00011378u     /* answered by 0x00011379: a string of 31 bytes */
+#define MVM_CREATE_PASSIVE      0x000110FFu
+#define CVS_CREATE_PASSIVE      0x00011140u
+#define CVP_CREATE_V2           0x000112BFu
+#define CVP_CREATE_V3           0x00013169u     /* the same payload; from version 2.2 on */
+#define CVP_TOPOLOGY_COMMIT     0x00013198u     /* from version 2.3 on */
+#define VOICE_DESTROY           0x0001003Cu
+#define VOICE_SESSION           "11C05000"      /* VoiceMMode1 */
+
+static struct {
+	uint16_t mvm, cvs;                      /* the sessions' handles, 0: none */
+	char version[32];
+} voice;
+static volatile uint32_t voice_check_wanted;
+static char voice_said[512];
+
+static void
+voice_note(const char *what, bool answered)
+{
+	size_t n = strlen(voice_said);
+
+	/* (a session's creation is answered by the basic result; the session's handle is the port it comes from) */
+	(void)snprintf(voice_said + n, sizeof(voice_said) - n, "%s%s: %s (%#x: %#x, status %#x, from port %#x)", n != 0 ? "; " : "", what,
+	    !answered ? "NO ANSWER" : apr.last_opcode == APR_BASIC_RESULT && apr.last_words[1] != 0 ? "REFUSED" : "answered",
+	    answered ? apr.last_opcode : 0, answered ? apr.last_words[0] : 0, answered ? apr.last_words[1] : 0, answered ? apr.last_from : 0);
+}
+
+/* A voice command done: its answer's port in *handle where one is wanted. */
+static bool
+voice_do(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const void *payload, uint16_t len, uint16_t *handle)
+{
+	bool answered = apr_call(service, port, opcode, payload, len);
+	bool ok = answered && apr.last_opcode == APR_BASIC_RESULT && apr.last_words[0] == opcode && apr.last_words[1] == 0;
+
+	voice_note(what, answered);
+	if (ok && handle != NULL) {
+		*handle = apr.last_from;
+	}
+	return ok;
+}
+
+static void
+voice_check(uint32_t steps, uint16_t rx_port, uint16_t tx_port)
+{
+	char name[20] = VOICE_SESSION;
+	bool answered = apr_call(APR_SVC_MVM, 0, CVD_GET_VERSION, NULL, 0);
+	struct {
+		uint16_t direction, tx_port;
+		uint32_t tx_topology;
+		uint16_t rx_port;
+		uint32_t rx_topology, profile, mode;
+		uint16_t echo_port;
+		char name[20];
+	} __attribute__((packed)) path = { 2 /* both */, tx_port, 0x00010F70 /* no processing */, rx_port, 0x00010F70,
+	    0x0001135E /* no network's calibration */, 0x00010F7C /* echo reference: from inside */, 0xffff, { 0 } };
+	uint16_t cvp = 0;
+
+	voice_said[0] = 0;
+	if (answered && apr.last_opcode == 0x00011379u) {
+		memcpy(voice.version, apr.last_words, sizeof(voice.version));
+		voice.version[31] = 0;
+		(void)snprintf(voice_said, sizeof(voice_said), "version \"%s\"", voice.version);
+	} else {
+		voice_note("version", answered);
+	}
+	if (steps >= 2 && answered) {
+		if (voice.mvm == 0) {
+			(void)voice_do("manager", APR_SVC_MVM, 0, MVM_CREATE_PASSIVE, name, sizeof(name), &voice.mvm);
+		}
+		if (voice.mvm != 0 && voice.cvs == 0) {
+			(void)voice_do("stream", APR_SVC_CVS, 0, CVS_CREATE_PASSIVE, name, sizeof(name), &voice.cvs);
+		}
+	}
+	if (steps >= 3 && voice.cvs != 0) {
+		const bool v3 = strncmp(voice.version, "2.2", 3) >= 0;
+
+		if (voice_do("path", APR_SVC_CVP, 0, v3 ? CVP_CREATE_V3 : CVP_CREATE_V2, &path, sizeof(path), &cvp)) {
+			if (strncmp(voice.version, "2.3", 3) >= 0) {
+				(void)voice_do("path committed", APR_SVC_CVP, cvp, CVP_TOPOLOGY_COMMIT, NULL, 0, NULL);
+			}
+			(void)voice_do("path closed", APR_SVC_CVP, cvp, VOICE_DESTROY, NULL, 0, NULL);
+		}
+	}
+	say("adsp: voice: %s\n", voice_said);
+}
+
+static int
+sysctl_voice_check SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t value = voice_check_wanted;
+	int error = SYSCTL_IN(req, &value, req->newptr != USER_ADDR_NULL ? sizeof(value) : 0);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (value > 3) {
+			return EINVAL;
+		}
+		voice_check_wanted = value;     /* done by the sound's thread, which alone speaks to the DSP */
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, voice_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_voice_check, "I",
+    "ask the DSP's voice engine: 1 its version, 2 also its sessions, 3 also a path to the ports (never enabled); 0 once done");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, voice, CTLFLAG_RD | CTLFLAG_LOCKED, voice_said, sizeof(voice_said),
+    "what the DSP's voice engine answered");
+
 static int16_t *tone_buffer;
 static uint32_t tone_at, tone_handle, tone_sent;
 
@@ -2935,6 +3058,10 @@ step_tone(bool darwin)
 				}
 			} else if (!mic_wanted) {
 				mic.failed = false;             /* (a failed start is tried again when Darwin opens it anew) */
+			}
+			if (voice_check_wanted != 0) {
+				voice_check(voice_check_wanted, AFE_PORT_SEC_MI2S_RX, AFE_PORT_TERT_TDM_TX);
+				voice_check_wanted = 0;
 			}
 			silent_ms = sound_now ? 0 : silent_ms + step;
 			if (!dead && sound_now && !amp_on) {
