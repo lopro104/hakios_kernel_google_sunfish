@@ -780,6 +780,9 @@ static struct {
 	uint32_t intent_id, intent_size;         /* one of the DSP's intents, 0: none yet */
 	uint32_t received;
 	uint32_t last_token, last_opcode, last_words[8], last_payload;      /* the newest packet received */
+	/* a trial's voice stream: its coded packets, given back to it a second later as if they came from the network */
+	uint32_t voice_coded, voice_asked, voice_given;
+	struct { uint8_t length, bytes[63]; } voice_packet[64];
 	uint16_t last_from;                      /* ... and the port it came from: a voice session's handle */
 	uint32_t cvp_version;                    /* of the voice path's service, 0: not said */
 	bool intent_busy;                        /* sent into, and the DSP has not said it is done with it */
@@ -881,6 +884,17 @@ apr_received(const uint8_t *p, uint32_t len)
 		return;
 	}
 	if (opcode == 0x000100BEu) {                              /* "accepted" (the voice services say it): the answer is still to come */
+		return;
+	}
+	if (opcode == 0x00011015u || opcode == 0x00011017u) {     /* a trial's voice stream: a coded packet to send; one wanted from the network */
+		if (opcode == 0x00011015u) {
+			const uint32_t n = len - header, at = apr.voice_coded++ % 64;
+
+			apr.voice_packet[at].length = n <= sizeof(apr.voice_packet[at].bytes) ? (uint8_t)n : 0;
+			memcpy(apr.voice_packet[at].bytes, p + header, apr.voice_packet[at].length);
+		} else {
+			apr.voice_asked++;
+		}
 		return;
 	}
 	apr.last_token = token;
@@ -2258,7 +2272,7 @@ apr_post(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const 
 	packet.msg.param2 = apr.intent_id;
 	packet.chunk = size;
 	packet.apr[0] = 0x50;
-	packet.apr[1] = 0x02;
+	packet.apr[1] = opcode == 0x00011016u ? 0x00 /* an event */ : 0x02;
 	memcpy(&packet.apr[2], &size, 2);
 	packet.apr[4] = service;
 	packet.apr[5] = APR_DOMAIN_APPS;
@@ -2804,6 +2818,93 @@ voice_mute(void)
 	}
 }
 
+/*
+ * A trial without the modem (voice_check=5): sessions of our own, as Android's voice engine has them for a call over the internet
+ * (q6voice.c, is_voip_session). The modem's are started only when both sides say so, and then nothing runs in them here.
+ */
+#define MVM_CREATE_FULL         0x000110FEu
+#define CVS_CREATE_FULL         0x000110F7u
+#define MVM_ATTACH_STREAM       0x0001123Cu
+
+static struct { bool on; uint16_t mvm, cvs, before_mvm, before_cvs; } alone;
+
+static uint32_t voice_trial_codec, voice_trial_answer;
+
+/* Somebody talks at the other end: a trial's own packets, 50 (a second) behind, one for each the DSP asks for. */
+static void
+alone_answer(void)
+{
+	while (alone.on && voice_trial_answer != 0 && apr.voice_given != apr.voice_asked) {
+		const uint32_t n = apr.voice_given++;
+
+		if (apr.voice_coded >= 50) {
+			const uint32_t at = (apr.voice_coded - 50) % 64;
+
+			if (apr.voice_packet[at].length != 0) {
+				(void)apr_post(APR_SVC_CVS, alone.cvs, n, 0x00011016u, apr.voice_packet[at].bytes, apr.voice_packet[at].length);
+			}
+		}
+	}
+}
+
+static uint32_t
+alone_codec(void)
+{
+	return (voice_trial_codec != 0 ? voice_trial_codec : voice_rate) == 16000 ? 0x00010FC7 /* AMR wide */ : 0x00010FC6 /* AMR narrow */;
+}
+
+static bool
+alone_begin(void)
+{
+	char name[20] = "default voip";
+	struct { uint16_t direction; uint32_t encoder, decoder, network; char name[20]; } __attribute__((packed)) stream =
+	    { 2, alone_codec(), alone_codec(), 0x00011362, "default voip" };
+	uint32_t codec[2] = { alone_codec(), alone_codec() };
+
+	if (alone.mvm == 0 && !voice_do("own manager", APR_SVC_MVM, 0, MVM_CREATE_FULL, name, sizeof(name), &alone.mvm)) {
+		return false;
+	}
+	if (alone.cvs == 0) {
+		uint16_t handle;
+
+		if (!voice_do("own stream", APR_SVC_CVS, 0, CVS_CREATE_FULL, &stream, sizeof(stream), &alone.cvs)) {
+			return false;
+		}
+		handle = alone.cvs;
+		(void)voice_do("stream attached", APR_SVC_MVM, alone.mvm, MVM_ATTACH_STREAM, &handle, sizeof(handle), NULL);
+	}
+	(void)voice_do("codec", APR_SVC_CVS, alone.cvs, 0x00011186, codec, sizeof(codec), NULL);
+	alone.before_mvm = voice.mvm;
+	alone.before_cvs = voice.cvs;
+	voice.mvm = alone.mvm;
+	voice.cvs = alone.cvs;
+	alone.on = true;
+	apr.voice_coded = apr.voice_asked = apr.voice_given = 0;
+	return true;
+}
+
+static void
+alone_settings(void)
+{
+	uint32_t network = 0x00011362, codec = alone_codec();
+	uint16_t timing[4] = { 0, 8000, 3300, 8300 };
+
+	(void)voice_do("network", APR_SVC_MVM, voice.mvm, 0x0001137A, &network, sizeof(network), NULL);
+	(void)voice_do("network's codec", APR_SVC_MVM, voice.mvm, 0x0001137B, &codec, sizeof(codec), NULL);
+	(void)voice_do("network's kind", APR_SVC_MVM, voice.mvm, 0x0001119C, &network, sizeof(network), NULL);
+	(void)voice_do("timing", APR_SVC_MVM, voice.mvm, 0x000111E0, timing, sizeof(timing), NULL);
+}
+
+static void
+alone_end(void)
+{
+	if (alone.on) {
+		voice.mvm = alone.before_mvm;
+		voice.cvs = alone.before_cvs;
+		alone.on = false;
+	}
+}
+
 /* A call's sound, in the order of Android's voc_start_voice_call. The microphone's port and codec run already. */
 static bool
 voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
@@ -2821,7 +2922,9 @@ voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
 	if (!voice_sessions()) {
 		goto failed;
 	}
-	(void)voice_do("dual control", APR_SVC_MVM, voice.mvm, MVM_DUAL_CONTROL, &dual, 1, NULL);
+	if (!alone.on) {
+		(void)voice_do("dual control", APR_SVC_MVM, voice.mvm, MVM_DUAL_CONTROL, &dual, 1, NULL);
+	}
 	if (!voice_path(rx_port, tx_port)) {
 		goto failed;
 	}
@@ -2835,6 +2938,9 @@ voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
 	voice.attached = voice_do("attached", APR_SVC_MVM, voice.mvm, MVM_ATTACH_PATH, &voice.cvp, 2, NULL);
 	if (!voice.attached) {
 		goto failed;
+	}
+	if (alone.on) {
+		alone_settings();
 	}
 	(void)voice_do("tx unmuted", APR_SVC_CVS, voice.cvs, VOLUME_MUTE, unmute[0], 6, NULL);
 	(void)voice_do("rx unmuted", APR_SVC_CVS, voice.cvs, VOLUME_MUTE, unmute[1], 6, NULL);
@@ -2904,7 +3010,7 @@ sysctl_voice_check SYSCTL_HANDLER_ARGS
 	int error = SYSCTL_IN(req, &value, req->newptr != USER_ADDR_NULL ? sizeof(value) : 0);
 
 	if (error == 0 && req->newptr != USER_ADDR_NULL) {
-		if (value > 4) {
+		if (value > 5) {
 			return EINVAL;
 		}
 		voice_check_wanted = value;     /* done by the sound's thread, which alone speaks to the DSP */
@@ -2913,7 +3019,7 @@ sysctl_voice_check SYSCTL_HANDLER_ARGS
 }
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, voice_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_voice_check, "I",
-    "ask the DSP's voice engine: 1 its version, 2 also its sessions, 3 also a path to the ports (never enabled), 4 a muted trial of a call; 0 once done");
+    "ask the DSP's voice engine: 1 its version, 2 also its sessions, 3 also a path to the ports (never enabled), 4 a muted trial of a call, 5 the same with what it sends measured (voice_sent); 0 once done");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, voice, CTLFLAG_RD | CTLFLAG_LOCKED, voice_said, sizeof(voice_said),
     "what the DSP's voice engine answered");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_call, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_call_on, 0,
@@ -3412,6 +3518,103 @@ mic_down(void)
 	mic.running = false;
 }
 
+/*
+ * What a call would send, measured without one: in a muted trial (voice_check=5) the microphone's stream is moved over to the DSP's
+ * recording of the way to the network (Android's incall recording: voc_start_record and the pseudo port 0x8004), so an echo canceller
+ * that lets nothing through is seen here and not by the person called. Only levels are kept, and never in a call.
+ */
+#define AFE_PORT_VOICE_SENT     0x8004
+#define IRECORD_START           0x000112BEu
+#define IRECORD_STOP            0x00011237u
+
+static bool tap_wanted;
+static struct { bool tried, port, path, recording, moved; uint32_t path_id; } tap;
+static char tap_said[320];
+
+static void
+tap_level(const char *of)
+{
+	const uint64_t mean = mic.count != 0 ? mic.sum[0] / mic.count : 0;
+	const size_t n = strlen(tap_said);
+	uint32_t rms = 0;
+
+	while (rms < 32768 && (uint64_t)(rms + 1) * (rms + 1) <= mean) {
+		rms++;
+	}
+	(void)snprintf(tap_said + n, sizeof(tap_said) - n, "%s%s: rms %u, peak %d over %u ms", n != 0 ? "; " : "", of, rms, mic.peak[0], mic.count / 48);
+	mic.sum[0] = 0;
+	mic.peak[0] = 0;
+	mic.count = 0;
+}
+
+static bool
+tap_route(uint32_t path)
+{
+	struct { uint32_t matrix, sessions; uint16_t session, paths, path[2]; } __attribute__((packed)) route = { 1, 1, 2, 1, { (uint16_t)path, 0 } };
+
+	return basic_ok("the microphone's stream moved to another path", APR_SVC_ADM, 0, ADM_ROUTE, &route, sizeof(route));
+}
+
+static void
+tap_up(void)
+{
+	struct { uint32_t version; uint16_t bits, channels, format, real_time; uint32_t rate; } __attribute__((packed)) port = { 1, 16, 1, 0, 1, 48000 };
+	struct { uint16_t flags, mode, endpoint1, endpoint2; uint32_t topology; uint16_t channels, bits; uint32_t rate; uint8_t channel_map[8]; }
+	__attribute__((packed)) path = { 0, 2 /* capture */, AFE_PORT_VOICE_SENT, 0xffff, 0x00010312, 1, 16, 48000, { CHANNEL_MONO } };
+	struct { uint32_t from_network, to_network; uint16_t port; uint32_t mode; } __attribute__((packed)) record =
+	    { 0x00010F78 /* not */, 0x00010F79 /* at the stream's end */, 0xffff /* the pseudo ports */, 0x00010F7B };
+	uint16_t start[2] = { AFE_PORT_VOICE_SENT, 0 };
+
+	tap.tried = true;
+	tap.port = afe_port_param("the recording's port", AFE_PORT_VOICE_SENT, 0x0001020C, 0x00010219, &port, sizeof(port)) &&
+	    afe_do("the recording's port started", AFE_PORT_VOICE_SENT, AFE_PORT_START, start, sizeof(start));
+	if (tap.port && apr_call(APR_SVC_ADM, AFE_PORT_VOICE_SENT, ADM_OPEN, &path, sizeof(path)) && apr.last_opcode == 0x00010329u &&
+	    apr.last_words[0] == 0) {
+		tap.path = true;
+		tap.path_id = apr.last_words[1] & 0xffff;
+	}
+	tap.recording = tap.path && basic_ok("the recording started", APR_SVC_CVS, voice.cvs, IRECORD_START, &record, sizeof(record));
+	tap.moved = tap.recording && tap_route(tap.path_id);
+	if (!tap.moved) {
+		(void)strlcat(tap_said, "; the way out CANNOT BE MEASURED", sizeof(tap_said));
+	}
+	mic.sum[0] = 0;
+	mic.peak[0] = 0;
+	mic.count = 0;
+}
+
+static void
+tap_down(void)
+{
+	uint16_t start[2] = { AFE_PORT_VOICE_SENT, 0 };
+
+	if (tap.moved) {
+		tap_level("sent");
+		(void)tap_route(mic.path_id);
+	}
+	if (tap.recording) {
+		(void)basic_ok("the recording stopped", APR_SVC_CVS, voice.cvs, IRECORD_STOP, NULL, 0);
+	}
+	if (tap.path) {
+		(void)basic_ok("the recording's path closed", APR_SVC_ADM, (uint16_t)tap.path_id, ADM_CLOSE, NULL, 0);
+	}
+	if (tap.port) {
+		(void)afe_do("the recording's port stopped", AFE_PORT_VOICE_SENT, AFE_PORT_STOP, start, sizeof(start));
+	}
+	if (tap.tried) {
+		const size_t n = strlen(tap_said);
+
+		(void)snprintf(tap_said + n, sizeof(tap_said) - n, "; %u packets coded, %u asked for, %u handled", apr.voice_coded, apr.voice_asked, apr.voice_given);
+		say("adsp: voice: %s\n", tap_said);
+	}
+	memset(&tap, 0, sizeof(tap));
+	tap_wanted = false;
+}
+SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_trial_codec, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_trial_codec, 0, "voice_check=5: the call's codec for 8000 or 16000 Hz; 0 as voice_rate");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_trial_answer, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_trial_answer, 0, "voice_check=5: 1 the other end says what we said a second ago");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, voice_sent, CTLFLAG_RD | CTLFLAG_LOCKED, tap_said, sizeof(tap_said),
+    "the last trial with voice_check=5: how loud the microphone was and what a call would have sent");
+
 /* step 10: the path for `seconds', its levels said every second (no Darwin) */
 static void
 step_mic(uint32_t seconds)
@@ -3653,24 +3856,42 @@ step_tone(bool darwin)
 			}
 			if (call && !voice.running && !voice.failed && (mic.running || mic.failed)) {
 				voice_said[0] = 0;
+				if (tap_wanted && trial_ms != 0 && !voice_wanted) {
+					(void)voice_sessions();         /* (the modem's, to go back to) */
+					(void)alone_begin();
+				}
 				voice.failed = !voice_up(AFE_PORT_SEC_MI2S_RX, AFE_PORT_TERT_TDM_TX, trial_ms != 0);
 			} else if (!call) {
 				if (voice.running) {
+					tap_down();
 					voice_down();
 				}
+				alone_end();
 				voice.failed = false;
 			}
 			if (voice.running) {
 				voice_loudness();
 				voice_mute();
+				alone_answer();
+				if (tap_wanted && voice.quiet && mic.running && !voice_wanted) {
+					if (!tap.tried && trial_ms == 9000) {
+						tap_level("");  /* (from here on) */
+						tap_said[0] = 0;
+					} else if (!tap.tried && trial_ms != 0 && trial_ms < 6000) {
+						tap_level("the microphone");
+						tap_up();
+					}
+				}
 				sound_now = true;               /* the amplifiers stay on: the voice does not pass through here */
 			}
 			if (trial_ms != 0) {
 				trial_ms = trial_ms > step ? trial_ms - step : 0;
 			}
 			if (voice_check_wanted != 0) {
-				if (voice_check_wanted == 4) {
-					trial_ms = 3000;
+				if (voice_check_wanted >= 4) {
+					trial_ms = voice_check_wanted == 4 ? 3000 : 9000;
+					tap_wanted = voice_check_wanted == 5;
+					tap_said[0] = 0;
 				} else {
 					voice_check(voice_check_wanted, AFE_PORT_SEC_MI2S_RX, AFE_PORT_TERT_TDM_TX);
 				}
@@ -3712,6 +3933,7 @@ step_tone(bool darwin)
 		}
 		hakios_audio_set_sink("nothing", NULL);
 		if (voice.running) {
+			tap_down();
 			voice_down();
 		}
 		if (mic.running) {
