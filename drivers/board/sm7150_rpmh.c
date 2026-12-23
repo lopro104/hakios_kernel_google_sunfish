@@ -643,6 +643,9 @@ extern void (*hakios_sleep_memory)(bool asleep);        /* osfmk/arm64/psci_smp.
 extern void sm7150_ufs_clocks_setup(void);              /* sleep_stats.c */
 #define DDR_VOTE_ASLEEP 100u    /* what the modem, the storage's core and the sleeping processor ran on (2026-12-23) */
 
+extern uint32_t hakios_sleep_ddr_least;
+uint32_t hakios_sleep_ddr_least;        /* who works on in the sleep and needs more than that (sm7150_mpss.c: Wi-Fi that is to wake us) */
+
 /*
  * For the system's sleep, by its last processor with interrupts off: the vote down to DDR_VOTE_ASLEEP, and after it back
  * to what it was. A thread stopped inside RPMh keeps rh_lock: then neither is sent, nothing was lowered.
@@ -653,9 +656,10 @@ ddr_vote_sleep(bool asleep)
 	static int before;
 
 	if (asleep) {
+		const uint32_t least = MAX(DDR_VOTE_ASLEEP, hakios_sleep_ddr_least);
 		int was = ddr_voted;
 
-		before = was > (int)DDR_VOTE_ASLEEP && hakios_rpmh_ddr_vote(DDR_VOTE_ASLEEP, true) == 0 ? was : 0;
+		before = was > (int)least && hakios_rpmh_ddr_vote(least, true) == 0 ? was : 0;
 	} else if (before != 0) {
 		int error = EIO;
 

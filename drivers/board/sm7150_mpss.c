@@ -4297,6 +4297,34 @@ wp_ce(unsigned ce)
 	return wp.regs + (WCN_CE_BASE + 0x1000 * ce) / 4;
 }
 
+/*
+ * How far the chip has read each ring, without asking the chip: it writes every copy engine's positions to memory (a word each,
+ * the source ring's in the low half), as ath10k has it do for the WCN3990 alone (rri_on_ddr, ath10k_ce_alloc_rri()). The registers
+ * are in a part of the chip the firmware puts to sleep by itself. Used once it has said the same as the registers (wp_rri_check()).
+ * Boot-arg wlan_rri=0: the registers.
+ */
+#define WP_RRI          0x800u          /* in the pool: a cache line of its own */
+#define WCN_RRI_LOW     0x24c004u
+#define WCN_RRI_HIGH    0x24c008u
+#define CE_CTRL1_RRI    (1u << 19)
+static uint32_t g_wlan_rri = 1;
+static bool wp_rri_on;
+
+static uint32_t
+wp_rri(unsigned ce)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(wp.pool + WP_RRI) + ce;
+
+	wp_sync((const void *)(uintptr_t)word, 4);      /* (never written here: only the stale copy goes) */
+	return *word & 0xffff;
+}
+
+static uint32_t
+wp_srri(unsigned ce)
+{
+	return wp_rri_on ? wp_rri(ce) : wp_ce(ce)[0x44 / 4];
+}
+
 static struct wp_desc *
 wp_desc(unsigned r, unsigned i)
 {
@@ -4361,6 +4389,15 @@ wp_rings(void)
 	wp.pa = kvtophys(mem);
 	ev("WMI: pool pa %#llx", wp.pa);
 have_pool:
+	wp_rri_on = false;
+	if (g_wlan_rri != 0) {
+		wp.regs[WCN_RRI_LOW / 4] = (uint32_t)(wp.pa + WP_RRI);
+		wp.regs[WCN_RRI_HIGH / 4] = (uint32_t)((wp.pa + WP_RRI) >> 32) & 0x1f;
+		for (unsigned ce = 0; ce < 12; ce++) {
+			wp_ce(ce)[0x18 / 4] |= CE_CTRL1_RRI;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
 	for (unsigned r = 0; r < WP_NR; r++) {
 		volatile uint32_t *ce = wp_ce(wp_cfg[r].ce);
 		uint64_t rpa = wp.pa + wp_cfg[r].ring;
@@ -4403,7 +4440,7 @@ static bool
 wp_send(unsigned r, uint8_t eid, const void *payload, uint32_t plen)
 {
 	unsigned mask = wp_cfg[r].n - 1, wr = wp.wr[r];
-	uint32_t srri = (g_wlan_halt || g_wlan_crashed || g_modem_crashed || wp.regs == NULL) ? 0 : (wp_ce(wp_cfg[r].ce)[0x44 / 4] & mask);   /* the registers are gone while a restart is under way */
+	uint32_t srri = (g_wlan_halt || g_wlan_crashed || g_modem_crashed || wp.regs == NULL) ? 0 : (wp_srri(wp_cfg[r].ce) & mask);   /* the registers are gone while a restart is under way */
 	uint8_t *buf = wp.pool + wp_cfg[r].bufs + (uint64_t)wr * WP_BUF;
 	struct wp_desc *d = wp_desc(r, wr);
 
@@ -4891,6 +4928,23 @@ wp_ce_interrupt(__unused void *context, uint32_t intid)
 	thread_wakeup(&wlan_kick_chan);
 }
 
+/* which of the two copy engines raise their interrupt when a copy is complete (bit 0 CE1, bit 1 CE2); what they had raised is taken back */
+static void
+wp_irq_raise(unsigned which)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		volatile uint32_t *ce = wp_ce(wp_irq_ce[i]);
+
+		if (which & (1u << i)) {
+			ce[0x2c / 4] |= 1u;
+		} else {
+			ce[0x2c / 4] &= ~1u;
+			ce[0x30 / 4] = 0x1f;
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
 static void
 wp_irq_setup(void)
 {
@@ -4907,11 +4961,7 @@ wp_irq_setup(void)
 		}
 		gic_v3_spi_mask(WP_CE_SPI(wp_irq_ce[i]));
 	}
-	for (unsigned i = 0; i < 2; i++) {
-		volatile uint32_t *ce = wp_ce(wp_irq_ce[i]);
-
-		ce[0x2c / 4] |= 1u;             /* copy complete raises the CE's interrupt */
-	}
+	wp_irq_raise(3);
 	gic_v3_spi_wakes(WP_CE_SPI(2), wow_wants_the_system);    /* (looks at both rings) */
 	wp_irq_state = 1;
 	ev("EW: copy engine interrupts CE1, CE2 (SPI %u, %u) attached: the quiet wait lasts up to 100 ms", 414 + 1, 414 + 2);
@@ -5362,7 +5412,7 @@ jn_ce4_send2(uint64_t pa0, uint16_t len0, uint64_t pa1, uint16_t len1)
 {
 	const unsigned r = 4;
 	unsigned mask = wp_cfg[r].n - 1, wr = wp.wr[r];
-	uint32_t srri = (g_wlan_halt || g_wlan_crashed || g_modem_crashed || wp.regs == NULL) ? 0 : (wp_ce(4)[0x44 / 4] & mask);
+	uint32_t srri = (g_wlan_halt || g_wlan_crashed || g_modem_crashed || wp.regs == NULL) ? 0 : (wp_srri(4) & mask);
 	struct wp_desc *d;
 
 	if (g_wlan_halt || g_wlan_crashed || g_modem_crashed || wp.regs == NULL) {
@@ -7688,6 +7738,13 @@ jn_ps_request(uint32_t r)
 #define WOW_SVC_ARP_NS          16
 #define WOW_SVC_KEEP_ALIVE      29
 #define WOW_EVENTS              ((1u << 0) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 14))  /* beacons lost, deauth, disassoc, pattern, channel switch, HTT */
+/*
+ * The memory's vote while the firmware is armed, above the 100 the sleep asks otherwise. NOT the cure of the firmware's stop
+ * ("wal_css_handle_sleep_failure", at the first keep-alive after 30 s): that comes with 800 too, in the modem's first run after
+ * the phone's start, and not after a restart of the modem, whatever this is (2026-12-23). No difference in the current.
+ */
+#define WOW_DDR_VOTE            800
+extern uint32_t hakios_sleep_ddr_least;         /* sm7150_rpmh.c */
 #define WOW_ARMED_MOST_US       10000000ull     /* awake for so long though armed: the sleep did not come */
 static volatile bool g_wow_wanted;
 static volatile uint32_t g_wow_suspended;       /* HTC: 1 the firmware is ready for our sleep, 2 it refuses */
@@ -7698,7 +7755,7 @@ uint32_t hakios_wlan_wake;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
 static uint32_t hakios_wlan_wake_how;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_how, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_how, 0,
-    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP)");
+    "for tests: 1 the copy engines may pause, 2 no answers for us (ARP), 4 CE1 interrupts too, 8 neither CE1 nor CE2");
 static uint32_t hakios_wlan_wake_alive = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_alive, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_alive, 0,
     "asleep, the firmware tells the access point every so many seconds that we are there (0: not)");
@@ -7974,18 +8031,21 @@ wow_patterns_set(bool on)
 
 /* the service loop's wait for the radio, MS at most (as the loop's own) */
 static void
-wow_wait(uint32_t ms)
+wow_wait(uint32_t ms, uint64_t *rings)
 {
 	uint64_t deadline;
 
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	assert_wait_deadline(&wlan_kick_chan, THREAD_UNINT, deadline);
-	for (unsigned i = 0; i < 2; i++) {
-		wp_ce(wp_irq_ce[i])[0x30 / 4] = 0x1f;
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	for (unsigned i = 0; i < 2; i++) {
-		gic_v3_spi_unmask(WP_CE_SPI(wp_irq_ce[i]));
+	if (*rings != wp_irq_rings) {           /* (not at every look: the chip's registers are left alone while it sleeps) */
+		*rings = wp_irq_rings;
+		for (unsigned i = 0; i < 2; i++) {
+			wp_ce(wp_irq_ce[i])[0x30 / 4] = 0x1f;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		for (unsigned i = 0; i < 2; i++) {
+			gic_v3_spi_unmask(WP_CE_SPI(wp_irq_ce[i]));
+		}
 	}
 	__builtin_arm_dmb(11);
 	if (wp_irq_rings_waiting() || !g_wow_wanted) {
@@ -8002,7 +8062,7 @@ wow_sleep(void)
 	uint8_t c[64];
 	uint32_t enable[3] = { 1, (hakios_wlan_wake_how & 1) ? 0 : 1, 0 }, wakeup = 0, before;   /* on; the copy engines stay powered */
 	const uint64_t began = nt_us();
-	uint64_t since;
+	uint64_t since, rings = ~0ull;
 	bool asked = false;
 
 	g_wow_state = WOW_ARMING;
@@ -8033,12 +8093,15 @@ wow_sleep(void)
 	}
 	g_wow_armed++;
 	g_wow_last = "armed";
+	hakios_sleep_ddr_least = WOW_DDR_VOTE;
+	/* CE1's interrupt does not wake the system (CE2's does): raised in the sleep nobody answers it */
+	wp_irq_raise((hakios_wlan_wake_how & 8) ? 0 : (hakios_wlan_wake_how & 4) ? 3 : 2);
 	g_wow_state = WOW_ARMED;
 	ev("EW: wake by Wi-Fi armed in %llu ms", (unsigned long long)((nt_us() - began) / 1000));
 	since = nt_us();
 	while (g_wow_wanted && !wlan_gone() && g_a80211_power != 0 && nt_us() - since < WOW_ARMED_MOST_US) {
 		wp_poll();
-		wow_wait(100);
+		wow_wait(100, &rings);
 	}
 	g_wow_last = "awake again";
 	goto wake;
@@ -8046,6 +8109,10 @@ failed:
 	g_wow_failed++;
 	ev("EW: wake by Wi-Fi NOT armed: %s", g_wow_last);
 wake:
+	hakios_sleep_ddr_least = 0;
+	if (g_wow_state == WOW_ARMED && !wlan_gone()) {
+		wp_irq_raise(3);
+	}
 	g_wow_state = g_wow_state == WOW_ARMED ? WOW_AWAKE : WOW_FAILED;
 	if (asked) {
 		before = g_wow_events;
@@ -8696,11 +8763,15 @@ static const struct { const char *res; unsigned mv; } g_wlan_rails[] = {
 	{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3312 }, { "ldoc11", 3312 },
 };
 
+static bool g_wlan_rails_voted;
+
 static void
 wlan_rails_on(void)
 {
 	char log[96];
 	unsigned lp = 0;
+
+	g_wlan_rails_voted = true;
 
 	for (unsigned k = 0; k < sizeof(g_wlan_rails) / sizeof(g_wlan_rails[0]); k++) {
 		int err = hakios_rpmh_vreg_set(g_wlan_rails[k].res, g_wlan_rails[k].mv);
@@ -9059,6 +9130,31 @@ wlan_station_loop(void)
 	}
 }
 
+/* the firmware answers, CE0 and CE3 have sent: does the memory say what the registers do? */
+static void
+wp_rri_check(void)
+{
+	static const unsigned ces[2] = { 0, 3 };
+	uint32_t reg[2] = { 0 }, ram[2] = { 0 };
+	bool same = false;
+
+	if (g_wlan_rri == 0) {
+		return;
+	}
+	for (unsigned ms = 0; ms < 50 && !same; ms++) {
+		same = true;
+		for (unsigned i = 0; i < 2; i++) {
+			reg[i] = wp_ce(ces[i])[0x44 / 4] & 0xffff;
+			ram[i] = wp_rri(ces[i]);
+			same = same && reg[i] == ram[i] && reg[i] != 0;
+		}
+		sleep_ms(1);
+	}
+	wp_rri_on = same;
+	ev("EW: the rings' positions from memory: %s (CE0 %u, CE3 %u; the registers %u, %u)", same ? "yes" : "NO, from the registers",
+	    ram[0], ram[1], reg[0], reg[1]);
+}
+
 static void
 wlfw_wmi_bringup(volatile uint32_t *regs)
 {
@@ -9081,7 +9177,6 @@ wlfw_wmi_bringup(volatile uint32_t *regs)
 	}
 	g_wlan_crashed = false;
 	if (g_wlan_probe >= 8 && !ew.attached) {
-		wlan_rails_on();
 		ew_if_create();
 	}
 	if (!wlfw_smmu_identity(0x240) || !wlfw_smmu_identity(0x241)) {
@@ -9117,6 +9212,10 @@ wlfw_wmi_bringup(volatile uint32_t *regs)
 	wp_wait(&wp.svc_avail, 300, "service available");
 	wp_send_init();
 	if (wp_wait(&wp.wmi_ready, 5000, "WMI ready")) {
+		wp_rri_check();
+		if (wp_irq_state > 0) {
+			wp_irq_raise(3);        /* (a restarted chip has forgotten it: no interrupt came any more, and no wake) */
+		}
 		wp_fault_check("wmi ready");
 		if (g_wlan_probe >= 8) {
 			wlan_station_loop();
@@ -9627,6 +9726,13 @@ sweet_wlfw_server(struct sweet_glink_channel *ch, uint32_t node, uint32_t port)
 		/* the WLAN protection domain restarted (crash recovery): the whole sequence again, on the new port */
 		memset(&g_wlfw, 0, offsetof(typeof(g_wlfw), out));
 		ev("WLFW service %u is back: starting over", WLFW_SERVICE);
+	}
+	/*
+	 * The chip's supplies before anything else, as Android's icnss_driver_event_server_arrive(): the firmware calibrates the
+	 * chip in this sequence. They were voted only once it was ready, and until then what the bootloader had left on served.
+	 */
+	if (g_wlan_probe >= 8 && !g_wlan_rails_voted) {
+		wlan_rails_on();
 	}
 	g_tftp_ch = ch;
 	g_wlfw.known = true;
@@ -11063,6 +11169,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlanprobe", &g_wlan_probe, sizeof(g_wlan_probe));
 	PE_parse_boot_argn("mpss_log", &g_ev_log, sizeof(g_ev_log));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
+	PE_parse_boot_argn("wlan_rri", &g_wlan_rri, sizeof(g_wlan_rri));
 	PE_parse_boot_argn("wlan_wake", &hakios_wlan_wake, sizeof(hakios_wlan_wake));
 	PE_parse_boot_argn("wifi_nss", &g_wifi_nss, sizeof(g_wifi_nss));
 	/* HakiOS: with the baseband bridge CommCenter sets the operating mode (online, airplane mode's LPM): not this file. */
@@ -11159,11 +11266,11 @@ static int
 sysctl_wlanloop SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char out[200];
+	char out[240];
 
-	snprintf(out, sizeof(out), "looks %llu waits %llu; not quiet: rx %llu txq %llu inflight %llu (now %u); CE interrupts %s, rang %llu\n",
+	snprintf(out, sizeof(out), "looks %llu waits %llu; not quiet: rx %llu txq %llu inflight %llu (now %u); CE interrupts %s, rang %llu; the rings' positions from %s\n",
 	    wl_looks, wl_waits, wl_by_rx, wl_by_txq, wl_by_inflight, (unsigned)jn.tx_inflight,
-	    wp_irq_state > 0 ? "on" : wp_irq_state < 0 ? "off" : "not yet", wp_irq_rings);
+	    wp_irq_state > 0 ? "on" : wp_irq_state < 0 ? "off" : "not yet", wp_irq_rings, wp_rri_on ? "memory" : "the registers");
 	return SYSCTL_OUT(req, out, strlen(out) + 1);
 }
 SYSCTL_DECL(_kern_hakios);
