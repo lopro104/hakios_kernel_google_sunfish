@@ -686,6 +686,24 @@ percent_at(const unsigned short *curve, unsigned mv)
 	return 100;
 }
 
+/* kern.hakios.battery_start: the gauge's own values and the first readings after a start (dmesg has lost them by the time one looks) */
+#define START_READINGS  20
+static char start_log[3200];
+static unsigned start_used, start_readings;
+
+static void __printflike(1, 2)
+start_note(const char *format, ...)
+{
+	va_list arguments;
+
+	va_start(arguments, format);
+	vsnprintf(start_log + start_used, sizeof(start_log) - start_used, format, arguments);
+	va_end(arguments);
+	start_used += (unsigned)strlen(start_log + start_used);
+}
+SYSCTL_STRING(_kern_hakios, OID_AUTO, battery_start, CTLFLAG_RD | CTLFLAG_LOCKED, start_log, 0,
+    "the battery gauge's own values and the first readings after the start");
+
 /*
  * Once, at the first reading: what the gauge (qcom,qgauge@4800) and its SDAM (qcom,qg-sdam@b600) hold besides the
  * last sample this driver goes by (msm-4.14 qg-reg.h): the open-circuit voltage the PMIC measured at power-on (S7 PON
@@ -718,10 +736,11 @@ gauge_look(void)
 		rtc = (uint32_t)r[0] | (uint32_t)r[1] << 8 | (uint32_t)r[2] << 16 | (uint32_t)r[3] << 24;
 	}
 #define QG_MV(raw)      ((unsigned)(((uint64_t)(raw) * 194637u) / 1000000u))
-	hakios_say("pm6150_battery: gauge: PON OCV %u mV (%u%%, raw I %#x), S3 good OCV %u mV (%u%%, status2 %#x), average "
+	start_note("gauge: PON OCV %u mV (%u%%, raw I %#x), S3 good OCV %u mV (%u%%, status2 %#x), average "
 	    "%u mV (raw I %#x); Android left QG_SOC_MONOTONIC %u, SDAM valid %u %u%% OCV %u mV, %d s ago\n",
 	    QG_MV(pon_v), percent_at(sunfish_mv, QG_MV(pon_v)), pon_i, QG_MV(good_v), percent_at(sunfish_mv, QG_MV(good_v)), status2, QG_MV(avg_v),
 	    avg_i, mono, valid, soc, sdam_ocv / 1000, (int)(rtc - sdam_time));
+	hakios_say("pm6150_battery: %s", start_log);
 #undef QG_MV
 }
 
@@ -813,7 +832,15 @@ poll_once(void)
 			charge_uah = ocv_uah;
 			counting = true;
 		} else if (dt > 30 * 1000) {
-			charge_uah -= 10000LL * dt / 3600000;   /* asleep: 10 mA */
+			/*
+			 * Asleep: ~150 mA from the battery (measured 2026-12-23), nothing with the cable in. The cell has rested,
+			 * so its voltage says more now than at any other time: without a look at it seven sleeps in a row left the
+			 * percentage at 56 where ~85 was right (2026-12-24).
+			 */
+			if (!external) {
+				charge_uah -= 150000LL * dt / 3600000;
+			}
+			charge_uah += (ocv_uah - charge_uah) / 4;
 		} else {
 			charge_uah += (int64_t)ma * 1000 * dt / 3600000;
 			/*
@@ -837,6 +864,11 @@ poll_once(void)
 		count_ms = now;
 		percent = smoothed((unsigned)MIN(100, (charge_uah * 100 + full_uah / 2) / full_uah * 100 / top), ma, now);
 		b.charge_uah = (int32_t)MIN(charge_uah, full_uah * top / 100);
+		if (start_readings < START_READINGS) {
+			start_readings++;
+			start_note("%u s: %u mV, %d mA, charger state %u: by the voltage %u%%, counted %u%%, shown %u%%\n", (unsigned)(now / 1000), mv, ma,
+			    state, MIN(100, raw * 100 / top), (unsigned)(charge_uah * 10000 / full_uah / top), percent);
+		}
 	}
 	if (full) {
 		percent = 100;
