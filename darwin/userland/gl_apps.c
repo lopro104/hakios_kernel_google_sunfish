@@ -40,6 +40,7 @@
 
 static char original[CONF_SIZE];        /* the list as init set it */
 static char last[CONF_SIZE];            /* the one this program set last */
+static uint64_t scanned;                /* the applications() of the last scan that went well */
 
 /* Whether FILE is a Mach-O; if so *GL is set when it links OpenGL ES. -1: a Mach-O that cannot be read */
 static int
@@ -281,7 +282,6 @@ applications(void)
 static void
 narrow(bool only_say)
 {
-	static uint64_t scanned;        /* the applications of the last scan that went well */
 	const uint64_t there = applications();
 
 	/* (LaunchServices names every application again in the first minutes after a start, and a scan is 1.4 s of a processor) */
@@ -346,9 +346,20 @@ main(int argc, char **argv)
 		}
 	};
 
+	/* (the directory is written in without an installation too, several times in the minutes after a start) */
+	const dispatch_block_t changed = ^{
+		if (scanned != 0 && applications() == scanned) {
+			return;
+		}
+		if (sysctlbyname("kern.exec_inject", NULL, NULL, original, strlen(original) + 1) == 0) {
+			strlcpy(last, original, sizeof(last));
+		}
+		soon();
+	};
+
 	(void)notify_register_dispatch("com.apple.LaunchServices.applicationRegistered", &token, dispatch_get_main_queue(), ^(int t) {
 		(void)t;
-		soon();
+		changed();
 	});
 	const int fd = open(APPLICATIONS, O_EVTONLY);
 
@@ -356,12 +367,7 @@ main(int argc, char **argv)
 		dispatch_source_t dir = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE | DISPATCH_VNODE_LINK,
 		    dispatch_get_main_queue());
 
-		dispatch_source_set_event_handler(dir, ^{
-			if (sysctlbyname("kern.exec_inject", NULL, NULL, original, strlen(original) + 1) == 0) {
-				strlcpy(last, original, sizeof(last));
-			}
-			soon();
-		});
+		dispatch_source_set_event_handler(dir, changed);
 		dispatch_resume(dir);
 	}
 	narrow(false);
