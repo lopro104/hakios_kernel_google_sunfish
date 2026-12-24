@@ -1418,6 +1418,26 @@ hakios_metal_program* newProgram(const void* vsBitcode, size_t vsSize, const hak
 }
 }  // namespace
 
+hakios_metal_program* hakios_metal_program_new_discarding(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount) {
+    std::string why;
+    std::unique_ptr<CompiledStage> vs = compileStage(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount));
+    if (vs == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    // (Metal has the function return void: it has no position. The link gives the VPC one all the same -- the hardware
+    // hangs with nothing linked, turnip's tu6_emit_vpc says -- from the register it finds there: nothing looks at it)
+    if (vs->stage.kind == kStageVertex && (vs->stage.positionRegid == a6xx::kRegidNone || vs->stage.positionRegid > 0xff)) vs->stage.positionRegid = 0;
+    std::unique_ptr<CompiledStage> fs = compileStage(kernels::null_fs_bc, sizeof kernels::null_fs_bc, &why, {}, vs->stage.k.numSsbos, nullptr, 1);
+    if (fs == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    hakios_metal_program* p = programOf(std::move(vs), std::move(fs), 0);
+    if (p != nullptr) p->program->program.rasterDiscard = true;
+    return p;
+}
+
 hakios_metal_program* hakios_metal_program_specialize(hakios_metal_program* base, const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants,
                                                      unsigned fsCount, unsigned binding, const void* bytes, size_t length) {
     return hakios_metal_program_specialize_part(base, fsBitcode, fsSize, fsConstants, fsCount, binding, bytes, nullptr, length);

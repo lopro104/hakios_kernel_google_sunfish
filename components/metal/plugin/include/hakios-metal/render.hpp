@@ -254,6 +254,9 @@ struct Program {
     // (turnip: RB/SP_BLEND_CNTL ALPHA_TO_COVERAGE, RB's ALPHA_TO_ONE; LATE_Z when the fragment may be dropped)
     bool alphaToCoverage = false;
     bool alphaToOne = false;
+    // MTLRenderPipelineDescriptor.rasterizationEnabled NO: the vertex stage runs for what it stores and nothing is
+    // rasterized (PC_RASTER_CNTL.DISCARD, as turnip's rasterizer_discard)
+    bool rasterDiscard = false;
     // whether each stage stores to or does atomics on its device buffers (bit 0 the VS, bit 1 the FS), as the compiler
     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
     // linkProgram says all: unknown is taken as writing.

@@ -783,6 +783,19 @@ TEST(compiler_matches_the_stage_fixtures) {
         }
         CHECK_EQ(old->stage.k.numSsbos != 0, kind == Resource::kDeviceBuffer);
     }
+    // a vertex function that only stores and returns nothing (rasterizationEnabled NO, transform feedback): its program
+    // links with the empty fragment stage and discards
+    {
+        std::vector<uint8_t> bc = bitcodeOf("xfb_vs");
+        CHECK(!bc.empty());
+        hakios_metal_program* p = bc.empty() ? nullptr : hakios_metal_program_new_discarding(bc.data(), bc.size(), nullptr, 0);
+        CHECK(p != nullptr);
+        if (p == nullptr) std::printf("       %s\n", hakios_metal_error());
+        hakios_metal_program_free(p);
+        // ...and as a pipeline that rasterizes it is refused, by name
+        CHECK(bc.empty() || hakios_metal_program_new_bitcode(bc.data(), bc.size(), nullptr, 0, 70) == nullptr);
+        expectRefusal(hakios_metal_error(), "xfb_vs writes no position: nothing to rasterize");
+    }
     stage("tri_flat_vs") = flatVs;
     stage("tri_flat_fs") = flatFs;
     stage("tri_color_vs") = colorVs;

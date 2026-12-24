@@ -2108,8 +2108,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
         reg(stream, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
-        reg(stream, REG_A6XX_PC_RASTER_CNTL, 0);
-        reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
+        reg(stream, REG_A6XX_PC_RASTER_CNTL, program.rasterDiscard ? A6XX_PC_RASTER_CNTL_DISCARD : 0u);
+        reg(stream, REG_A6XX_VPC_UNKNOWN_9107, program.rasterDiscard ? A6XX_VPC_UNKNOWN_9107_RASTER_DISCARD : 0u);
         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
         reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);

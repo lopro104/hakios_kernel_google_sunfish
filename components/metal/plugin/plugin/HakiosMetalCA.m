@@ -4519,9 +4519,6 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	}
 	/* the vertex descriptor is not judged here: it is handed to hakios-metal after the compile (hm_set_vertex_descriptor),
 	 * which knows which attributes the vertex function reads and refuses an unserved one at the draw, by name */
-	if (![d isRasterizationEnabled]) {
-		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
-	}
 	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified && [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
 		return [NSString stringWithFormat:@"input primitive topology class %lu; triangles (3, or unspecified 0) are what step one draws",
 						  (unsigned long)[d inputPrimitiveTopology]];
@@ -4653,7 +4650,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 		return [self hakiosRefuse:error what:"a render pipeline" why:@"libhakios-metal was built without the compiler (make ios MESA=1)"];
 	}
 	vs = [descriptor vertexFunction];
-	fs = [descriptor fragmentFunction];
+	fs = [descriptor isRasterizationEnabled] ? [descriptor fragmentFunction] : nil;   /* (nothing reaches one) */
 	if (![vs respondsToSelector:bitcode] || (fs != nil && ![fs respondsToSelector:bitcode])) {
 		return [self hakiosRefuse:error what:"a render pipeline"
 				      why:@"a function does not answer bitcodeData, so its AIR cannot be read (not an _MTLFunction of this Metal?)"];
@@ -4687,7 +4684,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 		}
 		/* for the pipeline's sample count: a fragment function that reads a multisample target (VectorKit's roads,
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
-		program = hakios_metal_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
+		program = ![descriptor isRasterizationEnabled] ?
+			  hakios_metal_program_new_discarding([vsAir bytes], [vsAir length], vsConstants, vsCount) :
+			  hakios_metal_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
 								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
 								   fsCount, linked, linkedCount, format, (unsigned)hm_target_samples([descriptor rasterSampleCount]));
 		if (program != NULL) {

@@ -366,6 +366,11 @@ hakios_metal_program *hakios_metal_program_new_bitcode_samples(const void *vs_bi
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, const hakios_metal_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
+/* a program that rasterizes nothing (MTLRenderPipelineDescriptor.rasterizationEnabled NO): the vertex function alone, run
+ * for what it stores in its device buffers; it need not write a position. ANGLE's transform feedback is such draws.
+ * NULL with the reason. */
+hakios_metal_program *hakios_metal_program_new_discarding(const void *vs_bitcode, size_t vs_size, const hakios_metal_constant *vs_constants,
+    unsigned vs_count);
 /* BASE again with its fragment stage (FS_BITCODE and FS_CONSTANTS, as BASE was made) compiled for the LENGTH BYTES its
  * constant buffer at [[buffer(BINDING)]] holds (compileStage's KnownBuffer): the branches those bytes decide are decided
  * at compile time. Draws whose buffer holds exactly these bytes may use it in BASE's place; BASE's blending, vertex

@@ -2443,6 +2443,25 @@ TEST(small_integer_vertex_formats_are_converted_for_a_float_member) {
     }
 }
 
+TEST(a_program_that_rasterizes_nothing_sets_the_discard) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    auto vb = newBuffer(*r.gpu, 6 * 12, nullptr);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    for (bool discard : {false, true}) {
+        Program p = attrProgram();
+        p.rasterDiscard = discard;
+        Encoded e(r, p, pass, wholeDraw(6), render::Options{}, vsb, Bindings{});
+        CHECK(e.ok);
+        CHECK_EQ(e.reg(REG_A6XX_PC_RASTER_CNTL), discard ? A6XX_PC_RASTER_CNTL_DISCARD : 0u);
+        CHECK_EQ(e.reg(REG_A6XX_VPC_UNKNOWN_9107), discard ? A6XX_VPC_UNKNOWN_9107_RASTER_DISCARD : 0u);
+    }
+}
+
 TEST(a_constant_step_gives_every_vertex_the_first_element) {
     using namespace a6xx;
     Rig r;
