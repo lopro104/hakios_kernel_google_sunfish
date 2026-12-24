@@ -59,6 +59,7 @@
 #include <sys/fcntl.h>
 #include <sys/fsctl.h>
 #include <sys/kauth.h>
+#include <sys/mman.h>
 #include <sys/mount_internal.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
@@ -125,6 +126,14 @@ struct apfs_rwmount {
 	 * first.
 	 */
 	struct apfs_rwnode  *rm_written;
+	/*
+	 * The files whose pages in the cache may be dirty (rw_touched), and those of them the push under way has still to
+	 * go through; under rm_map_spin. One push at a time (rm_pmtx): an fsync must not come back while another thread's
+	 * push still writes the pages it took over. Taken before every other lock here, never by a page-out.
+	 */
+	struct apfs_rwnode  *rm_touched, *rm_pushing;
+	lck_mtx_t            rm_pmtx;
+	uint64_t             rm_n_push_asked;   /* files asked for their pages by the pushes of every file */
 	uint64_t             rm_pushed_at;      /* (mach_absolute_time) every file's pages last pushed (rw_commit's PUSH) */
 	const char          *rm_broken_why;
 	bool                 rm_stopping;
@@ -163,6 +172,9 @@ struct apfs_rwnode {
 	uint64_t             n_resv;            /* of rm_resv, its writes' (under the mount's lock) */
 	struct apfs_rwnode  *n_wnext;           /* rm_written's chain (under the mount's lock) */
 	bool                 n_written;         /* on rm_written: write(2) gave it data not pushed since */
+	/* May the page cache hold dirty pages of it? By write(2), a new length, or as long as a mapping may write */
+	struct apfs_rwnode  *n_tnext;           /* rm_touched's or rm_pushing's chain (under rm_map_spin, all three) */
+	bool                 n_touched, n_mapped_rw;
 	/*
 	 * Where its blocks are, the last few runs VNOP_BLOCKMAP found (pblk 0: a hole), under rm_map_spin: the page
 	 * cache's I/O finds them without the mount's lock. Dropped whenever the extents change other than by a
@@ -425,7 +437,7 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 }
 
 static int rw_commit(struct apfs_rwmount *rm, bool push);
-static int rw_push_cb(vnode_t vp, void *arg);
+static void rw_push_touched(struct apfs_rwmount *rm);
 
 /*
  * May an operation change the volume now, with BLOCKS of data besides? Called with the lock held exclusive, returns
@@ -516,9 +528,14 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	int error;
 
 	if (push) {
+		lck_mtx_lock(&rm->rm_pmtx);
 		rw_push_written(rm);    /* (rm_written emptied: every file's pages go out just below) */
-		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		t0 = mach_absolute_time();
+		rw_push_touched(rm);
 		rm->rm_pushed_at = mach_absolute_time();
+		rm->rm_t_push += rw_us(t0);
+		rm->rm_n_push++;
+		lck_mtx_unlock(&rm->rm_pmtx);
 	}
 	lck_mtx_lock(&rm->rm_cmtx);
 	rw_lock(rm);
@@ -597,18 +614,83 @@ rw_commit_fsync(struct apfs_rwmount *rm)
 	if (age_ns >= APFS_RW_COMMIT_AGE_MS * NSEC_PER_MSEC) {
 		return rw_commit(rm, true);
 	}
+	lck_mtx_lock(&rm->rm_pmtx);
 	rw_push_written(rm);
+	lck_mtx_unlock(&rm->rm_pmtx);
 	return rw_commit(rm, false);
 }
 
-/* Every file's dirty pages to the device: what the extents committed next say is there, is (no lock held) */
-static int
-rw_push_cb(vnode_t vp, __unused void *arg)
+/* NODE's pages may be dirty from here on (called when they are, not before) */
+static void
+rw_touched(struct apfs_rwmount *rm, struct apfs_rwnode *node)
 {
-	if (vnode_isreg(vp) && ubc_getsize(vp) != 0) {
-		(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+	lck_spin_lock(&rm->rm_map_spin);
+	if (!node->n_touched) {
+		node->n_touched = true;
+		node->n_tnext = rm->rm_touched;
+		rm->rm_touched = node;
 	}
-	return VNODE_RETURNED;
+	lck_spin_unlock(&rm->rm_map_spin);
+}
+
+/*
+ * Every file's dirty pages to the device: what the extents committed next say is there, is (rm_pmtx held, nothing else).
+ * Only files that can have some are asked: the VM goes through all of a file's pages to answer, and with 13,000 files
+ * open, nearly all of them only read, asking each was most of the committer's work. A file is off the list before its
+ * push, so that what is written meanwhile puts it back; so do a push that failed and a mapping that may still write.
+ */
+static void
+rw_push_touched(struct apfs_rwmount *rm)
+{
+	lck_spin_lock(&rm->rm_map_spin);
+	rm->rm_pushing = rm->rm_touched;
+	rm->rm_touched = NULL;
+	lck_spin_unlock(&rm->rm_map_spin);
+	for (;;) {
+		struct {
+			vnode_t  vp;
+			uint32_t vid;
+		} batch[16];
+		int n = 0;
+
+		lck_spin_lock(&rm->rm_map_spin);
+		while (rm->rm_pushing != NULL && n < (int)(sizeof(batch) / sizeof(batch[0]))) {
+			struct apfs_rwnode *node = rm->rm_pushing;
+
+			rm->rm_pushing = node->n_tnext;
+			node->n_tnext = NULL;
+			node->n_touched = false;
+			batch[n].vp = node->n_vp;
+			batch[n].vid = node->n_vid;
+			n++;
+		}
+		lck_spin_unlock(&rm->rm_map_spin);
+		if (n == 0) {
+			return;
+		}
+		for (int i = 0; i < n; i++) {
+			struct apfs_rwnode *node;
+			int error = 0;
+			bool mapped;
+
+			/* (one reclaimed meanwhile has had its pages written, or dropped with the file) */
+			if (batch[i].vp == NULLVP || vnode_getwithvid(batch[i].vp, batch[i].vid) != 0) {
+				continue;
+			}
+			node = NODE(batch[i].vp);
+			if (ubc_getsize(batch[i].vp) != 0) {
+				rm->rm_n_push_asked++;
+				error = ubc_msync(batch[i].vp, 0, ubc_getsize(batch[i].vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+			}
+			lck_spin_lock(&rm->rm_map_spin);
+			mapped = node->n_mapped_rw;
+			lck_spin_unlock(&rm->rm_map_spin);
+			if (error != 0 || mapped) {
+				rw_touched(rm, node);
+			}
+			vnode_put(batch[i].vp);
+		}
+	}
 }
 
 static void
@@ -1616,11 +1698,13 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		}
 		rw_unlock(rm);
 		if (error) {
+			rw_touched(rm, node);
 			return error;
 		}
 		if (size > old) {
 			(void)ubc_setsize(vp, (off_t)size);
 		}
+		rw_touched(rm, node);           /* (the end of the last page is zeroed) */
 		VATTR_SET_SUPPORTED(vap, va_data_size);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_mode)) {
@@ -1768,6 +1852,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 		uint64_t t0 = mach_absolute_time();
 
 		error = cluster_write(vp, uio, size, MAX(size, end), size, (off_t)0, lflag);
+		rw_touched(rm, node);
 		rm->rm_t_cwrite += rw_us(t0);
 	}
 	end = uio_offset(uio);
@@ -1996,15 +2081,35 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 	return 0;
 }
 
+/* (PROT_WRITE is what a mapping may ever be allowed, mprotect(2) later included; a private one comes without) */
 static int
-apfs_rw_mmap(__unused struct vnop_mmap_args *ap)
+apfs_rw_mmap(struct vnop_mmap_args *ap)
 {
+	struct apfs_rwnode *node = NODE(ap->a_vp);
+
+	if (ap->a_fflags & PROT_WRITE) {
+		lck_spin_lock(&node->n_mount->rm_map_spin);
+		node->n_mapped_rw = true;
+		lck_spin_unlock(&node->n_mount->rm_map_spin);
+		rw_touched(node->n_mount, node);
+	}
 	return 0;
 }
 
+/* The last mapping is gone (never at once with a new one: ubc_map and ubc_unmap wait for each other): one more push */
 static int
-apfs_rw_mnomap(__unused struct vnop_mnomap_args *ap)
+apfs_rw_mnomap(struct vnop_mnomap_args *ap)
 {
+	struct apfs_rwnode *node = NODE(ap->a_vp);
+	bool was;
+
+	lck_spin_lock(&node->n_mount->rm_map_spin);
+	was = node->n_mapped_rw;
+	node->n_mapped_rw = false;
+	lck_spin_unlock(&node->n_mount->rm_map_spin);
+	if (was) {
+		rw_touched(node->n_mount, node);
+	}
 	return 0;
 }
 
@@ -2306,6 +2411,25 @@ apfs_rw_reclaim(struct vnop_reclaim_args *ap)
 		}
 		rw_unlock(rm);
 	}
+	lck_spin_lock(&rm->rm_map_spin);
+	if (node->n_touched) {
+		struct apfs_rwnode **at = &rm->rm_touched;
+
+		while (*at != NULL && *at != node) {
+			at = &(*at)->n_tnext;
+		}
+		if (*at == NULL) {
+			for (at = &rm->rm_pushing; *at != NULL && *at != node;) {
+				at = &(*at)->n_tnext;
+			}
+		}
+		if (*at == node) {
+			*at = node->n_tnext;
+		}
+		node->n_touched = false;
+		node->n_tnext = NULL;
+	}
+	lck_spin_unlock(&rm->rm_map_spin);
 	lck_mtx_lock(&rm->rm_nlock);
 	node->n_vp = NULLVP;
 	node->n_vid = 0;
@@ -2654,6 +2778,7 @@ rw_free(struct apfs_rwmount *rm)
 	lck_rw_destroy(&rm->rm_lock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_nlock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_cmtx, &apfs_rw_grp);
+	lck_mtx_destroy(&rm->rm_pmtx, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_clock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_wake, &apfs_rw_grp);
 	lck_spin_destroy(&rm->rm_map_spin, &apfs_rw_grp);
@@ -2687,6 +2812,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	lck_rw_init(&rm->rm_lock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_nlock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_cmtx, &apfs_rw_grp, LCK_ATTR_NULL);
+	lck_mtx_init(&rm->rm_pmtx, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_clock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_wake, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_spin_init(&rm->rm_map_spin, &apfs_rw_grp, LCK_ATTR_NULL);
@@ -3017,10 +3143,11 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
-		    "push at close %llu/%llu, the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",
+		    "push of every file %llu/%llu (%llu asked for pages), the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",
 		    rm->rm_t_dread, rm->rm_n_dread, rm->rm_t_dwrite, rm->rm_n_dwrite, rm->rm_t_flush, rm->rm_n_flush, rm->rm_t_make,
 		    rm->rm_n_make, rm->rm_t_vcreate, rm->rm_n_vcreate, rm->rm_t_remove, rm->rm_n_remove, rm->rm_t_purge, rm->rm_t_map,
-		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push, rm->rm_t_lock,
+		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push,
+		    rm->rm_n_push_asked, rm->rm_t_lock,
 		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy);
 		used += (size_t)snprintf(buf + used, 8192 - used, "  written: %llu MB of the volume's own blocks (commits), %llu MB of "
 		    "files' data; most by file (open ones):", rm->rm_b_dwrite >> 20, rm->rm_b_data >> 20);
