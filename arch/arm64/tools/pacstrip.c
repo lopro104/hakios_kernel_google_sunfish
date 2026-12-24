@@ -12,6 +12,7 @@
  *                                   its files) or one Mach-O; rewritable classes are reported as
  *                                   "still present" (0 after pacstrip), plus the words of executable
  *                                   cache mappings that lie outside every code section
+ *   pacstrip pairs FILE...          in place: guard_pairs() over the files of a rewritten cache, and their page hashes
  *   pacstrip word HEX...            classify/rewrite single instruction words (encoding tests)
  *
  * Only sections flagged S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS are touched, plus
@@ -34,6 +35,8 @@
  *   LDRAA/LDRAB Xt,[Xn,#off]!        -> LDR Xt,[Xn,#off]! (-256..248)
  *   LDAPUR{B,H,,} Rt,[Xn,#0]         -> LDAPR{B,H,,} Rt,[Xn]
  *   STLUR{B,H,,} Rt,[Xn,#0]          -> STLR{B,H,,} Rt,[Xn]
+ * And one sequence, not for PAC (guard_pairs(); `pacstrip pairs` does it alone, on a cache rewritten before):
+ *   objc_msgSend's method caches     -> a method found with no address yet is one not found
  * Hint-space PAC (PACIBSP, AUTIBSP, XPACLRI, *1716, ...) are NOPs on ARMv8.2 and stay. Everything
  * else such a CPU cannot execute is counted as left over (for the kernel's EL0 emulator), per class and
  * per image. Data words inside code sections that happen to match are rewritten too (upper bound).
@@ -239,9 +242,58 @@ static uint32_t stubmaps;
 static uint64_t gap_rew[NREW], gap_left[NLEFT], gap_hint, gap_words;
 static int dowrite;
 
+/*
+ * libobjc's method caches hold 16-byte buckets, {address, name}, filled with one STP while other threads read them with one
+ * LDP and without a lock. On Apple's cores (FEAT_LSE2, ARMv8.4) that pair is one access; before it, it is two of 8 bytes, and
+ * a reader can see the new name beside the address that was there before: 0, as a bucket is filled once. objc_msgSend then
+ * jumps to 0 (bookassetd, identityservicesd on the Pixel 4a: any process may, at a method's first call by two threads):
+ *
+ *      ldp   x17, x9, [x13], #-16
+ *      cmp   x9, x1
+ *      b.ne  1f
+ *   0: eor   x10, x10, x1            the modifier of the brab x17, x10 (or autib) below,
+ *      eor   x10, x10, x16           without PAC of no use to anyone:
+ *      ...                           cbz x17, miss  and a nop
+ *   1: cbz   x9, miss
+ *
+ * so such a bucket is a miss, and the slow path finds the method under the runtime's lock. (cache_getImp has the test already.)
+ */
+static uint64_t pairs_guarded, pairs_had;
+
+static void
+guard_pairs(uint32_t *w, uint64_t n)
+{
+	for (uint64_t i = 0; i + 5 <= n; i++) {
+		uint64_t at;
+		int64_t miss;
+
+		if (w[i] != 0xa8ff25b1 || w[i + 1] != 0xeb01013f || (w[i + 2] & 0xff00001f) != 0x54000001)
+			continue;
+		/* 1: a forward branch; cbz x9 there, and as far from the new cbz as its 19 bits reach */
+		at = i + 2 + ((w[i + 2] >> 5) & 0x7ffff);
+		if (at >= n || (w[at] & 0xff00001f) != 0xb4000009)
+			continue;
+		miss = (int64_t)at + ((int32_t)(w[at] << 8) >> 13) - (int64_t)(i + 3);
+		if ((w[i + 3] & 0xff00001f) == 0xb4000011) {
+			pairs_had++;
+			continue;
+		}
+		if (w[i + 3] != 0xca01014a || w[i + 4] != 0xca10014a || miss < -(1 << 18) || miss >= 1 << 18)
+			continue;
+		pairs_guarded++;
+		if (dowrite) {
+			w[i + 3] = 0xb4000011 | ((uint32_t)miss & 0x7ffff) << 5;
+			w[i + 4] = NOP;
+		}
+	}
+}
+
 static void
 process(uint32_t *w, uint64_t n, struct image *im)
 {
+	if (im->path == NULL || strstr(im->path, "objc") != NULL || strstr(im->path, "stub islands") != NULL)
+		guard_pairs(w, n);
+
 	for (uint64_t i = 0; i < n; i++) {
 		uint32_t out;
 		int c = classify(w[i], &out);
@@ -970,6 +1022,8 @@ do_cache(int census, const char *outdir, int nfiles, char **files)
 	}
 
 	report(census, 1);
+	printf("method caches: %llu lookups %s, %llu were\n", (unsigned long long)pairs_guarded, census ? "not guarded" : "guarded",
+	    (unsigned long long)pairs_had);
 	for (int i = 0; i < nfiles; i++) {
 		if (!census && cf[i].size > 0x38 && memcmp(cf[i].map, "dyld_v1", 7) == 0)
 			resign(cf[i].map, cf[i].size, rd64(cf[i].map + 0x28), rd64(cf[i].map + 0x30));
@@ -1093,6 +1147,7 @@ usage(void)
 	    "       pacstrip macho IN OUT           rewrite a copy of an arm64e Mach-O\n"
 	    "       pacstrip census FILE...         count only (cache files or one Mach-O)\n"
 	    "       pacstrip resign FILE...         page hashes made again, in place (cache files)\n"
+	    "       pacstrip pairs FILE...          guard the method caches' lookups of a rewritten cache, in place\n"
 	    "       pacstrip word HEX...            classify/rewrite instruction words\n");
 	return 2;
 }
@@ -1115,6 +1170,32 @@ main(int argc, char **argv)
 		if (memcmp(hdr, "dyld_v1", 7) == 0)
 			return do_cache(1, NULL, argc - 2, argv + 2);
 		return do_macho(1, argv[2], NULL);
+	}
+	/* a cache rewritten by a pacstrip before guard_pairs(): that alone, over the executable mappings, in place */
+	if (argc >= 3 && strcmp(argv[1], "pairs") == 0) {
+		dowrite = 1;
+		for (int a = 2; a < argc; a++) {
+			uint64_t size, before = pairs_guarded;
+			uint8_t *m = map_file(argv[a], 1, &size);
+
+			if (!m || size <= 0x38 || memcmp(m, "dyld_v1", 7) != 0) {
+				fprintf(stderr, "%s: not a dyld shared cache file\n", argv[a]);
+				return 1;
+			}
+			for (uint32_t i = 0; i < rd32(m + 0x14); i++) {
+				const uint8_t *map = m + rd32(m + 0x10) + 32 * i;   /* address, size, file offset, max and init prot */
+
+				if ((rd32(map + 28) & VM_PROT_EXECUTE) && rd64(map + 16) + rd64(map + 8) <= size)
+					guard_pairs((uint32_t *)(m + rd64(map + 16)), rd64(map + 8) / 4);
+			}
+			if (pairs_guarded != before)
+				resign(m, size, rd64(m + 0x28), rd64(m + 0x30));
+			unmap_file(m, size);
+		}
+		printf("method caches: %llu lookups guarded, %llu were\n"
+		    "code signature: %llu CodeDirectories, %llu page hashes made again\n", (unsigned long long)pairs_guarded,
+		    (unsigned long long)pairs_had, (unsigned long long)resigned_dirs, (unsigned long long)resigned_pages);
+		return pairs_guarded + pairs_had == 0;
 	}
 	/* after a later edit of a rewritten cache file (darwin/tools/fips26.py): its signature again */
 	if (argc >= 3 && strcmp(argv[1], "resign") == 0) {
