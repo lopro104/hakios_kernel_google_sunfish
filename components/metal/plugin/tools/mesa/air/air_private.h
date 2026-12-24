@@ -56,6 +56,13 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* AN ARRAY OF BUFFERS given as one argument (`array_ref<device void *>`,
+    * `array<device T *, N>`: air.location_index has a run of slots): .binding
+    * is its number in air_ctx.buffer_arrays, .offset a byte offset at 8 bytes
+    * a pointer. Loading a pointer from it names a binding (buffer_array_load),
+    * as with an argument buffer; there are no bytes to read. */
+   AIR_PTR_BUFFER_ARRAY,
 };
 
 struct air_ptr {
@@ -304,6 +311,23 @@ struct air_ctx {
    unsigned num_argbufs;
    struct air_argbuf *argbufs;
 
+   /* the caller's block, while a call is translated in place (call_in_place): the instructions of the callee's one block
+    * stand in it, and a pointer kept in a local is known by the block it was stored in */
+   const struct air_block *in_place_block;
+
+   /* the arrays of buffers it takes as arguments (AIR_PTR_BUFFER_ARRAY) */
+   unsigned num_buffer_arrays;
+   struct air_buffer_array {
+      unsigned base;                  /* the first one's [[buffer(n)]] */
+      enum air_ptr_class class;       /* of every element: SSBO or UBO */
+      uint64_t count;                 /* 0 when a global has it */
+      int count_global;               /* the program-scope variable its length is in, which the
+                                       * air.static_init computes from function constants; -1 none */
+      bool read, write;
+      unsigned param;
+      const struct air_md *node;
+   } buffer_arrays[4];
+
    /* outputs, in the order of the returned struct's fields */
    unsigned num_outputs;
    struct {
@@ -363,6 +387,13 @@ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
+/* the block an instruction stands in: air_ctx.in_place_block */
+static inline const struct air_block *
+air_block_of(const struct air_ctx *c, const struct air_inst *in)
+{
+   return c->in_place_block ? c->in_place_block : in->parent;
+}
+
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 /* two values merged on COND (numbers selected, pointers kept as a choice); NULL with an error */

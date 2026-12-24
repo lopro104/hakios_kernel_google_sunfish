@@ -1340,6 +1340,17 @@ and a kernel finds itself in the whole through two driver parameters whose meani
 offset and `[[id]]` counted from its struct's (`argbuf_struct_fields`). What an application's encoder writes, numbers included,
 is `air_argbuf_entry`; the encoder of a function (`newArgumentEncoderWithBufferIndex:`) is made from those.
 
+**One argument may be a run of buffers**: `array_ref<device T *>`, `array<device T *, N>`, whose `air.location_index` has a
+count, often a variable the `air.static_init` computes from function constants (355 of the 522 kernels of iOS 27's
+MPSNDArray, MPSImage's histograms). The parameter is a pointer in address space 0 to the buffers' pointers, read through
+space 8; here it is `AIR_PTR_BUFFER_ARRAY`, and loading a pointer from it names the binding at the array's index plus the
+element (`buffer_array_load`), counted among the resources at its first read. An element chosen at run time is a choice among
+all of them, for which their number must be known (at most 16). An address space cast keeps the place a pointer names; two
+pointers into one buffer, or into threadgroup memory or the locals, compare by their offsets
+(`translate_same_memory_cmp`). A one-block function that stores a pointer into a local of its caller, as a constructor does,
+is translated in place (`stores_pointer_through_argument`). `plugin/tools/kernels/buffer_array.ll` has all of these.
+To sweep MPSNDArray give it its counts, a byte each: `sweep -c 122=0x000102 -c 124=0`.
+
 #### Vertex attributes: `[[stage_in]]`, and the design for the half that is not the frontend's
 
 A vertex shader gets its vertices one of two ways. Either it reads them out of a buffer it indexes

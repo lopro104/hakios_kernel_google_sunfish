@@ -1362,6 +1362,8 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        */
       return air_error(c, "instruction: a load of bytes out of a local that holds a "
                           "pointer"), NULL;
+   case AIR_PTR_BUFFER_ARRAY:
+      return air_error(c, "instruction: a load of bytes out of an array of buffers"), NULL;
    case AIR_PTR_NONE:
       /* A LOAD THROUGH A LITERAL `null`, which is undefined behaviour in the
        * source and therefore has exactly one honest translation: undef. Not a
@@ -3041,6 +3043,8 @@ air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *out)
    return true;
 }
 
+static uint64_t buffer_array_length(struct air_ctx *c, const struct air_buffer_array *ba);
+
 /* The next free index of the binding space KIND lives in: one past the highest
  * any resource already took, direct or a set's member -- scanned at each call,
  * so that a member bound at its first read lands above the constexpr samplers
@@ -3059,7 +3063,73 @@ next_binding_index(struct air_ctx *c, enum air_resource_kind kind)
       if (same)
          next = MAX2(next, r->index + 1);
    }
+   /* (an array's elements are bound as they are read: their slots stay theirs before that; a length not known: all of
+    * Metal's 31) */
+   for (unsigned i = 0; i < c->num_buffer_arrays && (kind == AIR_RESOURCE_CONSTANT_BUFFER || kind == AIR_RESOURCE_DEVICE_BUFFER);
+        i++) {
+      const struct air_buffer_array *ba = &c->buffer_arrays[i];
+      uint64_t count = buffer_array_length(c, ba);
+      next = MAX2(next, count ? ba->base + (unsigned)count : 31);
+   }
    return next;
+}
+
+/* A pointer loaded out of an array of buffers: element OFFSET / 8 is the buffer bound at the array's index plus that. An
+ * element is counted among the shader's resources at its first read. An offset known only at run time is a choice
+ * between all of them, where their number is known (a load reads each and keeps one, as from any chosen pointer). */
+static struct air_val *
+buffer_array_element(struct air_ctx *c, const struct air_buffer_array *ba, uint64_t k, const struct air_type *type)
+{
+   const uint64_t index = ba->base + k;
+   if (index >= 31) {
+      air_error(c, "instruction: buffer %llu of an array of them that begins at index %u: Metal has 31",
+                (unsigned long long)k, ba->base);
+      return NULL;
+   }
+   const enum air_resource_kind kind = ba->class == AIR_PTR_SSBO ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER;
+   struct air_resource *res = NULL;
+   for (unsigned i = 0; i < c->info->num_resources && !res; i++)
+      if (c->info->resources[i].kind == kind && c->info->resources[i].index == index &&
+          c->info->resources[i].argbuf_set == ~0u)
+         res = &c->info->resources[i];
+   if (res) {
+      res->read |= ba->read;
+      res->write |= ba->write;
+   } else if (!add_resource(c, kind, (unsigned)index, 0, ba->read, ba->write, ba->param, ba->node)) {
+      return NULL;
+   }
+   struct air_ptr p = { .class = ba->class, .binding = (unsigned)index, .pointee = type->elem };
+   return air_val_ptr(c, p);
+}
+
+static struct air_val *
+buffer_array_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
+{
+   const struct air_buffer_array *ba = &c->buffer_arrays[ptr.binding];
+   if (type->kind != AIR_TYPE_POINTER || type->addrspace != (ba->class == AIR_PTR_SSBO ? 1 : 2)) {
+      air_error(c, "instruction: a load out of an array of buffers of something other than one of its pointers");
+      return NULL;
+   }
+   if (!ptr.offset || nir_src_is_const(nir_src_for_ssa(ptr.offset))) {
+      const uint64_t off = ptr.offset ? nir_src_as_uint(nir_src_for_ssa(ptr.offset)) : 0;
+      if (off % 8) {
+         air_error(c, "instruction: a load from byte %llu of an array of buffers", (unsigned long long)off);
+         return NULL;
+      }
+      return buffer_array_element(c, ba, off / 8, type);
+   }
+   const uint64_t count = buffer_array_length(c, ba);
+   if (!count || count > 16) {
+      air_error(c, "instruction: a buffer chosen at run time out of an array of %s",
+                count ? "more than 16" : "a length that is not known (a function constant not supplied?)");
+      return NULL;
+   }
+   struct air_val *v = buffer_array_element(c, ba, count - 1, type);
+   for (uint64_t k = count - 1; v && k-- > 0;) {
+      struct air_val *e = buffer_array_element(c, ba, k, type);
+      v = e ? air_val_ptr_select(c, nir_ieq_imm(&c->b, ptr.offset, 8 * k), e, v) : NULL;
+   }
+   return v;
 }
 
 /* A set's member its binding: once, the first time it is wanted. */
@@ -4037,6 +4107,27 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
 
+      /* a run of slots, whose parameter is a pointer to the POINTERS (address space 0; the elements' own is AS) */
+      int li = md_key(node, "air.location_index");
+      uint64_t count = 1;
+      int count_global = li >= 0 ? md_op_global(c->m, node, (unsigned)li + 2) : -1;
+      if (li >= 0 && count_global < 0)
+         md_int(node, li + 2, &count);
+      if ((count_global >= 0 || count > 1) && t->kind == AIR_TYPE_POINTER && t->addrspace != as && (as == 1 || as == 2)) {
+         if (md_key_global(c->m, node, "air.location_index") >= 0)
+            return air_error(c, "interface: an array of buffers whose air.location_index is computed");
+         if (c->num_buffer_arrays >= ARRAY_SIZE(c->buffer_arrays))
+            return air_error(c, "interface: more than %u arrays of buffers", (unsigned)ARRAY_SIZE(c->buffer_arrays));
+         c->buffer_arrays[c->num_buffer_arrays] = (struct air_buffer_array) {
+            .base = (unsigned)index, .class = as == 1 ? AIR_PTR_SSBO : AIR_PTR_UBO,
+            .count = count_global >= 0 ? 0 : count, .count_global = count_global,
+            .read = read, .write = write, .param = param, .node = node,
+         };
+         struct air_ptr ap = { .class = AIR_PTR_BUFFER_ARRAY, .binding = c->num_buffer_arrays++, .pointee = t->elem };
+         c->params[param] = air_val_ptr(c, ap);
+         return true;
+      }
+
       struct air_ptr p = { .binding = index, .pointee = t->elem };
       enum air_resource_kind rk;
       switch (as) {
@@ -4954,6 +5045,18 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
          return true;
       }
    }
+   /* A pointer in another address space is the same place: what it points into is known here by itself, not by its type's
+    * number (an array of buffers comes as a pointer in space 0 and is read through space 8, ImageIO's xdr kernels hand a
+    * local on that way). */
+   if (in->sub == AIR_CAST_ADDRSPACECAST && dt->kind == AIR_TYPE_POINTER) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (!v)
+         return false;
+      if (!val_is_pointerish(v))
+         return air_error(c, "instruction: an address space cast of something that is not a pointer");
+      air_set(c, &in->base, retype_choice(c, v, dt->elem));
+      return true;
+   }
    if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
       if (v && v->kind == AIR_VAL_PTR_SELECT) {
@@ -5225,10 +5328,58 @@ translate_pointer_null_cmp(struct air_ctx *c, const struct air_inst *in, bool *d
    return true;
 }
 
+/* Two pointers into one memory -- the same buffer, or threadgroup memory, or the thread's locals, whose offsets all count
+ * from its start -- compared by their offsets: how a loop over a local array ends (`icmp eq ptr %next, %end`; MLX's gemv
+ * kernels clear their results so). Smaller and greater only so: across buffers there is no order. */
+static bool
+translate_same_memory_cmp(struct air_ctx *c, const struct air_inst *in, bool *done)
+{
+   *done = false;
+   struct air_val *a = air_get(c, in->operands[0]);
+   struct air_val *b = air_get(c, in->operands[1]);
+   if (!a || !b || a->kind != AIR_VAL_PTR || b->kind != AIR_VAL_PTR || a->ptr.class != b->ptr.class)
+      return true;
+   switch (a->ptr.class) {
+   case AIR_PTR_SHARED:
+   case AIR_PTR_SCRATCH:
+      break;
+   case AIR_PTR_SSBO:
+   case AIR_PTR_UBO:
+      if (a->ptr.binding == b->ptr.binding)
+         break;
+      return true;
+   default:
+      return true;
+   }
+   nir_def *x = a->ptr.offset ? a->ptr.offset : nir_imm_int(&c->b, 0);
+   nir_def *y = b->ptr.offset ? b->ptr.offset : nir_imm_int(&c->b, 0);
+   nir_def *res;
+   if (x->bit_size != y->bit_size) {
+      x = nir_u2u64(&c->b, x);
+      y = nir_u2u64(&c->b, y);
+   }
+   switch (in->sub) {
+   case AIR_ICMP_EQ: res = nir_ieq(&c->b, x, y); break;
+   case AIR_ICMP_NE: res = nir_ine(&c->b, x, y); break;
+   case AIR_ICMP_UGT: res = nir_ult(&c->b, y, x); break;
+   case AIR_ICMP_UGE: res = nir_uge(&c->b, x, y); break;
+   case AIR_ICMP_ULT: res = nir_ult(&c->b, x, y); break;
+   case AIR_ICMP_ULE: res = nir_uge(&c->b, y, x); break;
+   default: return true;
+   }
+   air_set(c, &in->base, air_val_ssa(c, res));
+   *done = true;
+   return true;
+}
+
 static bool
 translate_cmp(struct air_ctx *c, const struct air_inst *in)
 {
    bool done;
+   if (!translate_same_memory_cmp(c, in, &done))
+      return false;
+   if (done)
+      return true;
    if (!translate_pointer_null_cmp(c, in, &done))
       return false;
    if (done)
@@ -5926,8 +6077,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          /* (a handle read as an integer, which is how it may have been stored: inttoptr makes it a pointer again) */
          const struct air_type *lt = in->base.type;
          struct air_val **h = lt->kind == AIR_TYPE_INT && lt->bits == 64 ? slot_cell(c, slot, lsoff, NULL) : NULL;
-         struct air_val *v = h ? slot_ptr_load(c, h, in->parent)
-                               : slot_load(c, slot, lsoff, lt, in->align, in->parent, false);
+         struct air_val *v = h ? slot_ptr_load(c, h, air_block_of(c, in))
+                               : slot_load(c, slot, lsoff, lt, in->align, air_block_of(c, in), false);
          if (!v)
             return false;
          air_set(c, &in->base, v);
@@ -5996,7 +6147,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (!sp)
             return air_error(c, "instruction: a load of a pointer from a local at byte %u, where "
                                 "no pointer was stored", (unsigned)loff);
-         if (sp->stores > 1 && sp->block != in->parent)
+         if (sp->stores > 1 && sp->block != air_block_of(c, in))
             return air_error(c, "instruction: a load of a pointer from a local at byte %u, stored "
                                 "%u times: which one it reads depends on the path", (unsigned)loff, sp->stores);
          air_set(c, &in->base, sp->val);
@@ -6013,8 +6164,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * member and the member's descriptor names a binding, so this load
        * becomes a pointer and not an instruction.
        */
-      if (p->ptr.class == AIR_PTR_ARGBUF) {
-         struct air_val *res = argbuf_load(c, p->ptr, in->base.type);
+      if (p->ptr.class == AIR_PTR_ARGBUF || p->ptr.class == AIR_PTR_BUFFER_ARRAY) {
+         struct air_val *res = p->ptr.class == AIR_PTR_ARGBUF ? argbuf_load(c, p->ptr, in->base.type)
+                                                              : buffer_array_load(c, p->ptr, in->base.type);
          if (!res)
             return false;
          air_set(c, &in->base, res);
@@ -6065,7 +6217,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       unsigned sslot;
       uint64_t soff;
       if (slot_is_local(c, p) && slot_at_const(c, p, &sslot, &soff))
-         return slot_store(c, sslot, soff, in->operands[0]->type, sv, in->align, in->parent);
+         return slot_store(c, sslot, soff, in->operands[0]->type, sv, in->align, air_block_of(c, in));
       if (slot_base(c, p, &sslot) &&
           in->operands[0]->type == c->slots[sslot].type) {
          if (c->slots[sslot].init)
@@ -6101,7 +6253,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                              "names is not decidable here");
       uint64_t poff;
       if (sv->kind == AIR_VAL_PTR && scratch_const_offset(p, &poff)) {
-         scratch_ptr_store(c, poff, sv, in->parent);
+         scratch_ptr_store(c, poff, sv, air_block_of(c, in));
          return true;
       }
       if (val_is_pointerish(sv))
@@ -7113,6 +7265,8 @@ translate_callee_body(struct air_ctx *c, const struct air_function *f,
     * values table above */
    nir_cursor saved_consts = c->const_cursor;
 
+   const struct air_block *saved_block = c->in_place_block;
+   c->in_place_block = NULL;
    c->fn = f;
    c->values = _mesa_pointer_hash_table_create(c->mem_ctx);
    c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
@@ -7242,6 +7396,7 @@ translate_callee_body(struct air_ctx *c, const struct air_function *f,
       ok = translate_body(c);
 
    c->b = saved_b;
+   c->in_place_block = saved_block;
    c->fn = saved_fn;
    c->values = sv;
    c->blocks = sb;
@@ -7300,6 +7455,8 @@ call_in_place(struct air_ctx *c, const struct air_inst *in, const struct air_fun
    for (unsigned i = 0; i < f->num_args; i++)
       air_set(c, &f->args[i], argv[i]);
 
+   const struct air_block *saved_block = c->in_place_block;
+   c->in_place_block = air_block_of(c, in);
    bool ok = true;
    for (unsigned i = 0; ok && i + 1 < blk->num_insts; i++) {
       const struct air_inst *bi = blk->insts[i];
@@ -7313,11 +7470,29 @@ call_in_place(struct air_ctx *c, const struct air_inst *in, const struct air_fun
 
    c->fn = saved_fn;
    c->values = saved_values;
+   c->in_place_block = saved_block;
    if (!ok)
       return false;   /* the instruction that failed has said why */
    if (ret)
       air_set(c, &in->base, ret);
    return true;
+}
+
+/* Is F one block that ends in ret, storing a pointer, and given an address in one of the caller's locals? */
+static bool
+stores_pointer_through_argument(struct air_ctx *c, const struct air_function *f, struct air_val **argv)
+{
+   if (f->num_blocks != 1)
+      return false;
+   bool local = false, stores = false;
+   for (unsigned i = 0; i < f->num_args && !local; i++)
+      local = argv[i]->kind == AIR_VAL_PTR && (argv[i]->ptr.class == AIR_PTR_SLOT || argv[i]->ptr.class == AIR_PTR_SCRATCH);
+   const struct air_block *blk = &f->blocks[0];
+   if (!local || !blk->num_insts || blk->insts[blk->num_insts - 1]->op != AIR_OP_RET)
+      return false;
+   for (unsigned i = 0; i < blk->num_insts && !stores; i++)
+      stores = blk->insts[i]->op == AIR_OP_STORE && type_has_pointer(blk->insts[i]->operands[0]->type, 8);
+   return stores;
 }
 
 /* A call of a function this module defines. The callee is translated as a
@@ -7359,8 +7534,11 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          return false;
    }
 
-   /* a pointer coming back: call_in_place */
-   if (!f->is_declaration && f->num_blocks && type_has_pointer(f->fn_type->elem, 8))
+   /* a pointer coming back: call_in_place. Or one left in a local of the caller, which is how a constructor returns its
+    * object (MPSNDArray's `_MPSNDArrays(this, buffers, params)`): what the local holds is known only where it is stored,
+    * so the store has to happen in the caller. */
+   if (!f->is_declaration && f->num_blocks &&
+       (type_has_pointer(f->fn_type->elem, 8) || stores_pointer_through_argument(c, f, argv)))
       return call_in_place(c, in, f, argv);
 
    nir_function *fn = translate_callee(c, f, argv, is_param);
@@ -9454,6 +9632,16 @@ folded_global(struct air_ctx *c, int global)
 {
    const struct air_global_plan *gpl = c->global_plan && global >= 0 ? &c->global_plan[global] : NULL;
    return gpl && gpl->fold && gpl->known ? gpl : NULL;
+}
+
+/* how many buffers an array of them has; 0 when that is not known (its function constants not supplied) */
+static uint64_t
+buffer_array_length(struct air_ctx *c, const struct air_buffer_array *ba)
+{
+   if (ba->count_global < 0)
+      return ba->count;
+   const struct air_global_plan *pl = folded_global(c, ba->count_global);
+   return pl && pl->bits <= 31 ? pl->bits : 0;
 }
 
 static bool

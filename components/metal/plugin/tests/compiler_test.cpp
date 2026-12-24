@@ -1709,6 +1709,29 @@ TEST(a_function_returning_an_array_compiles) {
     if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
+// One argument that is a run of buffers (buffer_array.ll): each buffer a kernel reads out of it is bound at its own index,
+// one chosen at run time makes it all of them, and a loop over a local ends by comparing two pointers into it
+TEST(an_array_of_buffers_binds_each_of_them) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build)\n");
+        return;
+    }
+    const std::vector<uint8_t> bc = bitcodeOf("buffer_array");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why);
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.numSsbos, 3u);
+    unsigned bound = 0;
+    for (const Resource& r : k->resources) bound |= r.kind == Resource::kDeviceBuffer ? 1u << r.index : 0u;
+    CHECK_EQ(bound, 7u);
+}
+
 // Compute kernels are filed too, each with what its dispatch needs beside the code, under a name that knows the
 // [[stage_in]] compiled into it; and the first file written takes those of other builds away
 TEST(a_compiled_kernel_comes_back_from_the_cache) {

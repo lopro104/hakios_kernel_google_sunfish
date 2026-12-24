@@ -1841,7 +1841,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
          return memcpy_runtime(c, dst->ptr, src->ptr, in->operands[3]);
       /* in 4-byte pieces, and the odd bytes at the end by themselves */
       bool done;
-      if (!air_slot_memcpy(c, dst, src, bytes, in->parent, &done))
+      if (!air_slot_memcpy(c, dst, src, bytes, air_block_of(c, in), &done))
          return false;
       if (done)
          return true;
