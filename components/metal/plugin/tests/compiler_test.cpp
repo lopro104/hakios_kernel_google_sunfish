@@ -1692,6 +1692,93 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     rmdir(base);
 }
 
+// Compute kernels are filed too, each with what its dispatch needs beside the code, under a name that knows the
+// [[stage_in]] compiled into it; and the first file written takes those of other builds away
+TEST(a_compiled_kernel_comes_back_from_the_cache) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    char base[] = "/tmp/hakios-metal-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    auto files = [&] {
+        std::vector<std::string> out;
+        if (DIR* dir = opendir(base)) {
+            while (dirent* e = readdir(dir)) {
+                if (e->d_name[0] != '.') out.push_back(e->d_name);
+            }
+            closedir(dir);
+        }
+        return out;
+    };
+    for (const char* other : {"00000000-of-another-build.stage", "fold-0123"}) {
+        FILE* f = fopen((std::string(base) + "/" + other).c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f != nullptr) fclose(f);
+    }
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    size_t filed = 1;   // (the fold: not a stage, and it stays)
+    std::string why;
+    for (const char* name : {"fill_id", "imageblock", "tg_arg", "ptr_phi", "tex_copy", "tex_sample_gid", "sampler_builder"}) {
+        const std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        unsetenv("HAKIOS_METAL_CACHE");
+        auto plain = compileAir(bc.data(), bc.size(), &why);
+        setenv("HAKIOS_METAL_CACHE", base, 1);
+        auto first = compileAir(bc.data(), bc.size(), &why);
+        CHECK_EQ(files().size(), ++filed);
+        auto again = compileAir(bc.data(), bc.size(), &why);
+        CHECK_EQ(files().size(), filed);
+        CHECK(plain != nullptr && first != nullptr && again != nullptr);
+        if (plain == nullptr || again == nullptr) continue;
+        CHECK(again->words == plain->words && again->immediates == plain->immediates && again->name == plain->name);
+        CHECK(again->kernel.words == again->words.data() && again->kernel.numWords == plain->kernel.numWords);
+        // (all of the Kernel but its four pointers, which are the copy's own)
+        Kernel a = plain->kernel, b = again->kernel;
+        a.words = b.words = a.immediates = b.immediates = nullptr;
+        a.name = b.name = a.source = b.source = nullptr;
+        CHECK(std::memcmp(&a, &b, sizeof(a)) == 0);
+        CHECK_EQ(again->resources.size(), plain->resources.size());
+        for (size_t i = 0; i < std::min(again->resources.size(), plain->resources.size()); i++) {
+            const Resource &x = again->resources[i], &y = plain->resources[i];
+            CHECK(x.kind == y.kind && x.index == y.index && x.sizeBytes == y.sizeBytes && x.read == y.read && x.write == y.write &&
+                  x.textureDim == y.textureDim && x.element == y.element && x.typeName == y.typeName);
+        }
+        CHECK_EQ(again->inlineSamplers.size(), plain->inlineSamplers.size());
+        CHECK_EQ(again->threadgroupBytes, plain->threadgroupBytes);
+        CHECK_EQ(again->hasThreadgroupArg, plain->hasThreadgroupArg);
+        CHECK_EQ(again->threadgroupArgBase, plain->threadgroupArgBase);
+        CHECK_EQ(again->numThreadgroupArgs, plain->numThreadgroupArgs);
+        CHECK_EQ(again->threadgroupBasesUbo, plain->threadgroupBasesUbo);
+        CHECK_EQ(again->imageblockPixelBytes, plain->imageblockPixelBytes);
+        CHECK(again->runtimeAddressBindings == plain->runtimeAddressBindings);
+    }
+    for (const std::string& n : files()) CHECK(n != "00000000-of-another-build.stage");
+    // the same module with another stage input is another file
+    {
+        const std::vector<uint8_t> bc = bitcodeOf("fill_id");
+        KernelStageInput input;
+        input.attributes.push_back(KernelStageInput::Attribute{0, 28, 0, 3});
+        input.layouts.push_back(KernelStageInput::Layout{3, 4, 5, 1});
+        for (uint32_t stride : {4u, 8u}) {
+            input.layouts[0].stride = stride;
+            StageInScope scope(&input);
+            CHECK(compileAir(bc.data(), bc.size(), &why) != nullptr);
+            CHECK_EQ(files().size(), ++filed);
+        }
+        // and a damaged file is compiled again
+        for (const std::string& n : files()) {
+            if (n.size() > 6 && n.compare(n.size() - 6, 6, ".stage") == 0) CHECK(truncate((std::string(base) + "/" + n).c_str(), 100) == 0);
+        }
+        auto anew = compileAir(bc.data(), bc.size(), &why);
+        CHECK(anew != nullptr && !anew->words.empty());
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
+    for (const std::string& n : files()) remove((std::string(base) + "/" + n).c_str());
+    rmdir(base);
+}
+
 TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
     // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
     // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw
