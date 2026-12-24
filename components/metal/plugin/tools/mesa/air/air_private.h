@@ -370,7 +370,7 @@ struct air_ctx {
    unsigned level_base_plus1[16];
    unsigned level_count[16];
    /* every other immediate naming that block (runtime_word), set with it */
-   nir_load_const_instr *rt_block_uses[32];
+   nir_load_const_instr *rt_block_uses[128];
    unsigned num_rt_block_uses;
    /* the explicit imageblock's base, width and height (nir_air.h), read at the top of the function being translated */
    nir_function_impl *imageblock_impl;

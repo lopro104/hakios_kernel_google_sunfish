@@ -1349,6 +1349,10 @@ all of them, for which their number must be known (at most 16). An address space
 pointers into one buffer, or into threadgroup memory or the locals, compare by their offsets
 (`translate_same_memory_cmp`). A one-block function that stores a pointer into a local of its caller, as a constructor does,
 is translated in place (`stores_pointer_through_argument`). `plugin/tools/kernels/buffer_array.ll` has all of these.
+`plugin/tests/device/arrays.m` checks it on the phone's GPU.
+**Quads in a kernel** are four threads in the order of `thread_index_in_threadgroup`, on Apple's GPUs as here: rows in groups
+of 32 x h (MPSImage's distance transform), one 2x2 block in a group of 2 x 2 (what NRFV1's host asks for), whatever ImageIO's
+gain map kernels make of the index. Tile functions, which are not served, have 2x2 blocks in larger groups too.
 To sweep MPSNDArray give it its counts, a byte each: `sweep -c 122=0x000102 -c 124=0`.
 
 #### Vertex attributes: `[[stage_in]]`, and the design for the half that is not the frontend's

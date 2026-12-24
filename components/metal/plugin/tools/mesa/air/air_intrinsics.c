@@ -226,6 +226,42 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_feq_imm(b, r, 0.0), sx, r);
 }
 
+/* asinh ('s'), acosh ('c') and atanh ('t'), in 32 bits, through log(1 + y) with y formed without a difference of near
+ * numbers, as log(x + sqrt(x * x + 1)) is one: that answers 0 for every small x. 1 + y drops the low bits of a small y, and
+ * y / ((1 + y) - 1) puts them back, which is why these are exact. Past 2^24 the 1 is nothing, and x * x would overflow.
+ * Within 3e-7 of the true value at 400,000 points from 1e-30 to 3e38 (in numpy; the GPU's log2 adds its own error). */
+static nir_def *
+inverse_hyperbolic(struct air_ctx *c, char which, nir_def *arg)
+{
+   nir_builder *b = &c->b;
+   const double ln2 = 0.693147180559945309417;
+   const bool was_exact = b->exact;
+   b->exact = true;
+   nir_def *x = arg->bit_size == 32 ? arg : nir_f2f32(b, arg);
+   nir_def *m = which == 'c' ? x : nir_fabs(b, x), *y;
+   if (which == 's') {
+      nir_def *q = nir_fmul(b, m, m);
+      y = nir_fadd(b, m, nir_fdiv(b, q, nir_fadd_imm(b, nir_fsqrt(b, nir_fadd_imm(b, q, 1.0)), 1.0)));
+   } else if (which == 'c') {
+      nir_def *t = nir_fadd_imm(b, m, -1.0);
+      y = nir_fadd(b, t, nir_fsqrt(b, nir_fmul(b, t, nir_fadd_imm(b, t, 2.0))));
+   } else {
+      y = nir_fdiv(b, nir_fmul_imm(b, m, 2.0), nir_fsub(b, nir_imm_float(b, 1.0), m));
+   }
+   nir_def *u = nir_fadd_imm(b, y, 1.0), *d = nir_fadd_imm(b, u, -1.0);
+   nir_def *r = nir_bcsel(b, nir_feq_imm(b, d, 0.0), y,
+                          nir_fmul(b, nir_fmul_imm(b, nir_flog2(b, u), ln2), nir_fdiv(b, y, d)));
+   r = nir_bcsel(b, nir_fge_imm(b, y, 0x1p24), nir_fmul_imm(b, nir_flog2(b, y), ln2), r);
+   if (which == 't')
+      r = nir_fmul_imm(b, r, 0.5);
+   else
+      r = nir_bcsel(b, nir_fge_imm(b, m, 0x1p24), nir_fadd_imm(b, nir_fmul_imm(b, nir_flog2(b, m), ln2), ln2), r);
+   if (which != 'c')   /* odd functions; a zero keeps its sign */
+      r = nir_bcsel(b, nir_feq_imm(b, x, 0.0), x, nir_bcsel(b, nir_flt_imm(b, x, 0.0), nir_fneg(b, r), r));
+   b->exact = was_exact;
+   return arg->bit_size == 32 ? r : nir_f2fN(b, r, arg->bit_size);
+}
+
 /* -- the families ------------------------------------------------------- */
 
 static bool
@@ -510,6 +546,9 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fast_cosh") || !strcmp(op, "cosh")) {
       r = nir_fmul_imm(&c->b, nir_fadd(&c->b, nir_fexp(&c->b, a[0]),
                                        nir_fexp(&c->b, nir_fneg(&c->b, a[0]))), 0.5);
+   } else if (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh") || !strcmp(op, "fast_acosh") || !strcmp(op, "acosh") ||
+              !strcmp(op, "fast_atanh") || !strcmp(op, "atanh")) {
+      r = inverse_hyperbolic(c, strstr(op, "asinh") ? 's' : strstr(op, "acosh") ? 'c' : 't', a[0]);
    } else if (!strcmp(op, "fast_tanh") || !strcmp(op, "tanh")) {
       /* (e^x - e^-x) / (e^x + e^-x), with the two guards Mesa's own lowering
        * of GLSL tanh carries and for the same reasons (vtn_glsl450.c):
@@ -815,11 +854,18 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
    } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
-              (!strcmp(n->part[2], "rgb10a2") || !strcmp(n->part[2], "rgb9e5"))) {
+              (!strcmp(n->part[2], "rgb10a2") || !strcmp(n->part[2], "rgb9e5") || !strcmp(n->part[2], "rg11b10f"))) {
       /* 10, 10, 10 and 2 bits from the low end, each over its own maximum (the camera's 10-bit video, NRFV1); or three
        * 9-bit mantissas from the low end, times 2^(their 5-bit exponent - 15 - 9) (MTLBVHBuilder; Mesa 25.0.7's
        * nir_format_unpack_r9g9b9e5 forgets to make floats of the mantissas) */
-      if (!strcmp(n->part[2], "rgb9e5")) {
+      if (!strcmp(n->part[2], "rg11b10f")) {
+         /* 11, 11 and 10 bits from the low end: halves without a sign and with 6, 6 and 5 bits of mantissa of the 10 */
+         nir_def *w = nir_u2u32(&c->b, a[0]), *ch[3];
+         ch[0] = nir_unpack_half_2x16_split_x(&c->b, nir_ishl_imm(&c->b, nir_ubitfield_extract_imm(&c->b, w, 0, 11), 4));
+         ch[1] = nir_unpack_half_2x16_split_x(&c->b, nir_ishl_imm(&c->b, nir_ubitfield_extract_imm(&c->b, w, 11, 11), 4));
+         ch[2] = nir_unpack_half_2x16_split_x(&c->b, nir_ishl_imm(&c->b, nir_ubitfield_extract_imm(&c->b, w, 22, 10), 5));
+         r = nir_vec(&c->b, ch, 3);
+      } else if (!strcmp(n->part[2], "rgb9e5")) {
          nir_def *w = nir_u2u32(&c->b, a[0]), *ch[3];
          nir_def *scale = nir_ishl_imm(&c->b, nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, w, 27), 127 - 15 - 9), 23);
          for (unsigned i = 0; i < 3; i++)
@@ -1563,6 +1609,18 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                   "indexes one by air.get_simd_lane_id, is relying on the width and is "
                   "wrong here however this operation is translated");
       air_set(c, &in->base, air_val_ssa(c, nir_elect(&c->b, 1)));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_is_first")) {
+      /* the lowest of the quad's ACTIVE lanes: its number is the least of them (NanoUniverse asks inside a branch). In a
+       * kernel a quad is four threads in the order of their index in the group, on Apple's GPUs as here: a group of
+       * 32 x h is rows of them (MPSImage's distance transform), one of 2 x 2 is one block (NRFV1's motion detection). */
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+         return air_error(c, "intrinsic: air.quad_is_first in a %s shader", gl_shader_stage_name(c->nir->info.stage));
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      air_set(c, &in->base,
+              air_val_ssa(c, nir_ieq(&c->b, lane, nir_reduce(&c->b, lane, .reduction_op = nir_op_umin, .cluster_size = 4))));
       return true;
    }
 
