@@ -431,6 +431,35 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	dt_begin(&w, "chosen");
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
+	{
+		/*
+		 * The colour of the phone, as an iPhone's factory data has it: 2, 0 and the colour's number in the last word (measured:
+		 * MobileGestalt's DeviceHousingColor and DeviceEnclosureColor answer it). An iPhone 11's are 1 black, 2 white, 6 red,
+		 * 7, 11 and 12. The back's from the bootloader's word (ro.boot.hardware.color in Android); a word not known here is
+		 * passed on for reading (ioreg) and iOS is told none, as before. The front is black on all of them.
+		 */
+		static const struct { const char *word; uint32_t number; } colors[] = { { "BLK", 1 } };
+		char color[24];
+		int n = abl_color(color, sizeof(color));
+
+		if (n > 0) {
+			uint32_t back[4] = { 2, 0, 0, 0 }, front[4] = { 2, 0, 1, 1 };
+
+			dt_prop(&w, "hakios-color", color, (uint32_t)n + 1);
+			for (uint64_t i = 0; i < sizeof(colors) / sizeof(colors[0]); i++) {
+				if (str_eq(color, colors[i].word)) {
+					back[2] = back[3] = colors[i].number;
+				}
+			}
+			if (back[3] != 0) {
+				dt_prop(&w, "housing-color", back, sizeof(back));
+				dt_prop(&w, "coverglass-color", front, sizeof(front));
+			}
+			print("color: the bootloader calls it ");
+			print(color);
+			print("\n");
+		}
+	}
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
 	dt_prop_u32(&w, "debug-enabled", 1);

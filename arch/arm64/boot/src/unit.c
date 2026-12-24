@@ -245,3 +245,80 @@ abl_address(const char *cdb2_name, const char *cmdline_key, uint8_t out[6])
 	}
 	return 0;
 }
+
+/*
+ * The colour of the phone's back, in the bootloader's own word for it: the end of a "...color=" option of the command line it
+ * gives Android, or a property of that name in its configuration data (both under /chosen of the device tree ABL hands
+ * over, as above). Letters, digits, '-' and '_' only; how many were written, 0 when there is none.
+ */
+static int
+abl_color(char *out, uint32_t size)
+{
+	const uint8_t *fdt = NULL;
+
+	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 32; i++) {
+		const efi_guid *g = &ST->tables[i].guid;
+
+		if (g->a == 0xb1b621d5u && g->b == 0xf19c && g->c == 0x41a5 && g->d[0] == 0x83 && g->d[1] == 0x0b && g->d[7] == 0xe0) {
+			fdt = (const uint8_t *)ST->tables[i].table;
+		}
+	}
+	if (fdt == NULL || unit_be32_at(fdt) != 0xd00dfeedu) {
+		return 0;
+	}
+	uint32_t total = unit_be32_at(fdt + 4), off_struct = unit_be32_at(fdt + 8), off_strings = unit_be32_at(fdt + 12);
+	const uint8_t *p = fdt + off_struct, *end = fdt + total;
+	int depth = 0, in_chosen = 0;
+
+	while (p + 4 <= end) {
+		uint32_t token = unit_be32_at(p);
+
+		p += 4;
+		if (token == 1) {
+			const char *name = (const char *)p;
+			uint64_t len = str_len(name);
+
+			if (++depth == 2) {
+				in_chosen = len == 6 && starts_with(name, "chosen");
+			}
+			p += (len + 1 + 3) & ~3ull;
+		} else if (token == 2) {
+			depth--;
+		} else if (token == 3) {
+			uint32_t len = unit_be32_at(p), at = len;
+			const char *value = (const char *)p + 8, *name = (const char *)fdt + off_strings + unit_be32_at(p + 4);
+
+			if (in_chosen && depth >= 2 && starts_with(name, "bootargs") && name[8] == 0) {
+				for (uint32_t k = 0; k + 6 < len && at == len; k++) {
+					if (starts_with(value + k, "color=")) {
+						at = k + 6;
+					}
+				}
+			} else if (in_chosen && depth >= 2) {
+				uint64_t n = str_len(name);
+
+				if (n >= 5 && starts_with(name + n - 5, "color")) {
+					at = 0;
+				}
+			}
+			uint32_t n = 0;
+
+			while (at + n < len && n + 1 < size) {
+				char c = value[at + n];
+
+				if (!((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '-' || c == '_')) {
+					break;
+				}
+				out[n++] = c;
+			}
+			if (n != 0) {
+				out[n] = 0;
+				return (int)n;
+			}
+			p += 8 + ((len + 3) & ~3u);
+		} else if (token != 4) {
+			break;
+		}
+	}
+	return 0;
+}
