@@ -2093,11 +2093,15 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 
 /*
  * APFS's "mark purgeable" (PosterBoard asks it of its whole store and fails without it): taken, nothing done.
+ * Its later kin with the date from which a file may go (48 bytes; iOS 27's nsurlsessiond asks it of every download it
+ * keeps): ENOTSUP, which it knows as "enhanced APFS not available" and asks no more. With ENOTTY it went through all of
+ * them at every start: 11041 files and as many lines in the log on a Pixel 4a.
  * SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's. RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's
  * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
+#define RW_APFSIOC_PURGEABLE_FROM       _IOC(IOC_INOUT, 'J', 111, 48)
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
@@ -2116,6 +2120,8 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	switch (ap->a_command) {
 	case RW_APFSIOC_MARK_PURGEABLE:
 		return 0;
+	case RW_APFSIOC_PURGEABLE_FROM:
+		return ENOTSUP;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
 		return 0;
