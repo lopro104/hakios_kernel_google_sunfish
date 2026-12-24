@@ -755,7 +755,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `wlan_kdhcp` | objects by HakiosWLAN (hakios.wifi_sm7150.cpp), DHCP and the route by configd (wlan_kdhcp=1 brings back the in-kernel DHCP). |
 | `wlan_mode_max` | wlan_mode_max: how wide the station may go (default vht80); a failed join steps it down for the next try |
 | `wlan_rri` | wlan_rri=0: the registers. |
-| `wlan_wake` | kern.hakios.wlan_wake / boot-arg wlan_wake: 1 on, 0 (default) as before. |
+| `wlan_wake` | kern.hakios.wlan_wake / boot-arg wlan_wake: 1 (default) on, 0 off. |
 | `wlannoht` | — |
 | `wlanprobe` | Status: RUN ON THE PHONE through U-Boot, iOS 16.5, 2026-11-05 (logs/054549-run.log, mpss=1 wlanprobe=8): modem up, WLFW, a scan of 34 access points, a WPA2 join asked for in Settings (4-way handshake, keys), DHCP, en0 up with an address, traffic both ways. |
 

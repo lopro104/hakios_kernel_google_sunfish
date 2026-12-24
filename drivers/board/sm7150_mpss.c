@@ -7877,7 +7877,9 @@ jn_ps_request(uint32_t r)
  * a wake: a frame to our own address, the network lost. It answers ARP and neighbour solicitations for us, keeps us known to
  * the network, drops the rest, and says when it is ready (HTC message 6). A frame that counts then raises the copy engine's
  * interrupt, and wow_wants_the_system() is what the sleeping processor asks. Awake again, the firmware is told so.
- * Layouts: the vendor's fw-api, wmi_unified.h. kern.hakios.wlan_wake / boot-arg wlan_wake: 1 on, 0 (default) as before.
+ * Layouts: the vendor's fw-api, wmi_unified.h. kern.hakios.wlan_wake / boot-arg wlan_wake: 1 (default) on, 0 off. It matters only
+ * where the system may sleep (syssleep=1); asleep with 0 the firmware is not told that nobody reads its rings, and was seen to
+ * crash 17 s into a sleep ("Task starvation: WLAN BE", 2026-12-24).
  */
 #define WOW_SVC                 13
 #define WOW_SVC_ARP_NS          16
@@ -7896,7 +7898,7 @@ static volatile uint32_t g_wow_suspended;       /* HTC: 1 the firmware is ready 
 static uint32_t g_wow_events, g_wow_armed, g_wow_failed, g_wow_woke;
 static int32_t g_wow_reason = -1;
 static const char *g_wow_last = "never armed";
-uint32_t hakios_wlan_wake;
+uint32_t hakios_wlan_wake = 1;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake, 0, "frames for us wake the system from its sleep");
 static uint32_t hakios_wlan_wake_how;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wlan_wake_how, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_wlan_wake_how, 0,
