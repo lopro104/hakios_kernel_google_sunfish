@@ -9176,7 +9176,7 @@ jn_cleanup(void)
 #include "sm7150_wlan_ap.h"
 
 /* no sleep while the hotspot is on: its clients would lose the network with the phone's screen */
-extern bool (*hakios_stay_awake)(void);         /* battery.c */
+extern void hakios_stay_awake_add(bool (*reason)(void));        /* battery.c */
 static bool
 ap_wanted(void)
 {
@@ -11596,7 +11596,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
 	PE_parse_boot_argn("wlan_rri", &g_wlan_rri, sizeof(g_wlan_rri));
 	PE_parse_boot_argn("wlan_wake", &hakios_wlan_wake, sizeof(hakios_wlan_wake));
-	hakios_stay_awake = ap_wanted;
+	hakios_stay_awake_add(ap_wanted);
 	PE_parse_boot_argn("wifi_nss", &g_wifi_nss, sizeof(g_wifi_nss));
 	/* HakiOS: with the baseband bridge CommCenter sets the operating mode (online, airplane mode's LPM): not this file. */
 	if (!PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm)) && coachz_baseband_enabled()) {

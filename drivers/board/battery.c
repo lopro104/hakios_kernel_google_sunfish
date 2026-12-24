@@ -58,8 +58,43 @@ SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values
 /* the system's sleep (osfmk/arm64/psci_smp.c): what it was like; whether it is allowed (iokit/Kernel/IOPMrootDomain.cpp) */
 extern int hakios_sleep_say(char *out, size_t size);
 extern uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag;
+/*
+ * The drivers' own reasons for no sleep now (the hotspot is on, a computer uses the USB port): IOPMrootDomain asks with every
+ * request for sleep. A driver adds its reason once, at its start.
+ */
 extern bool (*hakios_stay_awake)(void);
-bool (*hakios_stay_awake)(void);        /* a driver's reason for no sleep now (the hotspot): asked by IOPMrootDomain with every request for one */
+extern void hakios_stay_awake_add(bool (*reason)(void));
+#define STAY_AWAKE_REASONS      4u
+static bool (*stay_awake_reasons[STAY_AWAKE_REASONS])(void);
+static uint32_t stay_awake_count;
+
+static bool
+stay_awake(void)
+{
+	const uint32_t n = MIN(os_atomic_load(&stay_awake_count, relaxed), STAY_AWAKE_REASONS);
+
+	for (uint32_t i = 0; i < n; i++) {
+		bool (*reason)(void) = os_atomic_load(&stay_awake_reasons[i], acquire);
+
+		if (reason != NULL && reason()) {
+			return true;
+		}
+	}
+	return false;
+}
+bool (*hakios_stay_awake)(void) = stay_awake;
+
+void
+hakios_stay_awake_add(bool (*reason)(void))
+{
+	const uint32_t i = os_atomic_inc_orig(&stay_awake_count, relaxed);
+
+	if (i < STAY_AWAKE_REASONS) {
+		os_atomic_store(&stay_awake_reasons[i], reason, release);
+	} else {
+		printf("battery: no room for another reason to stay awake\n");
+	}
+}
 
 static int
 sysctl_sleep SYSCTL_HANDLER_ARGS

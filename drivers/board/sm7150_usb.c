@@ -163,6 +163,7 @@ static uint64_t memory_pa;
 static struct hakios_usb_identity identity;
 static bool opened, attached;                   /* the file; and who the phone is said */
 static bool running, configured;
+static bool suspended;                          /* the computer sleeps, or has put the port to sleep */
 static enum { CONTROL_SETUP, CONTROL_DATA, CONTROL_WAIT2, CONTROL_WAIT3, CONTROL_STATUS } control;
 static uint32_t event_at;
 static uint8_t resource[4];                     /* of each endpoint's transfer under way */
@@ -591,6 +592,7 @@ event(uint32_t e)
 {
 	const unsigned ep = (e >> 1) & 0x1f, type = (e >> 6) & 0xf, status = (e >> 12) & 0xf;
 
+	suspended = (e & 1) && ((e >> 8) & 0xf) == 6;   /* (anything else said on the bus: it is awake) */
 	if (e & 1) {
 		switch ((e >> 8) & 0xf) {
 		case 0:                         /* disconnected */
@@ -817,7 +819,7 @@ start(void)
 	bzero((void *)memory, M_RX(0));
 	hakios_cache_flush(memory, memory + M_RX(0));
 	bzero(busy, sizeof(busy));
-	configured = false;
+	configured = suspended = false;
 	event_at = 0;
 	wr(GUSB2PHYCFG, rd(GUSB2PHYCFG) & ~SUSPHY);
 	wr(GEVNTADRLO, (uint32_t)(memory_pa + M_EVENTS));
@@ -825,7 +827,7 @@ start(void)
 	wr(GEVNTSIZ, M_EVENTS_SIZE | (interrupts ? 0 : 1u << 31));
 	wr(GEVNTCOUNT, rd(GEVNTCOUNT) & 0xffff);
 	wr(DCFG, rd(DCFG) & ~(7u | 0x7fu << 3));        /* high speed, address 0 */
-	wr(DEVTEN, 0x7);                                /* disconnected, reset, connected */
+	wr(DEVTEN, 0x57);                               /* disconnected, reset, connected, resumed, suspended */
 	if (!command(0, DEPSTARTCFG, 0, 0, 0) || !endpoint(0, 0, 64, false) || !endpoint(1, 0, 64, false)) {
 		return false;
 	}
@@ -986,11 +988,26 @@ usb_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int ar
 
 	snprintf(text, sizeof(text), "%s; %s; %s, port %s, %s, %s, started %u times, hosts %u, %llu bytes in, %llu out", found[0] ? found :
 	    "off (boot-arg usb_device)", phy_was[0] ? phy_was : "PHY not looked at", opened ? "open" : "not open", hakios_pm6150_port_in_use() ? "in use" : "free",
-	    running ? "running" : "stopped", configured ? "configured by a computer" : "not configured", starts, host_count, bytes_in,
+	    running ? "running" : "stopped", !configured ? "not configured" : suspended ? "configured by a computer that sleeps" : "configured by a computer", starts, host_count, bytes_in,
 	    bytes_out);
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 SYSCTL_DECL(_kern_hakios);
+
+/*
+ * No sleep while a computer uses the port: it is charging then, and the system's sleep stops the controller's thread, so
+ * that a sync, a debugger or the hotspot over the cable would hang (12-24: the PC saw the phone, nothing answered).
+ */
+static uint32_t usb_awake = 1;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, usb_awake, CTLFLAG_RW | CTLFLAG_LOCKED, &usb_awake, 0,
+    "1: no system sleep while a computer uses the USB port; 0: it sleeps on the cable too (for tests)");
+extern void hakios_stay_awake_add(bool (*reason)(void));        /* battery.c */
+static bool
+usb_in_use(void)
+{
+	return usb_awake != 0 && configured && !suspended;
+}
+
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, usb_state, "A", "the USB port as a device");
 
 static const struct cdevsw usb_cdevsw = {
@@ -1045,6 +1062,7 @@ usb_go(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		say("usb: /dev/hakios-usb cannot be made\n");
 		return;
 	}
+	hakios_stay_awake_add(usb_in_use);
 	thread_set_thread_name(thread, "hakios-usb");
 	thread_deallocate(thread);
 	say("usb: /dev/hakios-usb is there (%s)\n", interrupts ? "by interrupts" : "looked at each ms");
