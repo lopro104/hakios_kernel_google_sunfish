@@ -470,4 +470,102 @@ bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsign
 	return BT_ADV_PASS;
 }
 
+/*
+ * While the system sleeps: what the controller says is taken from its UART by the last processor (board/bt_uart.c), kept
+ * here for bluetoothd, and looked at: is it worth waking for? What passing devices send out is not, and is dropped --
+ * there is no end to it; answers and bookkeeping wait for the next wake; anything else (a device connects, leaves, or
+ * sends something) wakes the system.
+ */
+#define BT_ASLEEP_DROP          0
+#define BT_ASLEEP_KEEP          1
+#define BT_ASLEEP_WAKE          2
+
+static inline int
+bt_asleep_worth(const uint8_t *p, unsigned n)
+{
+	if (p[0] == BT_H4_ACL && n >= 5) {
+		/* (handle 0x2edc: a Qualcomm controller's own log, BT_Q_DEBUG_LOG) */
+		return (p[1] | (p[2] & 0x0f) << 8) == 0xedc ? BT_ASLEEP_DROP : BT_ASLEEP_WAKE;
+	}
+	if (p[0] != BT_H4_EVENT || n < 3) {
+		return BT_ASLEEP_WAKE;
+	}
+	switch (p[1]) {
+	case 0x02: case 0x22: case 0x2f:        /* inquiry results */
+		return BT_ASLEEP_DROP;
+	case 0x0e: case 0x0f:                   /* a command complete, its status */
+	case 0x13:                              /* packets sent */
+	case 0x14: case 0x1b: case 0x2e:        /* a link's mode, slots, sniff subrating */
+	case 0xff:                              /* the vendor's */
+		return BT_ASLEEP_KEEP;
+	case 0x3e:
+		switch (n > 3 ? p[3] : 0) {
+		case 0x02: case 0x0b: case 0x0d: case 0x0f:     /* advertisements: legacy, directed, extended, periodic */
+			return BT_ASLEEP_DROP;
+		case 0x03: case 0x07: case 0x0c: case 0x11: case 0x12: case 0x14: /* a link's parameters, data length, PHY; a scan's or a set's end; the channel algorithm */
+			return BT_ASLEEP_KEEP;
+		}
+		return BT_ASLEEP_WAKE;
+	}
+	return BT_ASLEEP_WAKE;
+}
+
+struct bt_asleep {
+	uint8_t bytes[4096];
+	unsigned have, packet, taken;           /* bytes there; where the packet not yet whole begins; bytes handed on */
+	uint32_t dropped, kept, waking;         /* packets */
+	uint8_t why[4];                         /* the last waking packet's first bytes */
+};
+
+/* Another byte from the controller; whether the system is to wake. (Only while nobody takes: taken is 0 or the same wake's.) */
+static inline bool
+bt_asleep_put(struct bt_asleep *a, uint8_t byte)
+{
+	const uint8_t *p = &a->bytes[a->packet];
+	unsigned n, header;
+
+	if (a->have == sizeof(a->bytes)) {
+		return true;                    /* (the caller does not ask for more then) */
+	}
+	a->bytes[a->have++] = byte;
+	n = a->have - a->packet;
+	header = p[0] == BT_H4_EVENT ? 3 : p[0] == BT_H4_SCO ? 4 : p[0] == BT_H4_ACL || p[0] == BT_H4_ISO ? 5 : 0;
+	if (header == 0) {
+		return true;                    /* out of step: the thread puts it right */
+	}
+	if (n >= header && n >= bt_h4_length(p, n)) {
+		switch (bt_asleep_worth(p, n)) {
+		case BT_ASLEEP_DROP:
+			a->dropped++;
+			a->have = a->packet;
+			break;
+		case BT_ASLEEP_KEEP:
+			a->kept++;
+			a->packet = a->have;
+			break;
+		default:
+			a->waking++;
+			for (unsigned i = 0; i < 4; i++) {
+				a->why[i] = i < n ? p[i] : 0;
+			}
+			a->packet = a->have;
+			return true;
+		}
+	}
+	return a->have + 4 > sizeof(a->bytes);  /* (the rest of a FIFO word still fits) */
+}
+
+static inline bool
+bt_asleep_take(struct bt_asleep *a, uint8_t *byte)
+{
+	if (a->taken >= a->have) {
+		return false;
+	}
+	*byte = a->bytes[a->taken++];
+	if (a->taken == a->have) {
+		a->taken = a->have = a->packet = 0;
+	}
+	return true;
+}
+
 #endif /* BOARD_BT_HCI_H */

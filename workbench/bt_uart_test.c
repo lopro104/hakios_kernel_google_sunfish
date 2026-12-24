@@ -451,6 +451,8 @@ gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(v
 void gic_v3_spi_detach(uint32_t intid __unused) {}
 void gic_v3_spi_mask(uint32_t intid __unused) {}
 void gic_v3_spi_unmask(uint32_t intid __unused) {}
+void gic_v3_spi_wakes(uint32_t intid __unused, bool (*wants)(void) __unused) {}
+void gic_v3_spi_pend(uint32_t intid __unused) {}
 int board_bt_publish(void) { return 0; }
 void board_bt_unpublish(void) {}
 

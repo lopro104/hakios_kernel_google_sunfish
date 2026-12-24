@@ -13,6 +13,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
+#include <sys/sysctl.h>
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
 #include <sys/errno.h>
@@ -521,6 +522,76 @@ extern void gic_v3_spi_unmask(uint32_t intid);
 static bool irq_attached;
 static volatile bool kicked;
 static int rx_event;
+static volatile bool rx_idle;           /* the thread waits for a packet's first byte: nothing of the FIFO is in its hands */
+
+/*
+ * While the system sleeps (osfmk/arm64/psci_smp.c, ten times a second, its last processor, interrupts off): the
+ * controller's packets taken out of the FIFO, those worth nothing asleep dropped (bt_asleep_worth()), the others kept for
+ * the thread, which reads them first (receive_byte()). The controller goes on sending into the room made, so a device's
+ * packet does not wait behind the advertisements of a busy place; 4 KiB a look at most.
+ */
+extern void gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void));
+extern void gic_v3_spi_pend(uint32_t intid);
+static struct bt_asleep asleep;
+static uint32_t bt_wake = 1, asleep_looks, asleep_bytes, asleep_busy;
+
+static bool
+uart_wants_the_system(void)
+{
+	unsigned took = 0;
+	bool wake = false;
+
+	if (!bt_wake || !irq_attached) {
+		return false;
+	}
+	asleep_looks++;
+	if (!rx_idle) {
+		/* the thread was stopped in the middle of something: it finishes that awake, if there is more to read */
+		wake = (rd(SE(0x804)) & 0x1ffffff) != 0;
+		asleep_busy += wake;
+		return wake;
+	}
+	for (unsigned quiet = 0; !wake && quiet < 10 && took < 4096;) {
+		uint32_t status = rd(SE(0x804)), words = status & 0x1ffffff, word;
+		unsigned n = 4;
+
+		if (words == 0) {
+			quiet++;
+			delay(10);
+			continue;
+		}
+		quiet = 0;
+		if (words == 1 && (status & (1u << 31)) && ((status >> 28) & 7) != 0) {
+			n = (status >> 28) & 7;
+		}
+		word = rd(SE(0x780));
+		took += 4;
+		for (unsigned i = 0; n <= 4 && i < n; i++, word >>= 8) {        /* (all of the word, whatever its first bytes ask for) */
+			wake |= bt_asleep_put(&asleep, (uint8_t)word);
+		}
+	}
+	asleep_bytes += took;
+	if (asleep.have != 0) {
+		gic_v3_spi_pend(32 + W->interrupt);     /* (the FIFO is empty, so its line is down: the thread hears of it on waking) */
+	}
+	return wake;
+}
+
+static int
+sysctl_bt_asleep SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	char text[220];
+
+	snprintf(text, sizeof(text), "looks %u, bytes %u; packets dropped %u, kept %u, waking %u (the last %02x %02x %02x %02x); in the middle of one %u",
+	    asleep_looks, asleep_bytes, asleep.dropped, asleep.kept, asleep.waking, asleep.why[0], asleep.why[1], asleep.why[2], asleep.why[3],
+	    asleep_busy);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_asleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_asleep, "A",
+    "what the Bluetooth controller said while the system slept");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_wake, 0, "1: Bluetooth devices wake the system from its sleep");
 
 static void
 uart_interrupt(__unused void *context, uint32_t intid)
@@ -558,7 +629,9 @@ rx_wait(uint64_t deadline, bool first)
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
 	}
+	rx_idle = first;
 	thread_block(THREAD_CONTINUE_NULL);
+	rx_idle = false;
 }
 
 /*
@@ -578,6 +651,9 @@ receive_byte(uint8_t *byte, uint64_t deadline, bool first)
 			*byte = (uint8_t)rx_word;
 			rx_word >>= 8;
 			rx_left--;
+			return true;
+		}
+		if (bt_asleep_take(&asleep, byte)) {
 			return true;
 		}
 		irq = rd(SE(0x640));
@@ -1222,6 +1298,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				gic_v3_spi_mask(32 + W->interrupt);     /* (unmasked only while the thread waits) */
 				wr(SE(0x614), 0x7fc0007f & ~(1u << 30));        /* (no TX watermark interrupt: its level stays up) */
 				irq_attached = true;
+				gic_v3_spi_wakes(32 + W->interrupt, uart_wants_the_system);
 			}
 			hakios_say("bt-uart: the serial engine's interrupt (GIC SPI %u) %s\n", W->interrupt,
 			    irq_attached ? "attached: the receive waits on it" : "could not be had: the receive polls");

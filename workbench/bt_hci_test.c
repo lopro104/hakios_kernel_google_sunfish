@@ -186,13 +186,63 @@ supported_commands(void)
 	    "the reporting said only when it is answered");
 }
 
+/* What the controller says while the system sleeps: dropped, kept or worth waking for, in the order it came */
+static bool
+asleep_put(struct bt_asleep *a, const uint8_t *p, unsigned n)
+{
+	bool wake = false;
+
+	for (unsigned i = 0; i < n; i++) {
+		wake = bt_asleep_put(a, p[i]);
+		CHECK(!wake || i + 1 == n, "it wakes at a packet's end, not at byte %u of %u", i + 1, n);
+	}
+	return wake;
+}
+
+static void
+while_asleep(void)
+{
+	static struct bt_asleep a;
+	static const uint8_t advert[] = { 4, 0x3e, 5, 0x0d, 1, 0, 0, 0 }, done[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 }, log[] = { 2, 0xdc, 0x2e, 2, 0, 9, 9 },
+	    data[] = { 2, 0x03, 0x20, 3, 0, 1, 2, 3 }, connects[] = { 4, 0x04, 10, 1, 2, 3, 4, 5, 6, 0, 0, 0, 1 };
+	uint8_t byte = 0;
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < 5000; i++) {
+		CHECK(!asleep_put(&a, advert, sizeof(advert)), "an advertisement does not wake");
+	}
+	CHECK(a.have == 0 && a.dropped == 5000, "none is kept (%u bytes, %u dropped)", a.have, a.dropped);
+	CHECK(!asleep_put(&a, done, sizeof(done)) && !asleep_put(&a, log, sizeof(log)), "an answer and the controller's log do not wake");
+	CHECK(a.have == sizeof(done), "the answer is kept, the log not");
+	CHECK(asleep_put(&a, data, sizeof(data)) && a.waking == 1 && a.why[0] == 2, "a device's data wakes");
+	CHECK(asleep_put(&a, connects, sizeof(connects)) && a.why[1] == 4, "a device that connects wakes");
+	while (bt_asleep_take(&a, &byte)) {
+		const uint8_t want = n < sizeof(done) ? done[n] : n < sizeof(done) + sizeof(data) ? data[n - sizeof(done)] :
+		    connects[n - sizeof(done) - sizeof(data)];
+
+		CHECK(byte == want, "byte %u handed on is %#x, not %#x", n, byte, want);
+		n++;
+	}
+	CHECK(n == sizeof(done) + sizeof(data) + sizeof(connects) && a.have == 0 && a.packet == 0, "all of it once, in order (%u)", n);
+	CHECK(!bt_asleep_put(&a, 4) && !bt_asleep_put(&a, 0x3e) && a.have == 2, "half a packet waits");
+	CHECK(bt_asleep_take(&a, &byte) && byte == 4, "and is handed on as it is when the system wakes for something else");
+	(void)bt_asleep_take(&a, &byte);
+	CHECK(bt_asleep_put(&a, 0x77), "a byte no packet begins with wakes: the thread puts it right");
+	(void)bt_asleep_take(&a, &byte);
+	n = 0;
+	while (n < 20000 && !bt_asleep_put(&a, done[n % sizeof(done)])) {
+		n++;
+	}
+	CHECK(n < 20000 && a.have + 4 > sizeof(a.bytes) && a.have <= sizeof(a.bytes), "no more room wakes (%u bytes)", n);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
-		{ "supported_commands", supported_commands },
+		{ "supported_commands", supported_commands }, { "while_asleep", while_asleep },
 	};
 
 	if (argc < 2) {

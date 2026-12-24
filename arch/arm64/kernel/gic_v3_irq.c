@@ -147,6 +147,7 @@ kern_return_t gic_v3_spi_route_cpu(uint32_t intid, int cpu);
 void gic_v3_irq_sleep_enter(void);
 void gic_v3_irq_sleep_exit(void);
 void gic_v3_spi_wakes(uint32_t intid, bool (*wants)(void));
+void gic_v3_spi_pend(uint32_t intid);
 uint32_t gic_v3_irq_sleep_pending(void);
 uint32_t gic_v3_vtimer_intid(void);
 void gic_v3_irq_signal(uint32_t phys_id);
@@ -258,6 +259,15 @@ gic_v3_spi_unmask(uint32_t intid)
 {
 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+	}
+}
+
+/* As if its source had raised it, once: for a driver that has emptied the source while the system slept (board/bt_uart.c) */
+void
+gic_v3_spi_pend(uint32_t intid)
+{
+	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+		gic_write32(gicd_base + GICD_ISPENDR(intid / 32), 1u << (intid % 32));
 	}
 }
 
