@@ -31,6 +31,7 @@ namespace {
 // varyings start at 32, VARn = 32 + n; the slots between are GL's fixed-function ones, which the front end never emits
 constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
+constexpr uint8_t kVaryingSlotClipDist0 = 17;   // VARYING_SLOT_CLIP_DIST0, and CLIP_DIST1 after it: a VS's [[clip_distance]]
 constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
 constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
 // the VPC's locations: VPC_VAR_DISABLE's 4 x 32 bits (Linkage::varmask) and VPC_VARYING_INTERP_MODE's / PS_REPL_MODE's 8 x
@@ -175,6 +176,22 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         l.psizeLoc = l.maxLoc;
         if (!linkAdd(l, kVaryingSlotPsiz, uint8_t(vs.pointSizeRegid), 0x1, uint8_t(l.maxLoc))) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the point size");
+        }
+        for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
+    }
+    // --- the clip distances after both, a component a plane, four planes a slot (tu6_emit_vpc, tu_pipeline.cc:949-963:
+    // "clip/cull distances aren't read by the FS", which Metal's never does)
+    for (uint32_t half = 0; half < 2; half++) {
+        const uint32_t planes = (vs.clipMask >> (4 * half)) & 0xf;
+        if (planes == 0) continue;
+        const int k = findOutput(vs, uint8_t(kVaryingSlotClipDist0 + half));
+        if (k < 0) {
+            return refuse(why, std::string(vs.k.name ? vs.k.name : "the vertex stage") + " declares clip distances (mask " + std::to_string(vs.clipMask) +
+                                   ") that it does not write");
+        }
+        l.clipLoc[half] = l.maxLoc;
+        if (l.maxLoc + 4 > kMaxLocations || !linkAdd(l, uint8_t(kVaryingSlotClipDist0 + half), vs.outputs[k].regid, uint8_t(planes), uint8_t(l.maxLoc))) {
+            return refuse(why, "the link has no room left for the clip distances");
         }
         for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
     }

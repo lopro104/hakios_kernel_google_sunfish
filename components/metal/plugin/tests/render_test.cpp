@@ -456,8 +456,29 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             if (at != size_t(-1)) CHECK_EQ(e.stream.words()[at + 1] & 0x3fu, uint32_t(DI_PT_POINTLIST));
         }
         p = handProgram();
-        p.vs.clipMask = 1;
-        refused(r, p, pass, d, "hand_vs writes clip or cull distances: not served");
+        p.vs.clipMask = 1;   // (declared, with no output that holds it)
+        refused(r, p, pass, d, "hand_vs declares clip distances (mask 1) that it does not write");
+        // six clip distances (Flyover's): two slots after the position, their locations and the mask in every register
+        // that takes them
+        {
+            using namespace a6xx;
+            p = handProgram();
+            p.vs.clipMask = 0x3f;
+            p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, regid(5, 0), 0, 0};
+            p.vs.outputs[p.vs.numOutputs++] = StageOutput{18, regid(6, 0), 0, 0};
+            std::string lwhy;
+            p.link = Linkage{};
+            CHECK(render::link(p.vs, p.fs, &p.link, &lwhy));
+            CHECK_EQ(p.link.clipLoc[0], p.link.positionLoc + 4);
+            CHECK_EQ(p.link.clipLoc[1], p.link.positionLoc + 8);
+            CHECK_EQ(p.link.maxLoc, p.link.positionLoc + 10);
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), vpcVsClipCntl(0x3f, p.link.clipLoc[0], p.link.clipLoc[1]));
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), grasVsClCntl(0x3f, 0));
+            CHECK_EQ(e.reg(REG_A6XX_PC_VS_OUT_CNTL) & A6XX_PC_VS_OUT_CNTL_CLIP_MASK__MASK, A6XX_PC_VS_OUT_CNTL_CLIP_MASK(0x3f));
+        }
         p = handProgram();
         p.vs.writesLayer = 1;
         refused(r, p, pass, d, "hand_vs writes a layer or viewport index: not served");

@@ -1707,6 +1707,11 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
        */
       if (bytes % 4)
          return air_error(c, "intrinsic: memcpy of %u bytes", (unsigned)bytes);
+      bool done;
+      if (!air_slot_memcpy(c, dst, src, bytes, in->parent, &done))
+         return false;
+      if (done)
+         return true;
       for (uint64_t off = 0; off < bytes; off += 4) {
          struct air_ptr s = air_ptr_add(c, src->ptr, nir_imm_int(&c->b, off));
          struct air_ptr d = air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, off));
@@ -1810,7 +1815,10 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
    }
    /* LLVM's integer minimum and maximum, which a later Metal compiler writes where an earlier wrote a compare
     * and a select (iOS 27.2's stroke_arc_instanced_vert_*: llvm.umax.i32(n, 1)); scalars and vectors alike */
+   /* (and the two of floats, which give the number when one side is a NaN, as IEEE 754-2008's minNum and maxNum and
+    * as Metal's own fmin and fmax: NIR's fmin and fmax are those, and so are the Adreno's min.f and max.f) */
    static const struct { const char *prefix; nir_op op; } minmax[] = {
+      { "llvm.minnum.", nir_op_fmin }, { "llvm.maxnum.", nir_op_fmax },
       { "llvm.umax.", nir_op_umax }, { "llvm.umin.", nir_op_umin },
       { "llvm.smax.", nir_op_imax }, { "llvm.smin.", nir_op_imin },
    };

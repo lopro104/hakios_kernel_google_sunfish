@@ -466,10 +466,15 @@ bool dropUnreadScratch(nir_shader* nir) {
 // frames behind them on the GPU. Every access must be one dwords can serve: 32-bit components at a 4-byte alignment,
 // 64-bit ones as two dwords, an 8- or 16-bit scalar inside one dword (a store read, merged and written back); else the
 // scratch is left as it is. HAKIOS_METAL_KEEP_SCRATCH=1: never (a bisect).
+//
+// Over 256 bytes the same holds while no offset is computed at run time: every dword is then a value of its own
+// (nir_lower_vars_to_ssa) and takes a register only while it is needed. SceneKit's surface and lighting structs, 464 and
+// 160 bytes of locals, are of that kind: 469 of AvatarKit's 971 functions went to private memory for them.
 bool scratchToLocal(nir_shader* nir) {
-    if (nir->scratch_size == 0 || nir->scratch_size > 256 || getenv("HAKIOS_METAL_KEEP_SCRATCH") != nullptr) return false;
+    if (nir->scratch_size == 0 || nir->scratch_size > 8192 || getenv("HAKIOS_METAL_KEEP_SCRATCH") != nullptr) return false;
     nir_function_impl* entry = nir_shader_get_entrypoint(nir);
     if (entry == nullptr) return false;
+    if (nir->scratch_size > 256) nir_opt_constant_folding(nir);
     std::vector<nir_intrinsic_instr*> uses;
     bool ok = true;
     nir_foreach_function_impl(impl, nir) {
@@ -480,6 +485,7 @@ bool scratchToLocal(nir_shader* nir) {
                 const bool load = in->intrinsic == nir_intrinsic_load_scratch, store = in->intrinsic == nir_intrinsic_store_scratch;
                 if (!load && !store) continue;
                 if (impl != entry) ok = false;
+                if (nir->scratch_size > 256 && !nir_src_is_const(in->src[load ? 0 : 1])) ok = false;
                 const unsigned bits = load ? in->def.bit_size : in->src[0].ssa->bit_size;
                 const unsigned comps = load ? in->def.num_components : in->src[0].ssa->num_components;
                 const unsigned align = nir_intrinsic_align(in);
@@ -2147,6 +2153,14 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         // and the point size after it, which turnip adds itself (tu6_emit_vpc, tu_pipeline.cc:944-947), not ir3_link_shaders
         if (V.pointSizeRegid != a6xx::kRegidNone) {
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
+        }
+        // and the clip distances after those, which the FS does not read (:949-963)
+        for (unsigned half = 0; half < 2; half++) {
+            const uint8_t planes = uint8_t((V.clipMask >> (4 * half)) & 0xf);
+            for (uint32_t i = 0; planes != 0 && i < V.numOutputs; i++) {
+                if (V.outputs[i].slot == VARYING_SLOT_CLIP_DIST0 + half)
+                    ir3_link_add(&ml, uint8_t(VARYING_SLOT_CLIP_DIST0 + half), uint8_t(V.outputs[i].regid), planes, uint8_t(ml.max_loc));
+            }
         }
         const Linkage& l = out->program.link;
         std::string differs;

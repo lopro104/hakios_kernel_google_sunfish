@@ -365,7 +365,8 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
     * is here so that a cyclic or malformed type cannot spin.
     */
    for (unsigned depth = 0; depth < 32; depth++) {
-      if (t && slot_type_same(t, want) && off == 0)
+      /* (WANT NULL: the pointer that starts there, whatever its type) */
+      if (t && off == 0 && (want ? slot_type_same(t, want) : t->kind == AIR_TYPE_POINTER))
          return cell;
       if (!t)
          return NULL;
@@ -411,6 +412,208 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    return NULL;
 }
 
+
+/* A LOCAL THAT HOLDS A POINTER HOLDS NUMBERS TOO, and those are bytes in scratch, not values in the tree.
+ *
+ * The tree has no notion of which path a store was on. A number kept in it was replaced for everything translated
+ * after the store -- the other side of the `if`, what follows it, the head of the loop it stands in -- so
+ *
+ *     Contribution c = { .surface = &s, .diffuse = 0 };  if (shadowed) c.diffuse = x;  ...c.diffuse...
+ *
+ * read x on every path, without a word. A callee's stores through a pointer to such a local went to the callee's own
+ * copy and were lost the same way, and a memcpy into one had no bytes to write (SceneKit's lighting struct in 110 of
+ * AvatarKit's fragment functions). In scratch all three are what they are for any other local.
+ *
+ * What stays in the tree is the pointers, which have no bytes: see slot_ptr_store for the path they are on. */
+static struct air_ptr
+slot_mem(struct air_ctx *c, struct air_ptr p)
+{
+   unsigned s = p.binding;
+   while (c->slots[s].mem_of)
+      s = c->slots[s].mem_of - 1;
+   if (!c->slots[s].mem) {
+      c->scratch_size = ALIGN_POT(c->scratch_size, 16);
+      c->slots[s].mem = c->scratch_size + 1;
+      c->scratch_size += air_type_alloc_size(c->m, c->slots[s].type);
+   }
+   const unsigned base = c->slots[s].mem - 1;
+   p.class = AIR_PTR_SCRATCH;
+   p.binding = 0;
+   /* (a constant offset stays one: scratch_const_offset, scratchToLocal) */
+   if (!p.offset)
+      p.offset = nir_imm_int(&c->b, base);
+   else if (nir_src_is_const(nir_src_for_ssa(p.offset)))
+      p.offset = nir_imm_int(&c->b, base + nir_src_as_uint(nir_src_for_ssa(p.offset)));
+   else
+      p.offset = nir_iadd_imm(&c->b, p.offset, base);
+   return p;
+}
+
+/* a slot whose numbers are in scratch: a local, not a read-only global (its .init, whole in the tree) */
+static bool
+slot_is_local(struct air_ctx *c, const struct air_val *v)
+{
+   return v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SLOT &&
+          v->ptr.binding < c->num_slots && !c->slots[v->ptr.binding].init;
+}
+
+/* whether two pointer values are the one resolution */
+static bool
+slot_same_ptr(const struct air_val *a, const struct air_val *b)
+{
+   if (a == b)
+      return true;
+   if (!a || !b || a->kind != AIR_VAL_PTR || b->kind != AIR_VAL_PTR ||
+       a->ptr.class != b->ptr.class || a->ptr.binding != b->ptr.binding || a->ptr.is_image != b->ptr.is_image)
+      return false;
+   if (a->ptr.offset == b->ptr.offset)
+      return true;
+   const bool ka = !a->ptr.offset || nir_src_is_const(nir_src_for_ssa(a->ptr.offset));
+   const bool kb = !b->ptr.offset || nir_src_is_const(nir_src_for_ssa(b->ptr.offset));
+   return ka && kb && (a->ptr.offset ? nir_src_as_uint(nir_src_for_ssa(a->ptr.offset)) : 0) ==
+                      (b->ptr.offset ? nir_src_as_uint(nir_src_for_ssa(b->ptr.offset)) : 0);
+}
+
+/* A pointer into CELL. Two different ones stored in two blocks: which of them a load finds depends on the path, so
+ * only a load in the block of the last store is answered (slot_ptr_load), as for a pointer in plain scratch. */
+static void
+slot_ptr_store(struct air_ctx *c, struct air_val **cell, const struct air_val *v, const struct air_block *block)
+{
+   struct air_val *n = rzalloc(c->mem_ctx, struct air_val);
+   *n = *v;
+   n->slot_block = block;
+   const struct air_val *was = *cell;
+   n->slot_path = was && was->kind != AIR_VAL_AGG && was->kind != AIR_VAL_NONE && !slot_same_ptr(was, v) &&
+                  (was->slot_path || was->slot_block != block);
+   *cell = n;
+}
+
+static struct air_val *
+slot_ptr_load(struct air_ctx *c, struct air_val **cell, const struct air_block *block)
+{
+   if (!cell || !*cell) {
+      air_error(c, "instruction: a load of a pointer from a local that has not been written");
+      return NULL;
+   }
+   if ((*cell)->slot_path && (*cell)->slot_block != block) {
+      air_error(c, "instruction: a load of a pointer from a local that holds one or another by the path taken");
+      return NULL;
+   }
+   return *cell;
+}
+
+static bool val_is_pointerish(const struct air_val *v);
+static struct air_val *argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type);
+
+/* A value of TYPE out of local slot S at byte OFF, in BLOCK: numbers out of scratch, pointers out of the tree, a
+ * struct or an array member by member. A pointer member nothing has written is left out of an aggregate, as undef. */
+static struct air_val *
+slot_load(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *type, unsigned align,
+          const struct air_block *block, bool inside)
+{
+   if (type->kind == AIR_TYPE_POINTER) {
+      struct air_val **cell = slot_cell(c, s, off, NULL);
+      if (inside && (!cell || !*cell))
+         return NULL;
+      return slot_ptr_load(c, cell, block);
+   }
+   if (type->kind == AIR_TYPE_STRUCT || type->kind == AIR_TYPE_ARRAY) {
+      const bool st = type->kind == AIR_TYPE_STRUCT;
+      const unsigned n = st ? type->num_members : (unsigned)type->count;
+      struct air_val *v = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = st ? type->members[i] : type->elem;
+         const uint64_t eo = st ? air_struct_member_offset(c->m, type, i) : i * air_type_alloc_size(c->m, et);
+         v->elems[i] = slot_load(c, s, off + eo, et, 0, block, true);
+         if (c->error[0])
+            return NULL;
+      }
+      return v;
+   }
+   struct air_ptr p = { .class = AIR_PTR_SLOT, .binding = s, .offset = nir_imm_int(&c->b, (int)off) };
+   nir_def *d = air_load_ptr(c, p, type, align);
+   return d ? air_val_ssa(c, d) : NULL;
+}
+
+static bool
+slot_store(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *type, struct air_val *v,
+           unsigned align, const struct air_block *block)
+{
+   if (!v || v->kind == AIR_VAL_NONE)
+      return true;   /* a member nothing gave a value: undef */
+   if (v->kind == AIR_VAL_PTR || v->kind == AIR_VAL_PTR_SELECT) {
+      /* (TYPE may be an integer: a handle kept as one, translate_cast's ptrtoint) */
+      struct air_val **cell = slot_cell(c, s, off, NULL);
+      if (!cell)
+         return air_error(c, "instruction: a store of a pointer into a local at byte %u, where it has "
+                             "no pointer member", (unsigned)off);
+      if (c->slots[s].mem_of)
+         return air_error(c, "instruction: a store of a pointer into a local of the calling function, whose "
+                             "own record of it this function does not reach");
+      slot_ptr_store(c, cell, v, block);
+      return true;
+   }
+   if (v->kind == AIR_VAL_AGG) {
+      if (type->kind != AIR_TYPE_STRUCT && type->kind != AIR_TYPE_ARRAY)
+         return air_error(c, "instruction: a store of an aggregate where a number belongs");
+      const bool st = type->kind == AIR_TYPE_STRUCT;
+      const unsigned n = st ? type->num_members : (unsigned)type->count;
+      for (unsigned i = 0; i < n && i < v->num_elems; i++) {
+         const struct air_type *et = st ? type->members[i] : type->elem;
+         const uint64_t eo = st ? air_struct_member_offset(c->m, type, i) : i * air_type_alloc_size(c->m, et);
+         if (!slot_store(c, s, off + eo, et, v->elems[i], 0, block))
+            return false;
+      }
+      return true;
+   }
+   struct air_ptr p = { .class = AIR_PTR_SLOT, .binding = s, .offset = nir_imm_int(&c->b, (int)off) };
+   return air_store_ptr(c, p, v->def, align);
+}
+
+/* llvm.memcpy with a local that holds a pointer on either side: the pointers go from tree to tree, the rest is words
+ * of scratch as in any other copy. *DONE false when neither side is one. */
+bool
+air_slot_memcpy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes,
+                const struct air_block *block, bool *done)
+{
+   const bool ds = slot_is_local(c, dst), ss = slot_is_local(c, src);
+   *done = ds || ss;
+   if (!*done)
+      return true;
+   unsigned di = 0, si = 0;
+   uint64_t doff = 0, soff = 0;
+   const bool dk = ds && slot_at_const(c, dst, &di, &doff), sk = ss && slot_at_const(c, src, &si, &soff);
+   if ((ds && !dk) || (ss && !sk))
+      return air_error(c, "intrinsic: memcpy at an offset computed at run time in a local that holds a pointer");
+   for (uint64_t at = 0; at < bytes; at += 4) {
+      struct air_val **to = ds && bytes - at >= 8 ? slot_cell(c, di, doff + at, NULL) : NULL;
+      struct air_val **from = ss && bytes - at >= 8 ? slot_cell(c, si, soff + at, NULL) : NULL;
+      if (to || from) {
+         struct air_val *v = NULL;
+         if (from) {
+            if (*from && !(v = slot_ptr_load(c, from, block)))
+               return false;
+         } else if (src->kind == AIR_VAL_PTR && src->ptr.class == AIR_PTR_ARGBUF) {
+            static const struct air_type any = { .kind = AIR_TYPE_INT, .bits = 64 };
+            if (!(v = argbuf_load(c, air_ptr_add(c, src->ptr, nir_imm_int(&c->b, at)), &any)))
+               return false;
+         } else {
+            return air_error(c, "intrinsic: memcpy of bytes over the pointer a local holds at byte %u", (unsigned)(doff + at));
+         }
+         if (v && !to)
+            return air_error(c, "intrinsic: memcpy of a pointer into memory, which this frontend has no address to write");
+         if (v)
+            slot_ptr_store(c, to, v, block);
+         at += 4;   /* (a pointer is two words) */
+         continue;
+      }
+      static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
+      nir_def *w = air_load_ptr(c, air_ptr_add(c, src->ptr, nir_imm_int(&c->b, at)), &u32, 4);
+      if (!w || !air_store_ptr(c, air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, at)), w, 4))
+         return false;
+   }
+   return true;
+}
 
 /* -- values ------------------------------------------------------------- */
 
@@ -1000,6 +1203,8 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       return air_error(c, "instruction: a pointer loaded from memory (argument buffers)"), NULL;
    if (!align)
       align = MAX2(bits / 8, 1);
+   if (ptr.class == AIR_PTR_SLOT && ptr.binding < c->num_slots && !c->slots[ptr.binding].init)
+      ptr = slot_mem(c, ptr);
 
    /* a 1-bit load is a byte in memory */
    bool as_bool = bits == 1;
@@ -1178,6 +1383,8 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
    }
    if (!align)
       align = MAX2(value->bit_size / 8, 1);
+   if (ptr.class == AIR_PTR_SLOT && ptr.binding < c->num_slots && !c->slots[ptr.binding].init)
+      ptr = slot_mem(c, ptr);
 
    nir_def *off = ptr_offset(c, ptr);
    switch (ptr.class) {
@@ -3618,29 +3825,29 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* An output whose type is not a number has no varying here, and until this
-    * was checked it got one anyway: an `air.clip_distance` output arrives as
-    * an ARRAY of float, and air_type_scalar has no answer for an array, so the
-    * varying was declared with whatever air_nir_bit_size made of that. NIR's
-    * own form is an output of several slots, which this frontend does not
-    * build, so it is refused by name instead.
-    *
-    * The length is in the message because it decides how much work closing
-    * this is, and the measured length is not the one the general case
-    * suggests: over all 86 of Resident Evil 4's modules that stop here --
-    * every one a vertex shader -- the member is `[1 x float]`, an array of
-    * exactly ONE, and Metal's own `air.arg_type_name` on the node says
-    * `float`. So there is no module in reach that declares two clip planes,
-    * and the shape that is actually in the way is an array of one, which is a
-    * scalar wearing a bracket. Closing that is two things and not one: this
-    * declaration would take the element type, and emit_return would have to
-    * store elems[0] of a one-element aggregate instead of skipping a field
-    * that is not an AIR_VAL_SSA -- which is what silently drops the plane
-    * today. It is left refused rather than half built, because a clip distance
-    * that is written to nothing is a shader that draws without the clipping it
-    * asked for, and nothing in this tree can check a vertex clip distance
-    * numerically.
-    */
+   /* Clip distances (VectorKit's raised fills and strokes write one and two, its Flyover vertex functions and
+    * RealityKit's lighting six): NIR's form is one compact float[N] at CLIP_DIST0, which ir3 and softpipe both read, a
+    * scalar as float[1]. (As the other front end of this tree serves them, components/metal/tools/mesa/air.) */
+   if (location == VARYING_SLOT_CLIP_DIST0 && c->nir->info.stage == MESA_SHADER_VERTEX &&
+       (t->kind == AIR_TYPE_FLOAT || (t->kind == AIR_TYPE_ARRAY && t->count >= 1 && t->count <= 8 && t->elem &&
+                                      t->elem->kind == AIR_TYPE_FLOAT))) {
+      const unsigned n = t->kind == AIR_TYPE_ARRAY ? (unsigned)t->count : 1;
+      nir_variable *cv = nir_variable_create(c->nir, nir_var_shader_out, glsl_array_type(glsl_float_type(), n, 0),
+                                             name ? name : "clip_distance");
+      cv->data.location = VARYING_SLOT_CLIP_DIST0;
+      cv->data.compact = true;
+      /* (more than four take CLIP_DIST1 too: ir3 sizes its outputs by num_outputs) */
+      cv->data.driver_location = c->nir->num_outputs;
+      c->nir->num_outputs += DIV_ROUND_UP(n, 4);
+      c->nir->info.clip_distance_array_size = n;
+      c->outputs[field].location = location;
+      c->outputs[field].index = index;
+      c->outputs[field].var = cv;
+      return true;
+   }
+
+   /* An output whose type is not a number otherwise has no varying here, and is refused by name: air_type_scalar has no
+    * answer for an array, so a varying of one was declared with whatever air_nir_bit_size made of that. */
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -3984,6 +4191,15 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
       struct air_val *v = air_get(c, in->operands[0]);
       if (v && val_is_pointerish(v)) {
          air_set(c, &in->base, retype_choice(c, v, dt->elem));
+         return true;
+      }
+   }
+   /* ...and a pointer made an integer stays the pointer: a texture2d's handle is stored into a struct so
+    * (AvatarKit's lighting parameters). Any arithmetic on it is refused where it is asked for (air_get_ssa) */
+   if (in->sub == AIR_CAST_PTRTOINT && dt->kind == AIR_TYPE_INT && dt->bits == 64) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (v && val_is_pointerish(v)) {
+         air_set(c, &in->base, v);
          return true;
       }
    }
@@ -4875,6 +5091,18 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (!p)
          return false;
       unsigned slot;
+      uint64_t lsoff;
+      if (slot_is_local(c, p) && slot_at_const(c, p, &slot, &lsoff)) {
+         /* (a handle read as an integer, which is how it may have been stored: inttoptr makes it a pointer again) */
+         const struct air_type *lt = in->base.type;
+         struct air_val **h = lt->kind == AIR_TYPE_INT && lt->bits == 64 ? slot_cell(c, slot, lsoff, NULL) : NULL;
+         struct air_val *v = h ? slot_ptr_load(c, h, in->parent)
+                               : slot_load(c, slot, lsoff, lt, in->align, in->parent, false);
+         if (!v)
+            return false;
+         air_set(c, &in->base, v);
+         return true;
+      }
       if (slot_base(c, p, &slot)) {
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
          if (!v)
@@ -4900,7 +5128,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "instruction: a load from a member of a local that "
                                 "holds a pointer and has not been written");
       }
-      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)
+      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT &&
+          (!slot_is_local(c, p) || type_has_pointer(in->base.type, 8)))
          return air_error(c, "instruction: a load at an offset into a local that holds "
                              "a pointer which does not name one of its members, so "
                              "there is no value there to give");
@@ -4986,6 +5215,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       unsigned sslot;
       uint64_t soff;
+      if (slot_is_local(c, p) && slot_at_const(c, p, &sslot, &soff))
+         return slot_store(c, sslot, soff, in->operands[0]->type, sv, in->align, in->parent);
       if (slot_base(c, p, &sslot) &&
           in->operands[0]->type == c->slots[sslot].type) {
          if (c->slots[sslot].init)
@@ -5015,7 +5246,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                              "no bytes for an offset that straddles two of them",
                           (unsigned)soff);
       }
-      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)
+      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT && (!slot_is_local(c, p) || sv->kind != AIR_VAL_SSA))
          return air_error(c, "instruction: a store at an offset computed at run time "
                              "into a local that holds a pointer, so which member it "
                              "names is not decidable here");
@@ -5154,6 +5385,21 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
              c->nir->info.stage == MESA_SHADER_VERTEX &&
              c->outputs[i].var->data.location == VARYING_SLOT_POS) {
             nir_store_var(&c->b, c->outputs[i].var, nir_imm_zero(&c->b, 4, 32), 0xf);
+            continue;
+         }
+         if (c->outputs[i].var->data.location == VARYING_SLOT_CLIP_DIST0 && v->elems[i] &&
+             v->elems[i]->kind == AIR_VAL_SSA) {
+            nir_store_array_var_imm(&c->b, c->outputs[i].var, 0, v->elems[i]->def, 1);
+            continue;
+         }
+         if (c->outputs[i].var->data.location == VARYING_SLOT_CLIP_DIST0 && v->elems[i] &&
+             v->elems[i]->kind == AIR_VAL_AGG) {
+            /* (an element left undef is 0, inside the clip volume, rather than whatever was there) */
+            for (unsigned k = 0; k < v->elems[i]->num_elems; k++) {
+               const struct air_val *e = v->elems[i]->elems[k];
+               nir_store_array_var_imm(&c->b, c->outputs[i].var, k,
+                                       e && e->kind == AIR_VAL_SSA ? e->def : nir_imm_float(&c->b, 0.0f), 1);
+            }
             continue;
          }
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
@@ -6031,6 +6277,11 @@ translate_callee_body(struct air_ctx *c, const struct air_function *f,
                   sp.offset = nir_imm_int(&c->b, (int)moff);
             }
             c->slots[sp.binding].val = inner;
+            /* its numbers are the caller's own, where the caller finds what this function stores */
+            if (!c->slots[argv[i]->ptr.binding].init)
+               c->slots[sp.binding].mem_of = argv[i]->ptr.binding + 1;
+            else
+               c->slots[sp.binding].init = c->slots[argv[i]->ptr.binding].init;
             air_set(c, &f->args[i], air_val_ptr(c, sp));
             continue;
          }

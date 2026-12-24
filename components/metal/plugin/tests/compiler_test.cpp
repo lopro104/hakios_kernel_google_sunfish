@@ -796,6 +796,33 @@ TEST(compiler_matches_the_stage_fixtures) {
         CHECK(bc.empty() || hakios_metal_program_new_bitcode(bc.data(), bc.size(), nullptr, 0, 70) == nullptr);
         expectRefusal(hakios_metal_error(), "xfb_vs writes no position: nothing to rasterize");
     }
+    // a local that holds a pointer beside its numbers, stored into on a branch, in a loop, by a callee and by a memcpy
+    // (the source says what each is worth; air_run draws it): taken, and all of it in registers
+    {
+        std::vector<uint8_t> bc = bitcodeOf("local_path_fs");
+        std::string why;
+        auto fs = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(fs != nullptr);
+        if (fs == nullptr) std::printf("       local_path_fs: %s\n", why.c_str());
+        if (fs != nullptr) CHECK_EQ(fs->stage.k.pvtmemSize, 0u);
+    }
+    // six [[clip_distance]]s: two slots of outputs, linked after the position, the link agreeing with Mesa's
+    {
+        std::vector<uint8_t> bc = bitcodeOf("clip_six_vs");
+        std::string why;
+        std::shared_ptr<CompiledStage> vs = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(vs != nullptr);
+        if (vs == nullptr) std::printf("       clip_six_vs: %s\n", why.c_str());
+        std::vector<uint8_t> fbc = bitcodeOf("null_fs");
+        std::shared_ptr<CompiledStage> fs = fbc.empty() ? nullptr : compileStage(fbc.data(), fbc.size(), &why);
+        if (vs != nullptr && fs != nullptr) {
+            CHECK_EQ(uint32_t(vs->stage.clipMask), 0x3fu);
+            auto linked = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+            CHECK(linked != nullptr);
+            if (linked == nullptr) std::printf("       %s\n", why.c_str());
+            if (linked) CHECK(linked->program.link.clipLoc[0] != 0xffu && linked->program.link.clipLoc[1] != 0xffu);
+        }
+    }
     stage("tri_flat_vs") = flatVs;
     stage("tri_flat_fs") = flatFs;
     stage("tri_color_vs") = colorVs;

@@ -93,6 +93,10 @@ struct air_val {
    struct air_ptr ptr;
    unsigned num_elems;
    struct air_val **elems;
+   /* a pointer as a cell of a slot holds it: the block of its last store, and whether an earlier store in another
+    * block put another one there (slot_ptr_store) */
+   const struct air_block *slot_block;
+   bool slot_path;
 };
 
 /* One member of an argument buffer, as `air.struct_type_info` declares it and
@@ -269,6 +273,10 @@ struct air_ctx {
       struct air_val *val;
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
+      /* a local's NUMBERS, which are bytes in scratch as any other local's: 1 + the scratch offset they start at, 0
+       * until one is touched. .val holds its pointers alone. A callee's copy of a slot (translate_callee) has the
+       * caller's memory: .mem_of is 1 + the slot whose .mem counts, 0 for its own. */
+      unsigned mem, mem_of;
    } *slots;
    unsigned num_slots;
 
@@ -387,6 +395,10 @@ nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_ty
                       unsigned align);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
 bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *out);
+/* llvm.memcpy of BYTES with a local that holds a pointer (AIR_PTR_SLOT) on either side, in BLOCK; *DONE false, and
+ * nothing done, when neither is one */
+bool air_slot_memcpy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes,
+                     const struct air_block *block, bool *done);
 struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
 
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */
