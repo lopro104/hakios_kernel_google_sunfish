@@ -1008,6 +1008,30 @@ TEST(a_1d_array_is_stored_through_the_2d_image_of_its_layers) {
 
 // The views Resident Evil 4 makes: a one-level 2D target as a one-slice 2D array, and a cube as a cube array of one
 // cube. Each reads the parent's own memory -- the same address, the same pitch -- and a cube array takes whole sixes.
+TEST(a_plane_of_a_3d_texture_views_as_2d) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.type = TextureType::k3D;
+    d.width = 20;
+    d.height = 12;
+    d.depth = 3;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    for (uint32_t z = 0; z < 3; z++) {
+        auto v = Texture::view(t, d.format, TextureType::k2D, 0, 1, z, 1, &why);
+        CHECK(v != nullptr);
+        if (v == nullptr) continue;
+        CHECK_EQ(v->width(), 20u);
+        CHECK_EQ(v->height(), 12u);
+        CHECK_EQ(v->gpuAddress(), t->gpuAddress() + z * t->sliceBytes());
+        CHECK_EQ(v->bytesPerRow(), t->bytesPerRow());
+    }
+    CHECK(Texture::view(t, d.format, TextureType::k2D, 0, 1, 3, 1, &why) == nullptr);
+}
+
 TEST(a_2d_texture_views_as_an_array_and_a_cube_as_a_cube_array) {
     Rig r;
     std::string why;

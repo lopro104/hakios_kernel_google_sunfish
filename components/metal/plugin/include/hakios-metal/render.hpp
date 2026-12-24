@@ -117,7 +117,7 @@ struct Stage {
     uint32_t colorRegid[kMaxColorOutputs];       // FRAG_RESULT_DATA0 + i -> SP_FS_OUTPUT_REG[i].REGID (| HALF_PRECISION when colorHalf)
     uint8_t colorHalf[kMaxColorOutputs];
     uint32_t numColorOutputs; // highest written + 1; step one: exactly 1
-    uint32_t depthRegid, sampleMaskRegid, stencilRefRegid;   // SP_FS_OUTPUT_CNTL0; refused when valid
+    uint32_t depthRegid, sampleMaskRegid, stencilRefRegid;   // SP_FS_OUTPUT_CNTL0; the stencil one refused when valid
     uint8_t writesPos, writesSmask, writesStencilref, dualSrcBlend, hasKill, perSamp, readsPrimid, fbRead;   // perSamp: PER_SAMP_MODE (a stage reading a multisample target)
     uint8_t needPixlod, needFullQuad;   // SP_FS_CTRL_REG0.PIXLODENABLE / LODPIXMASK (textures in the FS: step two)
     uint8_t pad2[2];
@@ -203,7 +203,7 @@ enum class VertexFormat : uint32_t {   // MTLVertexFormat (MTLVertexDescriptor.h
     kHalf = 53,
     kFloatRG11B10 = 54,
 };
-enum class VertexStep : uint32_t { kConstant = 0, kPerVertex = 1, kPerInstance = 2 };   // MTLVertexStepFunction; per vertex is served
+enum class VertexStep : uint32_t { kConstant = 0, kPerVertex = 1, kPerInstance = 2 };   // MTLVertexStepFunction; the tessellation ones are not served
 
 constexpr uint32_t kMaxVertexAttributes = 31;   // MTLVertexDescriptor's attributes[0..30]
 constexpr uint32_t kMaxVertexBuffers = 31;      // its layouts[0..30], one per [[buffer(n)]] index

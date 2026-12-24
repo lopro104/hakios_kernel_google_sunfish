@@ -402,7 +402,7 @@ struct VertexFetch {
 
 // The VS's attributes against the descriptor and the VS's own [[buffer(n)]] table. Refused by name: an attribute the
 // descriptor does not describe, a format not served, an offset or stride past the 12-bit fields (a6xx.xml:4620-4634),
-// a step other than per vertex, a stride of 0, no buffer bound at the layout's index, and a fetch that reads past the
+// an unknown step, a stride of 0 unless the step is constant, no buffer bound at the layout's index, and a fetch that reads past the
 // bound length for the draw's last vertex (Metal requires the bytes to be there; the GPU would read whatever follows).
 bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, const Bindings& b, VertexFetch* f, std::string* why) {
     const StageNameOf name{vs};
@@ -430,14 +430,18 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         }
         const VertexLayout& l = vd.layouts[a.bufferIndex];
         const bool perInstance = l.step == VertexStep::kPerInstance;
-        if (l.step != VertexStep::kPerVertex && !perInstance) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +
-                                   ": per-vertex and per-instance fetch are served");
+        // (constantly: every vertex of every instance gets the first element -- a fetch per vertex with a stride of 0, as
+        // Vulkan's stride of 0 is served. ANGLE gives every attribute no array is enabled for this step: a WebGL draw
+        // with glVertexAttrib's value in it was not drawn, and nothing said so to the page)
+        const bool constant = l.step == VertexStep::kConstant;
+        if (l.step != VertexStep::kPerVertex && !perInstance && !constant) {
+            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps in an unknown way: constant, per-vertex and per-instance fetch are served");
         }
+        const uint32_t stride = constant ? 0 : l.stride;
         if (perInstance && l.stepRate == 0) {
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
         }
-        if (l.stride == 0 || l.stride > 0xfff) {
+        if (!constant && (l.stride == 0 || l.stride > 0xfff)) {
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
         }
         if (a.bufferIndex >= b.buffers.size() || b.buffers[a.bufferIndex].buffer == nullptr) {
@@ -459,9 +463,9 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         } else {
             const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
-            const uint64_t need = last * l.stride + a.offset + fi->bytes;
+            const uint64_t need = last * stride + a.offset + fi->bytes;
             if (need > bytes) {
-                return refuse(why, name + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
+                return refuse(why, name + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(constant ? 0 : last)) + " ends at byte " +
                                        n(need) + " of buffer " + n(a.bufferIndex) + "; " + n(bytes) + " are bound");
             }
             // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
@@ -474,7 +478,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         f->used[a.bufferIndex] = true;
         f->base[a.bufferIndex] = x.buffer->gpuAddress() + x.offset;
         f->size[a.bufferIndex] = uint32_t(std::min<uint64_t>(bytes, 0xffffffffu));
-        f->stride[a.bufferIndex] = l.stride;
+        f->stride[a.bufferIndex] = stride;
     }
     // the unused decode entries below the count: VFD_DEST_CNTL_INSTR writes no register (turnip :1606-1610)
     for (uint32_t loc = 0; loc < f->count; loc++) {
@@ -1412,9 +1416,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.stencilRefRegid != kRegidNone || fs.writesStencilref) {
         return refuse(why, std::string(stageName(fs)) + " writes a stencil reference: no stencil attachment is served");
     }
-    if (fs.sampleMaskRegid != kRegidNone || fs.writesSmask) {
-        return refuse(why, std::string(stageName(fs)) + " writes a sample mask: no multisampling is served");
-    }
+    // (a stage that writes [[sample_mask]] is served: its register and FRAG_WRITES_SAMPMASK, the fs outputs below. ANGLE's do in
+    // every multisampled pass, so WebGL with antialiasing -- its default -- drew nothing and lost its context)
     // (the sample id is served -- a stage that runs once a sample reads which; the coverage mask is not)
     if (fs.sampleMaskInRegid != kRegidNone) {
         return refuse(why, std::string(stageName(fs)) + " reads the sample mask: not served");
@@ -2081,12 +2084,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (a depth written by the stage, into a pass with a depth attachment: its register, and FRAG_WRITES_Z, as
         // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH)
         const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
-        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
+        // (the samples a stage's mask leaves out are not written, tu6_emit_fs_outputs)
+        const bool fragMask = fs.writesSmask != 0 && fs.sampleMaskRegid != kRegidNone;
+        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, fragMask ? fs.sampleMaskRegid : kRegidNone, kRegidNone, dual),
                                               A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
         uint32_t outCount = 3;
         for (uint32_t i = 0; i < numOut && i < kMaxColorOutputs; i++) out[outCount++] = spFsOutputReg(fs.colorRegid[i], fs.colorHalf[i] != 0);
         sFsOutputs.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, outCount);
-        regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
+        regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (fragMask ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
                                                    A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
     }
     // 15. the rasterizer (tu6_emit_rast, tu_pipeline.cc:3120-3218; fd6_rasterizer.cc:22-140): GRAS_CL_CNTL with Metal's
@@ -2167,7 +2172,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // that writes depth, EARLY_Z otherwise); with no depth attachment r3d's zeros and EARLY_Z, as measured
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
         const a6xx_ztest_mode zmode = pass.depth == nullptr ? A6XX_EARLY_Z
-                                      : (!depthTest && !st.enabled) || ((fs.hasKill || program.alphaToCoverage) && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+                                      : (!depthTest && !st.enabled) || ((fs.hasKill || fs.writesSmask || program.alphaToCoverage) && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
         const uint32_t depthCntl = pass.depth == nullptr ? 0u

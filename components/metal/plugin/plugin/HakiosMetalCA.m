@@ -155,11 +155,31 @@ hm_print(const char *fmt, ...)
 			}
 		}
 		hm_print_fd = fd;
-		if (fd == -2) {
+		/* (an application's in the unified log too: the console takes the web's GPU process's lines and nobody reads them there) */
+		if (fd != 2) {
 			os_log_error(OS_LOG_DEFAULT, "%{public}s", line);
-		} else {
+		}
+		if (fd != -2) {
 			(void)!write(fd, line, strlen(line));
 		}
+	}
+}
+
+/* the core's: a draw refused on the queue's thread (src/c_api.cpp), once for each sentence it says in a row */
+void hakios_metal_told(const char *text);
+void
+hakios_metal_told(const char *text)
+{
+	static char last[256];
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	BOOL again;
+
+	pthread_mutex_lock(&lock);
+	again = strncmp(last, text, sizeof(last) - 1) == 0;
+	strlcpy(last, text, sizeof(last));
+	pthread_mutex_unlock(&lock);
+	if (!again) {
+		hm_print("refused (deferred): %s\n", text);
 	}
 }
 
@@ -580,6 +600,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	hakios_metal_texture *_texture;
 	MTLTextureUsage _usage;             /* what hakios-metal was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
+	BOOL _gpuOnly;                      /* private, and its bytes not rows: a depth or a multisample texture */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
 	hakios_metal_texture *_sharedBase;  /* memoryless: the kept texture whose memory it views (hm_memoryless_view), else NULL */
@@ -3571,7 +3592,17 @@ hm_shared_cache_parent(const char *dir)
 			}
 		}
 	}
-	return asked >= 0 ? (NSUInteger)asked : 1;
+	if (asked < 0) {
+		/*
+		 * The process that draws the web pages: ANGLE makes an OpenGL ES 3 context from Apple4 on and WebKit asks for one for
+		 * WebGL 2, so with profile 1 every page that asked had its context lost at once. 5 claims Apple1 to Apple4 and
+		 * Common2 (measured, as the others: 4 up to Apple3, 6 Apple5, 7 Apple6, 8 Apple7, 9 Apple8).
+		 */
+		const char *name = getprogname();
+
+		asked = name != NULL && strcmp(name, "com.apple.WebKit.GPU") == 0 ? 5 : 1;
+	}
+	return (NSUInteger)asked;
 }
 
 /*
@@ -6179,6 +6210,9 @@ HM_REFUSES_OUT_LOUD
 	_usage = usage;
 	_askedOptions = [descriptor resourceOptions];
 	_memoryless = [descriptor storageMode] == MTLStorageModeMemoryless;
+	_gpuOnly = [descriptor storageMode] == MTLStorageModePrivate && _parent == nil &&
+		   ([descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatDepth32Float ||
+		    [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 || hakios_metal_texture_samples(texture) > 1);
 	_allowGPUOptimizedContents = [descriptor allowGPUOptimizedContents];
 	_uniqueIdentifier = hm_next_resource_id();
 	return self;
@@ -6222,9 +6256,18 @@ HM_REFUSES_OUT_LOUD
 /* --- <MTLResource>: one kind of memory, described as what it is (the buffer says the same) --- */
 
 - (id)device                                { return _device; }
-- (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
+/* (a depth or a multisample texture asked for private says so: its bytes are not rows, so the processor cannot write them
+ * (-replaceRegion: refuses), and who reads "shared" does -- ANGLE cleared each new depth buffer of a WebGL page a row at a
+ * time, every row refused, where for a private one it lets the GPU clear it) */
+- (MTLStorageMode)storageMode
+{
+	return _gpuOnly ? MTLStorageModePrivate : MTLStorageModeShared;
+}
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
-- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
+- (MTLResourceOptions)resourceOptions
+{
+	return _gpuOnly ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
+}
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }
 - (NSUInteger)heapOffset                    { return 0; }
@@ -9782,7 +9825,7 @@ hm_blit_texture(hakios_metal_cb *cb, id<MTLCommandBuffer> commandBuffer, id obje
 }
 
 /* Texture copies are hakios-metal's 2D engine (hakios_metal_cb_blit: turnip's r2d copy, one pixel format, texel for
- * texel). One slice is what a texture here has; a region with depth other than 1 is refused by name. */
+ * texel), a slice or a plane at a time; a slice a texture does not have is refused by name. */
 - (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
 	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
        destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
@@ -9795,47 +9838,56 @@ hm_blit_texture(hakios_metal_cb *cb, id<MTLCommandBuffer> commandBuffer, id obje
 	if (to == NULL) {
 		return;
 	}
-	/* a slice of an array or a cube (a face) on either side: the copy goes between one-level 2D views of the two slices,
-	 * which the 2D engine copies as any 2D texture (Texture::view serves a layered texture's slice so). Roblox fills its
-	 * cube maps a face at a time like this. The command buffer keeps the views it names, so the handles go at once. */
-	if ((sourceSlice != 0 || destinationSlice != 0) && sourceOrigin.z == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1 &&
-	    (sourceSlice == 0 || hm_layered(hakios_metal_texture_type(from))) && (destinationSlice == 0 || hm_layered(hakios_metal_texture_type(to)))) {
-		hakios_metal_texture *fromSlice = hm_layered(hakios_metal_texture_type(from)) ?
-		    hakios_metal_texture_new_view(from, hakios_metal_texture_format(from), MTLTextureType2D, (unsigned)sourceLevel, 1,
-			(unsigned)sourceSlice, 1) : NULL;
-		hakios_metal_texture *toSlice = hm_layered(hakios_metal_texture_type(to)) ?
-		    hakios_metal_texture_new_view(to, hakios_metal_texture_format(to), MTLTextureType2D, (unsigned)destinationLevel, 1,
-			(unsigned)destinationSlice, 1) : NULL;
-		int failed = (hm_layered(hakios_metal_texture_type(from)) && fromSlice == NULL) ||
-			     (hm_layered(hakios_metal_texture_type(to)) && toSlice == NULL);
+	/* a slice of an array or a cube (a face), or planes of a 3D texture, on either side: the copy goes a slice at a time between
+	 * one-level 2D views of the two, which the 2D engine copies as any 2D texture (Texture::view serves them so). Roblox
+	 * fills its cube maps a face at a time like this, and ANGLE a WebGL page's 3D textures, all their planes at once. The
+	 * command buffer keeps the views it names, so the handles go at once. */
+	const BOOL from3D = hakios_metal_texture_type(from) == MTLTextureType3D, to3D = hakios_metal_texture_type(to) == MTLTextureType3D;
+	const BOOL fromLayered = from3D || hm_layered(hakios_metal_texture_type(from)), toLayered = to3D || hm_layered(hakios_metal_texture_type(to));
 
-		if (!failed) {
-			failed = hakios_metal_cb_blit(cb, fromSlice != NULL ? fromSlice : from, fromSlice != NULL ? 0 : (unsigned)sourceLevel,
-			    (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height,
-			    toSlice != NULL ? toSlice : to, toSlice != NULL ? 0 : (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
-			    (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0;
+	if (from3D || to3D || sourceSlice != 0 || destinationSlice != 0) {
+		BOOL failed = (sourceSlice != 0 && (from3D || !fromLayered)) || (destinationSlice != 0 && (to3D || !toLayered)) ||
+			      (sourceOrigin.z != 0 && !from3D) || (destinationOrigin.z != 0 && !to3D) ||
+			      (sourceSize.depth != 1 && !(from3D && to3D));
+		const char *said = failed ? "a slice or plane that the texture's type does not have" : NULL;
+
+		for (NSUInteger z = 0; z < sourceSize.depth && !failed; z++) {
+			hakios_metal_texture *fromSlice = fromLayered ?
+			    hakios_metal_texture_new_view(from, hakios_metal_texture_format(from), MTLTextureType2D, (unsigned)sourceLevel, 1,
+				(unsigned)(from3D ? sourceOrigin.z + z : sourceSlice), 1) : NULL;
+			hakios_metal_texture *toSlice = toLayered ?
+			    hakios_metal_texture_new_view(to, hakios_metal_texture_format(to), MTLTextureType2D, (unsigned)destinationLevel, 1,
+				(unsigned)(to3D ? destinationOrigin.z + z : destinationSlice), 1) : NULL;
+
+			failed = (fromLayered && fromSlice == NULL) || (toLayered && toSlice == NULL) ||
+				 hakios_metal_cb_blit(cb, fromSlice != NULL ? fromSlice : from, fromSlice != NULL ? 0 : (unsigned)sourceLevel,
+				     (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+				     toSlice != NULL ? toSlice : to, toSlice != NULL ? 0 : (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
+				     (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0;
+			if (fromSlice != NULL) {
+				hakios_metal_texture_free(fromSlice);
+			}
+			if (toSlice != NULL) {
+				hakios_metal_texture_free(toSlice);
+			}
 		}
 		if (failed) {
-			char why[256];
+			char why[320];
 
-			snprintf(why, sizeof(why), "a texture copy of slice %lu level %lu into slice %lu level %lu: %s", (unsigned long)sourceSlice,
-				 (unsigned long)sourceLevel, (unsigned long)destinationSlice, (unsigned long)destinationLevel, hakios_metal_error());
+			snprintf(why, sizeof(why), "a texture copy of slice %lu level %lu z %lu depth %lu into slice %lu level %lu z %lu: %s",
+				 (unsigned long)sourceSlice, (unsigned long)sourceLevel, (unsigned long)sourceOrigin.z, (unsigned long)sourceSize.depth,
+				 (unsigned long)destinationSlice, (unsigned long)destinationLevel, (unsigned long)destinationOrigin.z,
+				 said != NULL ? said : hakios_metal_error());
 			hm_print("refused: %s\n", why);
 			hakios_metal_cb_refuse(cb, why);
 		}
-		if (fromSlice != NULL) {
-			hakios_metal_texture_free(fromSlice);
-		}
-		if (toSlice != NULL) {
-			hakios_metal_texture_free(toSlice);
-		}
 		return;
 	}
-	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
+	if (sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 
-		snprintf(why, sizeof(why), "a texture copy of slice %lu into slice %lu, depth %lu at z %lu: one slice and depth 1 are served",
-			 (unsigned long)sourceSlice, (unsigned long)destinationSlice, (unsigned long)sourceSize.depth, (unsigned long)sourceOrigin.z);
+		snprintf(why, sizeof(why), "a texture copy of depth %lu at z %lu into z %lu: these textures have one plane",
+			 (unsigned long)sourceSize.depth, (unsigned long)sourceOrigin.z, (unsigned long)destinationOrigin.z);
 		hm_print("refused: %s\n", why);
 		hakios_metal_cb_refuse(cb, why);
 		return;

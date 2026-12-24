@@ -229,10 +229,15 @@ struct PassCopy {
     }
     const hakios_metal_render_pass* get() const { return given ? &pass : nullptr; }
 };
+}  // namespace
+// (what a program with these sources in it does with such a sentence instead of stderr, which is /dev/null in an application)
+extern "C" __attribute__((weak)) void hakios_metal_told(const char* text);
+namespace {
 // a draw done on the queue's thread is refused there: what the caller would have done with a refusal, done there
 void refusedThere(hakios_metal_cb* cb, int r) {
     if (r == 0) return;
-    std::fprintf(stderr, "HakiosMetal: refused (deferred): %s\n", lastError.c_str());
+    if (hakios_metal_told != nullptr) hakios_metal_told(lastError.c_str());
+    else std::fprintf(stderr, "HakiosMetal: refused (deferred): %s\n", lastError.c_str());
     cb->cb->refuseWork(lastError);
 }
 }  // namespace
