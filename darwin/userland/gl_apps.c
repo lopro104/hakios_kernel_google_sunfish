@@ -256,9 +256,38 @@ narrowed(char *out, size_t size, unsigned *count, const char **why)
 	return true;
 }
 
+/* The applications there are, by their containers' names (an installation or an update makes one of its own) and theirs,
+ * whatever the order. 0: not read */
+static uint64_t
+applications(void)
+{
+	__block uint64_t all = 1;
+
+	return entries(APPLICATIONS, "", ^bool (const char *container, const char *uuid) {
+		(void)uuid;
+		return entries(container, ".app", ^bool (const char *app, const char *name) {
+			uint64_t h = 0xcbf29ce484222325ull;
+			(void)name;
+
+			for (const char *p = app; *p != 0; p++) {
+				h = (h ^ (uint8_t)*p) * 0x100000001b3ull;
+			}
+			all += h;
+			return true;
+		});
+	}) ? all : 0;
+}
+
 static void
 narrow(bool only_say)
 {
+	static uint64_t scanned;        /* the applications of the last scan that went well */
+	const uint64_t there = applications();
+
+	/* (LaunchServices names every application again in the first minutes after a start, and a scan is 1.4 s of a processor) */
+	if (there != 0 && there == scanned && strcmp(last, original) != 0) {
+		return;
+	}
 	static char now[CONF_SIZE];
 	const char *why = NULL;
 	unsigned count = 0;
@@ -268,6 +297,7 @@ narrow(bool only_say)
 		printf("%s\n", good ? now : why);
 		return;
 	}
+	scanned = good ? there : 0;
 	if (!good) {
 		strlcpy(now, original, sizeof(now));
 	}
@@ -305,9 +335,20 @@ main(int argc, char **argv)
 	 * An installation: installd moves the application's directory into place and LaunchServices then says so. Until the list
 	 * is made again, a moment later, a new one that has OpenGL ES would start without it, so @installed goes back in first.
 	 */
+	__block bool pending = false;
+	const dispatch_block_t soon = ^{
+		if (!pending) {
+			pending = true;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				pending = false;
+				narrow(false);
+			});
+		}
+	};
+
 	(void)notify_register_dispatch("com.apple.LaunchServices.applicationRegistered", &token, dispatch_get_main_queue(), ^(int t) {
 		(void)t;
-		narrow(false);
+		soon();
 	});
 	const int fd = open(APPLICATIONS, O_EVTONLY);
 
@@ -319,9 +360,7 @@ main(int argc, char **argv)
 			if (sysctlbyname("kern.exec_inject", NULL, NULL, original, strlen(original) + 1) == 0) {
 				strlcpy(last, original, sizeof(last));
 			}
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-				narrow(false);
-			});
+			soon();
 		});
 		dispatch_resume(dir);
 	}
