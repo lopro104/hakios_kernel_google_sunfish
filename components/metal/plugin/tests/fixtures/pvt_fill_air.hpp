@@ -9,22 +9,22 @@ namespace hakios::metal::kernels {
 
 constexpr uint32_t pvt_fill_air_words[] = {
     0x20101008, 0x46f000c3, 0x00000000, 0x204cc0c5,
-    0x100400c0, 0x421000c0, 0x00c300c0, 0x465000c3,
-    0x100800c0, 0x465000c4, 0x201000c3, 0x46d000c3,
-    0x201000c0, 0x46f000c0, 0x00c400c3, 0x421000c3,
-    0x00c01008, 0x465000c0, 0x201000c0, 0x46d000c0,
-    0x00c300c0, 0x421000c0, 0x000000c0, 0x42181800,
-    0x20070000, 0x46f00003, 0x201000c5, 0x46f000c6,
-    0x200300c5, 0x465000c7, 0x00c62003, 0x465000c6,
-    0x200200c5, 0x46d01005, 0x201000c6, 0x46d000c6,
-    0x00c700c6, 0x421000c6, 0x200100c5, 0x421808c5,
-    0x00000000, 0x00000000, 0x00c61010, 0x67819004,
-    0x208000c5, 0x429b08f8, 0x00000000, 0x00000100,
-    0x01800008, 0xc1460b00, 0x00000000, 0x00000000,
-    0x00000002, 0x00800000, 0xfffffff2, 0x01000000,
-    0x207f0000, 0x43980806, 0x20020006, 0x46d80806,
-    0x00000000, 0x00000200, 0x01818001, 0xc0860007,
-    0x00674000, 0xd0260007, 0x00000000, 0x03000000,
+    0x100800c0, 0x465000c4, 0x00c300c0, 0x465000c3,
+    0x201000c3, 0x46d000c3, 0x201000c0, 0x46f000c0,
+    0x00c400c3, 0x421000c3, 0x00c01008, 0x465000c0,
+    0x201000c0, 0x46d000c0, 0x00c300c0, 0x421000c0,
+    0x100480c0, 0x67801800, 0x20070000, 0x46f00003,
+    0x201000c5, 0x46f000c6, 0x200300c5, 0x465000c7,
+    0x00c62003, 0x465000c6, 0x200200c5, 0x46d01005,
+    0x201000c6, 0x46d000c6, 0x00c700c6, 0x421000c6,
+    0x200100c5, 0x421808c5, 0x00000000, 0x00000000,
+    0x00c61010, 0x67819004, 0x208000c5, 0x429b08f8,
+    0x00000000, 0x00000100, 0x01800008, 0xc1460b00,
+    0x00000000, 0x00000000, 0x00000002, 0x00800000,
+    0xfffffff2, 0x01000000, 0x207f0000, 0x43980806,
+    0x20020006, 0x46d80806, 0x00000000, 0x00000200,
+    0x01818001, 0xc0860007, 0x00674000, 0xd0260007,
+    0x00000000, 0x03000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -143,23 +143,22 @@ read:
 // ;   driver_params              c0.x (4 vec4)
 // ; ubo_state:
 // ;   num_enabled:      0
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // @const(c4.x)	0x00000001, 0xd0d0d0d0, 0xd0d0d0d0, 0xd0d0d0d0
 // shr.b r48.w, c2.x, 16
 // mov.u32u32 r49.y, 0
-// add.u r48.x, r48.x, c1.x
-// mull.u r48.w, r48.x, r48.w
 // mull.u r49.x, r48.x, c2.x
+// mull.u r48.w, r48.x, r48.w
 // shl.b r48.w, r48.w, 16
 // shr.b r48.x, r48.x, 16
 // add.u r48.w, r48.w, r49.x
 // mull.u r48.x, c2.x, r48.x
 // shl.b r48.x, r48.x, 16
 // add.u r48.x, r48.x, r48.w
-// (ss)(nop3) add.u r0.x, r48.x, r0.x
+// (ss)(nop3) sad.s32 r0.x, r48.x, r0.x, c1.x
 // shr.b r0.w, r0.x, 7
-// l13:
+// l12:
 // shr.b r49.z, r49.y, 16
 // mull.u r49.w, r49.y, 3
 // mull.u r49.z, 3, r49.z
@@ -173,9 +172,9 @@ read:
 // (rpt1)nop
 // stp.u32 p[r1.y], r1.x, 1
 // nop
-// br p0.x, #l28
-// jump #l13
-// l28:
+// br p0.x, #l27
+// jump #l12
+// l27:
 // (nop3) and.b r1.z, r0.x, 127
 // (nop3) shl.b r1.z, r1.z, 2
 // (rpt2)nop
@@ -196,11 +195,12 @@ read:
 // nop
 // nop
 // nop
+// nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 52 instr, 22 nops, 30 non-nops, 1 mov, 0 cov, 96 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 51 instr, 22 nops, 29 non-nops, 1 mov, 0 cov, 96 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 2 full, 8 constlen
-// ; CL prog 0/0: 25 cat0, 1 cat1, 22 cat2, 1 cat3, 0 cat4, 0 cat5, 3 cat6, 0 cat7
+// ; CL prog 0/0: 25 cat0, 1 cat1, 20 cat2, 2 cat3, 0 cat4, 0 cat5, 3 cat6, 0 cat7
 // ; CL prog 0/0: 17 sstall, 3 (ss), 86 systall, 1 (sy), 1 loops
 // 
 

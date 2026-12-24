@@ -401,6 +401,12 @@ void air_note(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
  */
 int air_null_texture_slot(struct air_ctx *c);
 
+/* The grid of a dispatch whose threads do not fill its last threadgroups (dispatchThreads:), as the runtime cuts it into
+ * pieces of one group size each (air_to_nir.c says what a piece's parameters are). */
+nir_def *air_thread_position_in_grid(struct air_ctx *c);
+nir_def *air_threadgroup_position_in_grid(struct air_ctx *c);
+nir_def *air_threads_per_grid(struct air_ctx *c);
+
 /* the binding of the sampler air.get_read_sampler() hands a texel read (iOS 26 and later): no sampler of the
  * shader's, and nothing a sample may name */
 #define AIR_READ_SAMPLER_BINDING 0xfffffffeu

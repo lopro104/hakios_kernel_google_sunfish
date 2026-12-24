@@ -9,15 +9,15 @@ namespace hakios::metal::kernels {
 
 constexpr uint32_t fill_id_air_words[] = {
     0x20101008, 0x46f000c3, 0x9e3779b1, 0x204cc003,
-    0x100400c0, 0x421000c0, 0x00c300c0, 0x465000c3,
-    0x100800c0, 0x465000c4, 0x201000c3, 0x46d000c3,
-    0x201000c0, 0x46f000c0, 0x00c400c3, 0x421000c3,
-    0x00c01008, 0x465000c0, 0x201000c0, 0x46d000c0,
-    0x00c300c0, 0x421000c0, 0x000000c0, 0x42181800,
-    0x10200000, 0x46500804, 0x00040000, 0x61818803,
-    0x00039020, 0x61800803, 0x10100003, 0x42180803,
-    0x00000000, 0x00000200, 0x00674000, 0xc0260003,
-    0x00000000, 0x03000000, 0x00000000, 0x00000000,
+    0x100800c0, 0x465000c4, 0x00c300c0, 0x465000c3,
+    0x201000c3, 0x46d000c3, 0x201000c0, 0x46f000c0,
+    0x00c400c3, 0x421000c3, 0x00c01008, 0x465000c0,
+    0x201000c0, 0x46d000c0, 0x00c300c0, 0x421000c0,
+    0x100480c0, 0x67801800, 0x10200000, 0x46500804,
+    0x00040000, 0x61818803, 0x00039020, 0x61800803,
+    0x10100003, 0x42180803, 0x00000000, 0x00000200,
+    0x00674000, 0xc0260003, 0x00000000, 0x03000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -139,21 +139,20 @@ define void @fill_id(ptr addrspace(1) %out, ptr addrspace(2) %c, i32 %gid) local
 // ;     block:          1
 // ;     offset:         c4.x
 // ;     size:           4 vec4 (0b -> 64b)
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // @const(c8.x)	0x9e3779b1, 0xd0d0d0d0, 0xd0d0d0d0, 0xd0d0d0d0
 // shr.b r48.w, c2.x, 16
 // mov.u32u32 r0.w, 0x9e3779b1
-// add.u r48.x, r48.x, c1.x
-// mull.u r48.w, r48.x, r48.w
 // mull.u r49.x, r48.x, c2.x
+// mull.u r48.w, r48.x, r48.w
 // shl.b r48.w, r48.w, 16
 // shr.b r48.x, r48.x, 16
 // add.u r48.w, r48.w, r49.x
 // mull.u r48.x, c2.x, r48.x
 // shl.b r48.x, r48.x, 16
 // add.u r48.x, r48.x, r48.w
-// (ss)(nop3) add.u r0.x, r48.x, r0.x
+// (ss)(nop3) sad.s32 r0.x, r48.x, r0.x, c1.x
 // (nop1) mull.u r1.x, r0.x, c8.x
 // (nop1) madsh.m16 r0.w, r0.x, r0.w, r1.x
 // (nop3) madsh.m16 r0.w, c8.x, r0.x, r0.w
@@ -174,11 +173,12 @@ define void @fill_id(ptr addrspace(1) %out, ptr addrspace(2) %c, i32 %gid) local
 // nop
 // nop
 // nop
+// nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 32 instr, 14 nops, 18 non-nops, 1 mov, 0 cov, 64 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 31 instr, 14 nops, 17 non-nops, 1 mov, 0 cov, 64 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 2 full, 12 constlen
-// ; CL prog 0/0: 15 cat0, 1 cat1, 13 cat2, 2 cat3, 0 cat4, 0 cat5, 1 cat6, 0 cat7
+// ; CL prog 0/0: 15 cat0, 1 cat1, 11 cat2, 3 cat3, 0 cat4, 0 cat5, 1 cat6, 0 cat7
 // ; CL prog 0/0: 6 sstall, 1 (ss), 0 systall, 0 (sy), 0 loops
 // 
 

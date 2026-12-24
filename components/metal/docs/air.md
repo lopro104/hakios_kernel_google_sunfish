@@ -1329,6 +1329,12 @@ index whose every cell holds a texture stored once (`scratch_ptr_table`, CMImagi
 inside a local. A write to one is refused. Metal's null texture is served in a kernel as in a draw. `plugin/tests/device/` has
 the programs that check these on the phone's GPU, pixel by pixel.
 
+**A grid counted in threads** (`dispatchThreads:`) may end inside a threadgroup; the groups at its far edges are smaller then.
+One dispatch has one group size on this GPU, so the runtime cuts the grid into up to eight (`CommandBuffer::dispatchThreads`),
+and a kernel finds itself in the whole through two driver parameters whose meaning is this front end's own (`air_to_nir.c`,
+`air_thread_position_in_grid`): `base_workgroup_id` is the piece's first thread, `work_dim` what the last groups lack. So
+`supportsNonUniformThreadgroupSize` is YES, which the camera's Portrait insists on.
+
 #### Vertex attributes: `[[stage_in]]`, and the design for the half that is not the frontend's
 
 A vertex shader gets its vertices one of two ways. Either it reads them out of a buffer it indexes

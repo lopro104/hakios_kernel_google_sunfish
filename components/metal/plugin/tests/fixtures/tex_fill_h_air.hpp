@@ -9,22 +9,22 @@ namespace hakios::metal::kernels {
 
 constexpr uint32_t tex_fill_h_air_words[] = {
     0x20101008, 0x46f009c3, 0x00003800, 0x2048800e,
-    0x00003c00, 0x2048800f, 0x100400c0, 0x421000c0,
-    0x00c300c0, 0x465000c3, 0x100800c0, 0x465000c5,
-    0x100500c1, 0x421000c1, 0x00c400c1, 0x465000c4,
-    0x100900c1, 0x465000c6, 0x201000c3, 0x46d000c3,
+    0x00003c00, 0x2048800f, 0x100800c0, 0x465000c5,
+    0x100900c1, 0x465000c6, 0x00c300c0, 0x465000c3,
+    0x00c400c1, 0x465000c4, 0x201000c3, 0x46d000c3,
     0x201000c0, 0x46f000c0, 0x201000c4, 0x46d000c4,
     0x201000c1, 0x46f000c1, 0x00c500c3, 0x421000c3,
     0x00c01008, 0x465000c0, 0x00c600c4, 0x421000c4,
     0x00c11009, 0x465000c1, 0x201000c0, 0x46d000c0,
     0x201000c1, 0x46d000c1, 0x00c300c0, 0x421000c0,
-    0x00c400c1, 0x421000c1, 0x000000c0, 0x42101003,
-    0x000100c1, 0x42180004, 0x00000003, 0x208c4005,
+    0x00c400c1, 0x421000c1, 0x100400c0, 0x67801003,
+    0x100580c1, 0x67808004, 0x00000003, 0x208c4005,
     0x00000004, 0x208c4008, 0x00000000, 0x00000100,
     0x10100005, 0x40700005, 0x10110008, 0x40780008,
     0x00000005, 0x2084000c, 0x00000008, 0x2084000d,
     0x00000000, 0x00000500, 0x03677a00, 0xc020000c,
     0x00000000, 0x03000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -41,7 +41,7 @@ constexpr uint32_t tex_fill_h_air_immediates[] = {
 constexpr Kernel tex_fill_h_air = {
     /* .words = */ tex_fill_h_air_words,
     /* .numWords = */ 96,
-    /* .instrlen = */ 3,
+    /* .instrlen = */ 2,
     /* .constlen = */ 8,
     /* .maxReg = */ 2,
     /* .maxHalfReg = */ -1,
@@ -142,18 +142,16 @@ define void @tex_fill_h(ptr addrspace(1) %out, <2 x i32> %gid) local_unnamed_add
 // ;   driver_params              c0.x (4 vec4)
 // ; ubo_state:
 // ;   num_enabled:      0
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // @const(c4.x)	0x3c800000, 0x3d000000, 0xd0d0d0d0, 0xd0d0d0d0
 // (rpt1)shr.b r48.w, (r)c2.x, 16
 // mov.u16u16 hr3.z, 14336
 // mov.u16u16 hr3.w, 15360
-// add.u r48.x, r48.x, c1.x
-// mull.u r48.w, r48.x, r48.w
 // mull.u r49.y, r48.x, c2.x
-// add.u r48.y, r48.y, c1.y
-// mull.u r49.x, r48.y, r49.x
 // mull.u r49.z, r48.y, c2.y
+// mull.u r48.w, r48.x, r48.w
+// mull.u r49.x, r48.y, r49.x
 // shl.b r48.w, r48.w, 16
 // shr.b r48.x, r48.x, 16
 // shl.b r49.x, r49.x, 16
@@ -166,8 +164,8 @@ define void @tex_fill_h(ptr addrspace(1) %out, <2 x i32> %gid) local_unnamed_add
 // shl.b r48.y, r48.y, 16
 // add.u r48.x, r48.x, r48.w
 // add.u r48.y, r48.y, r49.x
-// (ss)add.u r0.w, r48.x, r0.x
-// (nop2) add.u r1.x, r48.y, r0.y
+// (ss)sad.s32 r0.w, r48.x, r0.x, c1.x
+// (nop2) sad.s32 r1.x, r48.y, r0.y, c1.y
 // cov.u32f32 (even)r1.y, r0.w
 // cov.u32f32 (even)r2.x, r1.x
 // (rpt1)nop
@@ -182,22 +180,11 @@ define void @tex_fill_h(ptr addrspace(1) %out, <2 x i32> %gid) local_unnamed_add
 // nop
 // nop
 // nop
-// nop
-// nop
-// nop
-// nop
-// nop
-// nop
-// nop
-// nop
-// nop
-// nop
-// nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 44 instr, 12 nops, 32 non-nops, 2 mov, 4 cov, 96 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 42 instr, 12 nops, 30 non-nops, 2 mov, 4 cov, 70 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 3 full, 8 constlen
-// ; CL prog 0/0: 13 cat0, 6 cat1, 24 cat2, 0 cat3, 0 cat4, 0 cat5, 1 cat6, 0 cat7
+// ; CL prog 0/0: 13 cat0, 6 cat1, 20 cat2, 2 cat3, 0 cat4, 0 cat5, 1 cat6, 0 cat7
 // ; CL prog 0/0: 6 sstall, 1 (ss), 0 systall, 0 (sy), 0 loops
 // 
 

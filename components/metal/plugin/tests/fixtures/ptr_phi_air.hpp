@@ -8,35 +8,27 @@
 namespace hakios::metal::kernels {
 
 constexpr uint32_t ptr_phi_air_words[] = {
-    0x20101008, 0x46f000c3, 0x100400c0, 0x421000c0,
-    0x00c300c0, 0x465000c3, 0x100800c0, 0x465000c4,
-    0x201000c3, 0x46d000c3, 0x201000c0, 0x46f000c0,
-    0x00c400c3, 0x421000c3, 0x00c01008, 0x465000c0,
-    0x201000c0, 0x46d000c0, 0x00c300c0, 0x421000c0,
-    0x000000c0, 0x42181800, 0x20020000, 0x46d00003,
-    0x20010000, 0x43900005, 0x20010000, 0x46d00008,
-    0x20030000, 0x46d00004, 0x21000003, 0x42180006,
-    0x20040004, 0x42100004, 0x00068003, 0x64828003,
-    0x20020004, 0x46f00004, 0x20020003, 0x46f80803,
-    0x00000000, 0x00000200, 0x03618000, 0xc0260007,
-    0x08674000, 0xd0260207, 0x0061b000, 0xc0260009,
-    0x000a0009, 0x52180809, 0x000c8009, 0x67858809,
-    0x00000000, 0x00000200, 0x04674000, 0xc0260209,
-    0x00000000, 0x03000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x20101008, 0x46f000c3, 0x100800c0, 0x465000c4,
+    0x00c300c0, 0x465000c3, 0x201000c3, 0x46d000c3,
+    0x201000c0, 0x46f000c0, 0x00c400c3, 0x421000c3,
+    0x00c01008, 0x465000c0, 0x201000c0, 0x46d000c0,
+    0x00c300c0, 0x421000c0, 0x100480c0, 0x67801800,
+    0x20020000, 0x46d00003, 0x20010000, 0x43900005,
+    0x20010000, 0x46d00008, 0x20030000, 0x46d00004,
+    0x21000003, 0x42180006, 0x20040004, 0x42100004,
+    0x00068003, 0x64828003, 0x20020004, 0x46f00004,
+    0x20020003, 0x46f80803, 0x00000000, 0x00000200,
+    0x03618000, 0xc0260007, 0x08674000, 0xd0260207,
+    0x0061b000, 0xc0260009, 0x000a0009, 0x52180809,
+    0x000c8009, 0x67858809, 0x00000000, 0x00000200,
+    0x04674000, 0xc0260209, 0x00000000, 0x03000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
 };
 
 constexpr Kernel ptr_phi_air = {
     /* .words = */ ptr_phi_air_words,
-    /* .numWords = */ 96,
+    /* .numWords = */ 64,
     /* .instrlen = */ 2,
     /* .constlen = */ 4,
     /* .maxReg = */ 3,
@@ -162,19 +154,18 @@ done:
 // ;   driver_params              c0.x (4 vec4)
 // ; ubo_state:
 // ;   num_enabled:      0
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // shr.b r48.w, c2.x, 16
-// add.u r48.x, r48.x, c1.x
-// mull.u r48.w, r48.x, r48.w
 // mull.u r49.x, r48.x, c2.x
+// mull.u r48.w, r48.x, r48.w
 // shl.b r48.w, r48.w, 16
 // shr.b r48.x, r48.x, 16
 // add.u r48.w, r48.w, r49.x
 // mull.u r48.x, c2.x, r48.x
 // shl.b r48.x, r48.x, 16
 // add.u r48.x, r48.x, r48.w
-// (ss)(nop3) add.u r0.x, r48.x, r0.x
+// (ss)(nop3) sad.s32 r0.x, r48.x, r0.x, c1.x
 // shl.b r0.w, r0.x, 2
 // and.b r1.y, r0.x, 1
 // shl.b r2.x, r0.x, 1
@@ -198,10 +189,10 @@ done:
 // nop
 // nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 49 instr, 22 nops, 27 non-nops, 0 mov, 0 cov, 66 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 48 instr, 22 nops, 26 non-nops, 0 mov, 0 cov, 64 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 4 full, 4 constlen
-// ; CL prog 0/0: 23 cat0, 0 cat1, 20 cat2, 2 cat3, 0 cat4, 0 cat5, 4 cat6, 0 cat7
+// ; CL prog 0/0: 23 cat0, 0 cat1, 18 cat2, 3 cat3, 0 cat4, 0 cat5, 4 cat6, 0 cat7
 // ; CL prog 0/0: 6 sstall, 1 (ss), 174 systall, 2 (sy), 0 loops
 // 
 

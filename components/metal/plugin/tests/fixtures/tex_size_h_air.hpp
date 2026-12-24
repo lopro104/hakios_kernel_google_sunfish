@@ -13,23 +13,23 @@ constexpr uint32_t tex_size_h_air_words[] = {
     0x00000007, 0xa2805104, 0x00000004, 0x300cc0c3,
     0x000000c3, 0x208c50c3, 0x00000000, 0x00001000,
     0x01800186, 0xc7060010, 0x00000000, 0x14021000,
-    0x20101008, 0x4ef009c4, 0x100400c0, 0x421000c0,
-    0x100500c1, 0x421000c1, 0x00c400c0, 0x465000c4,
-    0x100800c0, 0x465000c6, 0x00c500c1, 0x465000c5,
-    0x100900c1, 0x465000c7, 0x00000000, 0x204cc005,
+    0x20101008, 0x4ef009c4, 0x100800c0, 0x465000c6,
+    0x100900c1, 0x465000c7, 0x00c400c0, 0x465000c4,
+    0x00c500c1, 0x465000c5, 0x00000000, 0x204cc005,
     0x201000c4, 0x46d000c4, 0x201000c0, 0x46f000c0,
     0x201000c5, 0x46d000c5, 0x201000c1, 0x46f000c1,
     0x00c600c4, 0x421000c4, 0x00c01008, 0x465000c0,
     0x00c700c5, 0x421000c5, 0x00c11009, 0x465000c1,
     0x201000c0, 0x46d000c0, 0x201000c1, 0x46d000c1,
     0x00c400c0, 0x421000c0, 0x00c500c1, 0x421000c1,
-    0x000000c0, 0x42101006, 0x000100c1, 0x42180007,
+    0x100400c0, 0x67801006, 0x100580c1, 0x67808007,
     0x00000006, 0x208c4008, 0x00000007, 0x208c400b,
     0x00000000, 0x00000100, 0x10200008, 0x40700009,
     0x1020000b, 0x4078080a, 0x00000000, 0x00000200,
     0x00000a13, 0xa1400f18, 0x10100018, 0x50600b1c,
     0x00000000, 0x00000500, 0x06677a00, 0xc020021c,
     0x00000000, 0x03000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
 };
@@ -145,8 +145,8 @@ define void @tex_size_h(ptr addrspace(1) %in, ptr addrspace(2) %s, ptr addrspace
 // ;   preamble                   c4.x (4 vec4)
 // ; ubo_state:
 // ;   num_enabled:      0
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // @const(c8.x)	0x3c800000, 0xd0d0d0d0, 0xd0d0d0d0, 0xd0d0d0d0
 // shps #l10
 // getone #l10
@@ -160,12 +160,10 @@ define void @tex_size_h(ptr addrspace(1) %in, ptr addrspace(2) %s, ptr addrspace
 // (sy)(ss)shpe
 // l10:
 // (jp)(rpt1)shr.b r49.x, (r)c2.x, 16
-// add.u r48.x, r48.x, c1.x
-// add.u r48.y, r48.y, c1.y
-// mull.u r49.x, r48.x, r49.x
 // mull.u r49.z, r48.x, c2.x
-// mull.u r49.y, r48.y, r49.y
 // mull.u r49.w, r48.y, c2.y
+// mull.u r49.x, r48.x, r49.x
+// mull.u r49.y, r48.y, r49.y
 // mov.u32u32 r1.y, 0
 // shl.b r49.x, r49.x, 16
 // shr.b r48.x, r48.x, 16
@@ -179,8 +177,8 @@ define void @tex_size_h(ptr addrspace(1) %in, ptr addrspace(2) %s, ptr addrspace
 // shl.b r48.y, r48.y, 16
 // add.u r48.x, r48.x, r49.x
 // add.u r48.y, r48.y, r49.y
-// (ss)add.u r1.z, r48.x, r0.x
-// (nop2) add.u r1.w, r48.y, r0.y
+// (ss)sad.s32 r1.z, r48.x, r0.x, c1.x
+// (nop2) sad.s32 r1.w, r48.y, r0.y, c1.y
 // cov.u32f32 (even)r2.x, r1.z
 // cov.u32f32 (even)r2.w, r1.w
 // (rpt1)nop
@@ -197,11 +195,13 @@ define void @tex_size_h(ptr addrspace(1) %in, ptr addrspace(2) %s, ptr addrspace
 // nop
 // nop
 // nop
+// nop
+// nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 50 instr, 16 nops, 34 non-nops, 1 mov, 2 cov, 96 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 48 instr, 16 nops, 32 non-nops, 1 mov, 2 cov, 96 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 4 full, 12 constlen
-// ; CL prog 0/0: 17 cat0, 3 cat1, 28 cat2, 0 cat3, 0 cat4, 1 cat5, 1 cat6, 0 cat7
+// ; CL prog 0/0: 17 cat0, 3 cat1, 24 cat2, 2 cat3, 0 cat4, 1 cat5, 1 cat6, 0 cat7
 // ; CL prog 0/0: 6 sstall, 1 (ss), 39 systall, 1 (sy), 0 loops
 // ; 15 preamble instr, 0 early-preamble
 // 

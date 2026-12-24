@@ -103,6 +103,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     static const char* const axis = "xyz";
     const std::vector<Binding>& buffers = bindings.buffers;
     // --- the grid ---
+    const uint32_t* grid = o.gridGroups[0] != 0 ? o.gridGroups : groups;   // the whole one's, for a piece of it
     uint64_t threads = 1;
     for (int i = 0; i < 3; i++) {
         if (indirect == 0 && groups[i] == 0) {
@@ -373,7 +374,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (at < 0 || uint64_t(at) + 2 >= imm.size()) {
             return refuse(why, std::string(k.name) + ": the work group count's slot is outside its constants");
         }
-        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = groups[i];
+        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = grid[i];
         if (indirect != 0 && k.numwgConstRegid % 4 != 0) {
             // the counts reach the slot by a vec4 load of the copy (below), so the slot has to be a vec4's start
             return refuse(why, std::string(k.name) + ": its work group count is at c" + n(k.numwgConstRegid / 4) + "." + "xyzw"[k.numwgConstRegid % 4] +
@@ -384,9 +385,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (immUnits != 0 && k.immediatesOffsetVec4 + immUnits > k.constlen) {
         return refuse(why, std::string(k.name) + ": " + n(immUnits) + " vec4 of constants at " + n(k.immediatesOffsetVec4) + " run past its constlen of " + n(k.constlen));
     }
+    // work_dim and base_group say where a piece of an uneven grid lies, in the front end's own meaning of the two
+    // (air_to_nir.c, air_thread_position_in_grid): both 0 for a whole one.
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
     // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    uint32_t params[16] = {grid[0], grid[1], grid[2], o.lacking[0] | o.lacking[1] << 10 | o.lacking[2] << 20,
+                           o.firstThread[0], o.firstThread[1], o.firstThread[2], subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
@@ -672,6 +676,41 @@ bool CommandBuffer::dispatch(const Kernel& k, const uint32_t groups[3], const ui
 bool CommandBuffer::dispatch(const Kernel& k, const uint32_t groups[3], const uint32_t* local, const Bindings& bindings,
                              const uint32_t* immediates, const compute::Options& options) {
     return dispatchAny(k, groups, nullptr, 0, local, bindings, immediates, options);
+}
+
+// A grid counted in threads. Metal lets it end inside a threadgroup: the groups at the far edges are smaller then. One
+// dispatch has one group size here, so the grid is cut along each axis into its full groups and the rest: up to eight
+// dispatches, two or four in practice, each told where it lies (compute::Options::firstThread).
+bool CommandBuffer::dispatchThreads(const Kernel& k, const uint32_t threads[3], const uint32_t local[3], const Bindings& bindings,
+                                    const uint32_t* immediates, const compute::Options& options) {
+    struct Part {
+        uint32_t groups, local, first, lacking;
+    } part[3][2];
+    uint32_t parts[3] = {0, 0, 0}, grid[3];
+    for (int i = 0; i < 3; i++) {
+        if (threads[i] == 0 || local[i] == 0 || local[i] > compute::kMaxLocalThreads) {
+            return refuseWork("a grid of " + std::to_string(threads[i]) + " threads in groups of " + std::to_string(local[i]) + " along " + "xyz"[i]);
+        }
+        const uint32_t full = threads[i] / local[i], rest = threads[i] % local[i];
+        grid[i] = full + (rest != 0);
+        if (full != 0) part[i][parts[i]++] = {full, local[i], 0, rest != 0 ? local[i] - rest : 0};
+        if (rest != 0) part[i][parts[i]++] = {1, rest, full * local[i], 0};
+    }
+    for (uint32_t z = 0; z < parts[2]; z++) {
+        for (uint32_t y = 0; y < parts[1]; y++) {
+            for (uint32_t x = 0; x < parts[0]; x++) {
+                const Part* const p[3] = {&part[0][x], &part[1][y], &part[2][z]};
+                compute::Options o = options;
+                uint32_t groups[3], size[3];
+                for (int i = 0; i < 3; i++) {
+                    groups[i] = p[i]->groups, size[i] = p[i]->local;
+                    o.gridGroups[i] = grid[i], o.firstThread[i] = p[i]->first, o.lacking[i] = p[i]->lacking;
+                }
+                if (!dispatchAny(k, groups, nullptr, 0, size, bindings, immediates, o)) return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool CommandBuffer::dispatchIndirect(const Kernel& k, const Buffer& args, uint64_t offset, const uint32_t* local, const Bindings& bindings,

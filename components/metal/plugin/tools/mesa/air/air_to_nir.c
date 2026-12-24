@@ -2006,6 +2006,48 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.patch_id", AIR_SV_PATCH_ID },
 };
 
+/*
+ * A grid of threads that does not divide into its threadgroups has smaller groups at its far edges. This GPU runs one
+ * group size a dispatch, so the runtime cuts such a grid into up to eight dispatches (CommandBuffer::dispatchThreads),
+ * and each finds itself in the whole through two of ir3's driver parameters, of which this front end is the only user:
+ *
+ *   load_base_workgroup_id   the piece's first THREAD in the grid, not its first group: 0 along an axis the piece has
+ *                            from the start (every other dispatch is that along all three)
+ *   load_work_dim            along such an axis, the threads the last group lacks: ten bits an axis, x lowest
+ *   load_num_workgroups      the groups of the whole grid
+ *   load_workgroup_size      the piece's own group, which is what [[threads_per_threadgroup]] is there in Metal
+ *
+ * A piece at the edge is one group along its axis, the grid's last. nir_load_global_invocation_id is not used: NIR
+ * multiplies the base by the group's size in it.
+ */
+nir_def *
+air_thread_position_in_grid(struct air_ctx *c)
+{
+   nir_def *at = nir_iadd(&c->b, nir_imul(&c->b, nir_load_workgroup_id(&c->b), nir_load_workgroup_size(&c->b)),
+                          nir_load_local_invocation_id(&c->b));
+   return nir_iadd(&c->b, at, nir_load_base_workgroup_id(&c->b, 32));
+}
+
+nir_def *
+air_threadgroup_position_in_grid(struct air_ctx *c)
+{
+   nir_def *edge = nir_ine_imm(&c->b, nir_load_base_workgroup_id(&c->b, 32), 0);
+   nir_def *last = nir_iadd_imm(&c->b, nir_load_num_workgroups(&c->b), -1);
+   return nir_iadd(&c->b, nir_load_workgroup_id(&c->b), nir_bcsel(&c->b, edge, last, nir_imm_zero(&c->b, 3, 32)));
+}
+
+nir_def *
+air_threads_per_grid(struct air_ctx *c)
+{
+   nir_def *base = nir_load_base_workgroup_id(&c->b, 32), *size = nir_load_workgroup_size(&c->b);
+   nir_def *lack = nir_load_work_dim(&c->b);
+   nir_def *lacks = nir_vec3(&c->b, nir_iand_imm(&c->b, lack, 0x3ff),
+                             nir_iand_imm(&c->b, nir_ushr_imm(&c->b, lack, 10), 0x3ff),
+                             nir_iand_imm(&c->b, nir_ushr_imm(&c->b, lack, 20), 0x3ff));
+   nir_def *whole = nir_isub(&c->b, nir_imul(&c->b, nir_load_num_workgroups(&c->b), size), lacks);
+   return nir_bcsel(&c->b, nir_ine_imm(&c->b, base, 0), nir_iadd(&c->b, base, size), whole);
+}
+
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
 {
@@ -2020,14 +2062,13 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
    case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
-   case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
+   case AIR_SV_THREAD_POS_GRID: return air_thread_position_in_grid(c);
    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
-   case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
+   case AIR_SV_TG_POS_GRID: return air_threadgroup_position_in_grid(c);
    case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
-   case AIR_SV_THREADS_PER_GRID:
-      return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
+   case AIR_SV_THREADS_PER_GRID: return air_threads_per_grid(c);
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
@@ -3222,7 +3263,7 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
                           "this fetch does not decode", (unsigned)loc, a->format);
 
    /* (at the top of the entry point, where the parameters are read) */
-   nir_def *gid = nir_load_global_invocation_id(&c->b, 32);
+   nir_def *gid = air_thread_position_in_grid(c);
    nir_def *index;
    switch (l->step_function) {
    case 0: index = nir_imm_int(&c->b, 0); break;                        /* constant */

@@ -11,19 +11,19 @@ constexpr uint32_t tg_arg_air_words[] = {
     0x20101008, 0x46f000c3, 0x20010000, 0x42100007,
     0x10100000, 0x42100003, 0x20020000, 0x46d00004,
     0x10110000, 0x42100005, 0x203f0007, 0x43900007,
-    0x20070000, 0x46d00006, 0x100400c0, 0x421000c0,
-    0x00c300c0, 0x465000c3, 0x100800c0, 0x465800c4,
+    0x20070000, 0x46d00006, 0x100800c0, 0x465800c4,
     0x20020007, 0x46d00008, 0x20070007, 0x46d00007,
     0x01800006, 0xc1060900, 0x00000000, 0x00000100,
     0x0180020a, 0xc1060d00, 0x00000000, 0xe09a0000,
     0x00000000, 0x00001000, 0x00000000, 0xf0420000,
-    0x201000c3, 0x56d810c3, 0x01820001, 0xc0460009,
+    0x00c300c0, 0x565810c3, 0x01820001, 0xc0460009,
     0x00000000, 0x00000000, 0x0181c201, 0xc046000a,
-    0x201000c0, 0x46f000c0, 0x00c400c3, 0x421000c3,
-    0x00c01008, 0x465000c0, 0x201000c0, 0x46d000c0,
-    0x00c300c0, 0x421000c0, 0x000000c0, 0x42181800,
-    0x20010000, 0x46d80800, 0x00000000, 0x00000200,
-    0x00675000, 0xc0260009, 0x00000000, 0x03000000,
+    0x201000c3, 0x46d000c3, 0x201000c0, 0x46f000c0,
+    0x00c400c3, 0x421000c3, 0x00c01008, 0x465000c0,
+    0x201000c0, 0x46d000c0, 0x00c300c0, 0x421000c0,
+    0x100480c0, 0x67801800, 0x20010000, 0x46d80800,
+    0x00000000, 0x00000200, 0x00675000, 0xc0260009,
+    0x00000000, 0x03000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -166,8 +166,6 @@ define void @tg_arg(ptr addrspace(1) %out, ptr addrspace(3) %t, i32 %lid, i32 %g
 // add.u r1.y, r0.x, c4.y
 // and.b r1.w, r1.w, 63
 // shl.b r1.z, r0.x, 7
-// add.u r48.x, r48.x, c1.x
-// mull.u r48.w, r48.x, r48.w
 // (nop2) mull.u r49.x, r48.x, c2.x
 // shl.b r2.x, r1.w, 2
 // shl.b r1.w, r1.w, 7
@@ -177,16 +175,17 @@ define void @tg_arg(ptr addrspace(1) %out, ptr addrspace(3) %t, i32 %lid, i32 %g
 // fence.r.w
 // (ss)nop
 // (sy)bar.g
-// (sy)(ss)(nop2) shl.b r48.w, r48.w, 16
+// (sy)(ss)(nop2) mull.u r48.w, r48.x, r48.w
 // ldl.u32 r2.y, l[r2.x], 1
 // nop
 // ldl.u32 r2.z, l[r1.w+256], 1
+// shl.b r48.w, r48.w, 16
 // shr.b r48.x, r48.x, 16
 // add.u r48.w, r48.w, r49.x
 // mull.u r48.x, c2.x, r48.x
 // shl.b r48.x, r48.x, 16
 // add.u r48.x, r48.x, r48.w
-// (ss)(nop3) add.u r0.x, r48.x, r0.x
+// (ss)(nop3) sad.s32 r0.x, r48.x, r0.x, c1.x
 // (nop3) shl.b r0.x, r0.x, 1
 // (rpt2)nop
 // stib.b.untyped.1d.u32.2.imm r2.y, r0.x, 0
@@ -197,9 +196,9 @@ define void @tg_arg(ptr addrspace(1) %out, ptr addrspace(3) %t, i32 %lid, i32 %g
 // nop
 // ; CL: outputs:
 // ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
-// ; CL prog 0/0: 45 instr, 17 nops, 28 non-nops, 0 mov, 0 cov, 72 dwords
+// ; CL prog 0/0: 44 instr, 17 nops, 27 non-nops, 0 mov, 0 cov, 70 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 3 full, 8 constlen
-// ; CL prog 0/0: 18 cat0, 0 cat1, 20 cat2, 0 cat3, 0 cat4, 0 cat5, 5 cat6, 2 cat7
+// ; CL prog 0/0: 18 cat0, 0 cat1, 18 cat2, 1 cat3, 0 cat4, 0 cat5, 5 cat6, 2 cat7
 // ; CL prog 0/0: 6 sstall, 3 (ss), 0 systall, 2 (sy), 0 loops
 // 
 

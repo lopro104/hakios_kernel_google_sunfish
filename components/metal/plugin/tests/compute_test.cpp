@@ -306,6 +306,38 @@ TEST(a_dispatch_of_the_air_kernel_uploads_what_ir3_asks_for) {
     CHECK(allWords(*out, 0xcccccccc));
 }
 
+// A grid counted in threads goes in as many dispatches as it has kinds of group: one where the group divides it, two for
+// each axis it does not, the last one the corner's (what each thread is told of itself is tests/device/grid.m's to check).
+// Its twins: nothing to run, and a group past the GPU's, are refused.
+TEST(a_grid_its_threadgroups_do_not_divide_is_cut_into_pieces) {
+    const struct { uint32_t grid[3], local[3], dispatches, last[3]; } cases[] = {
+        {{128, 1, 1}, {64, 1, 1}, 1, {64, 1, 1}}, {{100, 1, 1}, {64, 1, 1}, 2, {36, 1, 1}}, {{7, 1, 1}, {64, 1, 1}, 1, {7, 1, 1}},
+        {{61, 47, 1}, {16, 16, 1}, 4, {13, 15, 1}}, {{13, 11, 5}, {4, 4, 4}, 8, {1, 3, 1}}, {{16, 47, 1}, {16, 16, 1}, 2, {16, 15, 1}}};
+    for (const auto& k : cases) {
+        Rig r;
+        auto out = buffer(r, 65536, 0);
+        auto c = buffer(r, 64, 0x5678);
+        auto cb = r.queue->commandBuffer();
+        Bindings b;
+        b.buffers = {Binding{out.get(), 0}, Binding{c.get(), 0}};
+        CHECK(cb->dispatchThreads(kernels::fill_id_air, k.grid, k.local, b));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        FakeGpu::Stats s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(s.dispatches, k.dispatches);
+        for (int i = 0; i < 3; i++) CHECK_EQ(s.lastDispatch.local[i], k.last[i]);
+    }
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    Bindings b;
+    b.buffers = {Binding{out.get(), 0}, Binding{out.get(), 0}};
+    const uint32_t none[3] = {5, 0, 1}, some[3] = {5, 5, 1}, local[3] = {4, 4, 1}, wide[3] = {2048, 1, 1};
+    CHECK(!r.queue->commandBuffer()->dispatchThreads(kernels::fill_id_air, none, local, b));
+    CHECK(!r.queue->commandBuffer()->dispatchThreads(kernels::fill_id_air, some, wide, b));
+}
+
 TEST(a_constant_shorter_than_its_pushed_range_is_read_from_the_objects_pages) {
     // fill_id's constant is 4 bytes; ir3 pushes 64 (whole vec4, padded) and the GPU reads all of them. A 4-byte buffer
     // is still a whole page of GPU memory, so the read faults nothing and the dispatch goes: this is what Metal's

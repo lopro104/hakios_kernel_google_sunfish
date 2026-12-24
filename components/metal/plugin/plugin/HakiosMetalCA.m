@@ -3674,6 +3674,10 @@ hm_shared_cache_parent(const char *dir)
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
 
+/* dispatchThreads: with a grid its threadgroups do not divide (dispatchThreads:threadsPerThreadgroup: below). The camera's
+ * Portrait asks this before it makes its renderer (PTRenderPipeline), and made none when it heard NO */
+- (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+
 /* No render target here is rotated: the RB writes rows as they lie, and a turned framebuffer is drawn upright and laid
  * in by the 2D engine (-newTextureWithDescriptor:iosurface:plane:). backboardd does not ask this before it makes one --
  * it set rotation 3 over the display surface with NO answered here as well -- so the answer is the truth for whoever
@@ -10540,11 +10544,12 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
+	[self hakiosDispatch:groups grid:MTLSizeMake(0, 0, 0) indirect:nil offset:0 threads:threads];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* the dispatches: GROUPS; or (GRID not 0) so many threads; or (ARGS not nil) the counts three words at OFFSET of ARGS, read
+ * by the GPU as it runs */
+- (void)hakiosDispatch:(MTLSize)groups grid:(MTLSize)grid indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
 {
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	hakios_metal_buffer *buffers[HM_MAX_BUFFERS];
@@ -10553,6 +10558,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	hakios_metal_sampler *samplers[HM_MAX_SAMPLERS];
 	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
+	const unsigned n[3] = { (unsigned)grid.width, (unsigned)grid.height, (unsigned)grid.depth };
 
 	if (_pipeline == nil) {
 		hm_print("refused: a dispatch with no pipeline state; the command buffer is failed\n");
@@ -10591,6 +10597,8 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	}
 	if (args != nil ? hakios_metal_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(HakiosMetalBuffer *)args hakiosBuffer], (uint64_t)offset, t,
 							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
+			: n[0] != 0 ? hakios_metal_cb_dispatch_threads(cb, [_pipeline hakiosKernel], n, t, buffers, offsets, _highest, textures,
+								       _highestTexture, samplers, _highestSampler) != 0
 			: hakios_metal_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
 						    samplers, _highestSampler) != 0) {
 		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
@@ -10600,18 +10608,22 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (hakios-metal has no partial-group support) */
+/* Metal counts threads here and threadgroups above; a grid that does not divide evenly has smaller groups at its edges,
+ * which hakios-metal runs as dispatches of their own */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
 	MTLSize groups;
 
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
+	if (size.width == 0 || size.height == 0 || size.depth == 0) {
+		hm_print("refused: a dispatch in threadgroups of %lux%lux%lu; the command buffer is failed\n",
 			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		hakios_metal_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
+		hakios_metal_cb_refuse([_commandBuffer hakiosCommandBuffer], "a threadgroup of no threads");
+		return;
+	}
+	if (threads.width % size.width != 0 || threads.height % size.height != 0 || threads.depth % size.depth != 0) {
+		if (threads.width != 0 && threads.height != 0 && threads.depth != 0) {
+			[self hakiosDispatch:MTLSizeMake(0, 0, 0) grid:threads indirect:nil offset:0 threads:size];
+		}
 		return;
 	}
 	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
@@ -10622,7 +10634,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self hakiosDispatch:MTLSizeMake(0, 0, 0) grid:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
 }
 
 /*

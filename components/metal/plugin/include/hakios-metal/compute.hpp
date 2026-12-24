@@ -134,6 +134,10 @@ struct Options {
     // A cap below a6xx::kInstrCacheSize (Mesa's instr_cache_size for this chip) on the program units CP_LOAD_STATE6
     // preloads; 0 is none. For a probe that has the GPU fetch the rest past the preload of a program that would fit.
     uint32_t preloadCap = 0;
+    // One piece of a grid whose threads do not fill its last groups (CommandBuffer::dispatchThreads): the grid's groups,
+    // the piece's first thread along each axis, and what the last group lacks along the axes the piece begins at 0 of.
+    // All zero (gridGroups[0] == 0): the dispatch is the whole grid.
+    uint32_t gridGroups[3] = {0, 0, 0}, firstThread[3] = {0, 0, 0}, lacking[3] = {0, 0, 0};
 };
 
 // The whole dispatch into STREAM: KERNEL over GROUPS work groups of LOCAL threads each, BUFFERS bound by index,

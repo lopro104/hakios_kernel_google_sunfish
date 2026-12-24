@@ -9,18 +9,18 @@ namespace hakios::metal::kernels {
 
 constexpr uint32_t tex_copy_air_words[] = {
     0x20101008, 0x46f009c3, 0x00000000, 0x204cc003,
-    0x100400c0, 0x421000c0, 0x00c300c0, 0x465000c3,
-    0x100800c0, 0x465000c5, 0x100500c1, 0x421000c1,
-    0x00c400c1, 0x465000c4, 0x100900c1, 0x465000c6,
+    0x100800c0, 0x465000c5, 0x100900c1, 0x465000c6,
+    0x00c300c0, 0x465000c3, 0x00c400c1, 0x465000c4,
     0x201000c3, 0x46d000c3, 0x201000c0, 0x46f000c0,
     0x201000c4, 0x46d000c4, 0x201000c1, 0x46f000c1,
     0x00c500c3, 0x421000c3, 0x00c01008, 0x465000c0,
     0x00c600c4, 0x421000c4, 0x00c11009, 0x465000c1,
     0x201000c0, 0x46d000c0, 0x201000c1, 0x46d000c1,
     0x00c300c0, 0x421000c0, 0x00c400c1, 0x421000c1,
-    0x000000c0, 0x42101004, 0x000100c1, 0x42180805,
+    0x100400c0, 0x67801004, 0x100580c1, 0x67808805,
     0x00000000, 0x00000200, 0x02000609, 0xa0403f06,
     0x04677a00, 0xd0260006, 0x00000000, 0x03000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -152,16 +152,14 @@ define void @tex_copy(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %gi
 // ;   driver_params              c0.x (4 vec4)
 // ; ubo_state:
 // ;   num_enabled:      0
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // (rpt1)shr.b r48.w, (r)c2.x, 16
 // mov.u32u32 r0.w, 0
-// add.u r48.x, r48.x, c1.x
-// mull.u r48.w, r48.x, r48.w
 // mull.u r49.y, r48.x, c2.x
-// add.u r48.y, r48.y, c1.y
-// mull.u r49.x, r48.y, r49.x
 // mull.u r49.z, r48.y, c2.y
+// mull.u r48.w, r48.x, r48.w
+// mull.u r49.x, r48.y, r49.x
 // shl.b r48.w, r48.w, 16
 // shr.b r48.x, r48.x, 16
 // shl.b r49.x, r49.x, 16
@@ -174,8 +172,8 @@ define void @tex_copy(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %gi
 // shl.b r48.y, r48.y, 16
 // add.u r48.x, r48.x, r48.w
 // add.u r48.y, r48.y, r49.x
-// (ss)add.u r1.x, r48.x, r0.x
-// (nop3) add.u r1.y, r48.y, r0.y
+// (ss)sad.s32 r1.x, r48.x, r0.x, c1.x
+// (nop3) sad.s32 r1.y, r48.y, r0.y, c1.y
 // (rpt2)nop
 // isaml (u32)(xyzw)r1.z, r1.x, r0.w, s#0, t#1
 // (sy)stib.b.typed.2d.u32.4.imm r1.z, r1.x, 0
@@ -186,11 +184,13 @@ define void @tex_copy(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %gi
 // nop
 // nop
 // nop
+// nop
+// nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 32 instr, 6 nops, 26 non-nops, 1 mov, 0 cov, 64 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 30 instr, 6 nops, 24 non-nops, 1 mov, 0 cov, 64 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 3 full, 4 constlen
-// ; CL prog 0/0: 7 cat0, 1 cat1, 22 cat2, 0 cat3, 0 cat4, 1 cat5, 1 cat6, 0 cat7
+// ; CL prog 0/0: 7 cat0, 1 cat1, 18 cat2, 2 cat3, 0 cat4, 1 cat5, 1 cat6, 0 cat7
 // ; CL prog 0/0: 6 sstall, 1 (ss), 39 systall, 1 (sy), 0 loops
 // 
 

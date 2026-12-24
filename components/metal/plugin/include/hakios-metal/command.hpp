@@ -102,6 +102,9 @@ public:
     // the same with textures and samplers (compute.hpp: Bindings); the textures' memory is used and kept as buffers are
     bool dispatch(const Kernel& kernel, const uint32_t groups[3], const uint32_t* local, const Bindings& bindings,
                   const uint32_t* immediates = nullptr, const compute::Options& options = compute::Options{});
+    // THREADS threads in groups of LOCAL, the groups at the far edges smaller where LOCAL does not divide it
+    bool dispatchThreads(const Kernel& kernel, const uint32_t threads[3], const uint32_t local[3], const Bindings& bindings,
+                         const uint32_t* immediates = nullptr, const compute::Options& options = compute::Options{});
     // the group counts three 32-bit words in ARGS at OFFSET (a multiple of 4), read when the GPU runs it
     bool dispatchIndirect(const Kernel& kernel, const Buffer& args, uint64_t offset, const uint32_t* local, const Bindings& bindings,
                           const uint32_t* immediates = nullptr, const compute::Options& options = compute::Options{});

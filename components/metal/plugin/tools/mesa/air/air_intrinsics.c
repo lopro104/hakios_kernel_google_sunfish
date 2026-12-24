@@ -703,11 +703,11 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       if (!a[0])
          return air_error(c, "intrinsic: air.%s without a dimension", op);
       nir_def *v = !strcmp(op, "get_local_size") ? nir_load_workgroup_size(&c->b)
-                 : !strcmp(op, "get_global_size")
-                    ? nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b))
+                 : !strcmp(op, "get_global_size") ? air_threads_per_grid(c)
                  : !strcmp(op, "get_local_id") ? nir_load_local_invocation_id(&c->b)
-                 : !strcmp(op, "get_global_id") ? nir_load_global_invocation_id(&c->b, 32)
-                 : !strcmp(op, "get_group_id") ? nir_load_workgroup_id(&c->b) : nir_load_num_workgroups(&c->b);
+                 : !strcmp(op, "get_global_id") ? air_thread_position_in_grid(c)
+                 : !strcmp(op, "get_group_id") ? air_threadgroup_position_in_grid(c)
+                                                  : nir_load_num_workgroups(&c->b);
       r = nir_u2uN(&c->b, nir_vector_extract(&c->b, v, nir_u2u32(&c->b, a[0])), air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "get_local_linear_id")) {
       r = nir_u2uN(&c->b, nir_load_local_invocation_index(&c->b), air_nir_bit_size(c, in->base.type));

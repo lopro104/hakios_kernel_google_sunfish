@@ -8,42 +8,50 @@
 namespace hakios::metal::kernels {
 
 constexpr uint32_t tex_sample_wide_air_words[] = {
-    0x0000001d, 0x03820000, 0x0000001c, 0x02820000,
-    0x00000008, 0x202cc0c3, 0x00000009, 0x202cc0c4,
-    0x20101008, 0x46f000c5, 0x20101009, 0x46f000c6,
-    0x20101000, 0x46f000c7, 0x20101001, 0x46f000c8,
-    0x00c31000, 0x465000c3, 0x00c41001, 0x465000c4,
+    0x0000001f, 0x03820000, 0x0000001e, 0x02820000,
+    0x00000003, 0x202cc0c3, 0x000003ff, 0x204cc0c4,
+    0x00000008, 0x202cc0c5, 0x00000009, 0x202cc0c6,
+    0x20101008, 0x46f000c7, 0x20101009, 0x46f000c8,
+    0x20101000, 0x46f000c9, 0x20101001, 0x46f000cc,
+    0x13ff300a, 0x646184c3, 0x00c41003, 0x439000c4,
     0x00c51000, 0x465000c5, 0x00c61001, 0x465000c6,
-    0x00c71008, 0x465000c7, 0x00c81009, 0x465000c8,
-    0x201000c5, 0x46d000c5, 0x201000c6, 0x46d000c6,
+    0x00c71000, 0x465000c7, 0x00c81001, 0x465000c8,
+    0x00c91008, 0x465000c9, 0x00cc1009, 0x465000cc,
     0x201000c7, 0x46d000c7, 0x201000c8, 0x46d000c8,
-    0x00c300c5, 0x421000c5, 0x00c500c7, 0x421000c9,
-    0x000000c9, 0x208c40cc, 0x00c400c6, 0x421000c6,
-    0x00c600c8, 0x421000c8, 0x000000c8, 0x208c40c8,
-    0x000000cc, 0x801010ca, 0x000000c8, 0x801000cb,
-    0x00000000, 0x00001000, 0x03800192, 0xc7060010,
-    0x00000000, 0x14021000, 0x20101008, 0x4ef009cd,
-    0x100400c0, 0x421000c0, 0x100500c1, 0x421000c1,
-    0x00cd00c0, 0x465000cd, 0x100800c0, 0x465000cf,
-    0x00ce00c1, 0x465000ce, 0x100900c1, 0x465000d0,
-    0x00000000, 0x204cc003, 0x00000010, 0x20244004,
-    0x201000cd, 0x46d000cd, 0x201000c0, 0x46f000c0,
-    0x201000ce, 0x46d000ce, 0x201000c1, 0x46f000c1,
-    0x00cf00cd, 0x421000cd, 0x00c01008, 0x465000c0,
-    0x00d000ce, 0x421000ce, 0x00c11009, 0x465000c1,
-    0x201000c0, 0x46d000c0, 0x201000c1, 0x46d000c1,
-    0x00cd00c0, 0x421000c0, 0x00ce00c1, 0x421000c1,
-    0x000000c0, 0x42101000, 0x000100c1, 0x42180001,
-    0x00000000, 0x208c4005, 0x00000001, 0x208c4008,
-    0x10100001, 0x4650080d, 0x28010005, 0x40100005,
-    0x28010008, 0x40100008, 0x000d0001, 0x61820804,
-    0x10110005, 0x40700005, 0x10120008, 0x40700008,
-    0x00041010, 0x61808801, 0x10200005, 0x40700005,
-    0x10200008, 0x40700008, 0x00000001, 0x42100801,
-    0x10210005, 0x40100006, 0x10210008, 0x40100007,
-    0x20020001, 0x46d80801, 0x00000000, 0x00000100,
-    0x0000060d, 0xa1401f09, 0x00000000, 0x00000000,
-    0x01677000, 0xd0260009, 0x00000000, 0x03000000,
+    0x201000c9, 0x46d000c9, 0x201000cc, 0x46d000cc,
+    0x00c500c7, 0x421000c7, 0x00c600c8, 0x421000c8,
+    0x00c700c9, 0x421000c9, 0x00c400c9, 0x425000ca,
+    0x00c800cc, 0x421000cc, 0x00c300cc, 0x425000cb,
+    0x00000000, 0x00001000, 0x02800194, 0xc7060010,
+    0x00000000, 0x14021000, 0x00000008, 0x282cc0cf,
+    0x00000009, 0x202cc0d0, 0x00000004, 0x202cc0d7,
+    0x00000005, 0x202cc0d8, 0x00cf1004, 0x421000cf,
+    0x00d01005, 0x421000d0, 0x20101008, 0x46f009cd,
+    0x100800c0, 0x465000d5, 0x100900c1, 0x465000d6,
+    0x00cd00c0, 0x465809d1, 0x201000d1, 0x46d009d3,
+    0x00d500d3, 0x421000d3, 0x00d600d4, 0x421000d4,
+    0x00000000, 0x204cc003, 0x101000cf, 0x64eb80cf,
+    0x000000cf, 0x208c40d9, 0x101100d0, 0x64ec00d0,
+    0x000000d0, 0x208c40d0, 0x201000c0, 0x46f000c0,
+    0x201000c1, 0x46f000c1, 0x00c01008, 0x465000c0,
+    0x00c11009, 0x465000c1, 0x201000c0, 0x46d000c0,
+    0x201000c1, 0x46d000c1, 0x00d300c0, 0x421000c0,
+    0x00d400c1, 0x421000c1, 0x000000d9, 0x801010d9,
+    0x000000d0, 0x801000d0, 0x100400c0, 0x67800000,
+    0x100500c1, 0x67808001, 0x000000cf, 0x200cc005,
+    0x00000000, 0x00000000, 0x00000000, 0x208c4004,
+    0x00000001, 0x208c4006, 0x00cf0001, 0x46500807,
+    0x28010004, 0x40100004, 0x28010006, 0x40100006,
+    0x00070001, 0x61828805, 0x00d90004, 0x40701004,
+    0x00d00006, 0x40700006, 0x000500cf, 0x61808801,
+    0x10200004, 0x40700004, 0x10200006, 0x40700006,
+    0x00000001, 0x42100801, 0x10210004, 0x40100008,
+    0x10210006, 0x40100009, 0x20020001, 0x46d80801,
+    0x00000000, 0x00000100, 0x00000611, 0xa1401f0a,
+    0x00000000, 0x00000000, 0x01677000, 0xd026000a,
+    0x00000000, 0x03000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -56,8 +64,8 @@ constexpr uint32_t tex_sample_wide_air_immediates[] = {
 
 constexpr Kernel tex_sample_wide_air = {
     /* .words = */ tex_sample_wide_air_words,
-    /* .numWords = */ 160,
-    /* .instrlen = */ 5,
+    /* .numWords = */ 192,
+    /* .instrlen = */ 6,
     /* .constlen = */ 12,
     /* .maxReg = */ 3,
     /* .maxHalfReg = */ -1,
@@ -161,81 +169,92 @@ define void @tex_sample_wide(ptr addrspace(1) %in, ptr addrspace(2) %s, ptr addr
 // ;   preamble                   c4.x (4 vec4)
 // ; ubo_state:
 // ;   num_enabled:      0
-// @in(r48.x)	in0 (wrmask=0x7)
-// @in(r0.x)	in1 (wrmask=0x7)
+// @in(r0.x)	in0 (wrmask=0x7)
+// @in(r48.x)	in1 (wrmask=0x7)
 // @const(c8.x)	0x40400000, 0xbf800000, 0xd0d0d0d0, 0xd0d0d0d0
-// shps #l29
-// getone #l29
-// mov.u32u32 r48.w, c2.x
-// mov.u32u32 r49.x, c2.y
-// shr.b r49.y, c2.x, 16
-// shr.b r49.z, c2.y, 16
-// shr.b r49.w, c0.x, 16
-// shr.b r50.x, c0.y, 16
-// mull.u r48.w, c0.x, r48.w
-// mull.u r49.x, c0.y, r49.x
+// shps #l31
+// getone #l31
+// mov.u32u32 r48.w, c0.w
+// mov.u32u32 r49.x, 1023
+// mov.u32u32 r49.y, c2.x
+// mov.u32u32 r49.z, c2.y
+// shr.b r49.w, c2.x, 16
+// shr.b r50.x, c2.y, 16
+// shr.b r50.y, c0.x, 16
+// shr.b r51.x, c0.y, 16
+// shrm r48.w, 10, r48.w, 1023
+// and.b r49.x, c0.w, r49.x
 // mull.u r49.y, c0.x, r49.y
 // mull.u r49.z, c0.y, r49.z
-// mull.u r49.w, c2.x, r49.w
-// mull.u r50.x, c2.y, r50.x
-// shl.b r49.y, r49.y, 16
-// shl.b r49.z, r49.z, 16
+// mull.u r49.w, c0.x, r49.w
+// mull.u r50.x, c0.y, r50.x
+// mull.u r50.y, c2.x, r50.y
+// mull.u r51.x, c2.y, r51.x
 // shl.b r49.w, r49.w, 16
 // shl.b r50.x, r50.x, 16
-// add.u r49.y, r49.y, r48.w
-// add.u r50.y, r49.w, r49.y
-// cov.u32f32 (even)r51.x, r50.y
-// add.u r49.z, r49.z, r49.x
+// shl.b r50.y, r50.y, 16
+// shl.b r51.x, r51.x, 16
+// add.u r49.w, r49.w, r49.y
 // add.u r50.x, r50.x, r49.z
-// cov.u32f32 (even)r50.x, r50.x
-// (ss)rcp r50.z, r51.x
-// rcp r50.w, r50.x
+// add.u r50.y, r50.y, r49.w
+// sub.u r50.z, r50.y, r49.x
+// add.u r51.x, r51.x, r50.x
+// sub.u r50.w, r51.x, r48.w
 // (ss)nop
-// stc.u32 c[16], r50.y, 3
+// stc.u32 c[16], r50.z, 2
 // (sy)(ss)shpe
-// l29:
-// (jp)(rpt1)shr.b r51.y, (r)c2.x, 16
-// add.u r48.x, r48.x, c1.x
-// add.u r48.y, r48.y, c1.y
-// mull.u r51.y, r48.x, r51.y
-// mull.u r51.w, r48.x, c2.x
-// mull.u r51.z, r48.y, r51.z
-// mull.u r52.x, r48.y, c2.y
+// l31:
+// (jp)mov.u32u32 r51.w, c2.x
+// mov.u32u32 r52.x, c2.y
+// mov.u32u32 r53.w, c1.x
+// mov.u32u32 r54.x, c1.y
+// add.u r51.w, c1.x, r51.w
+// add.u r52.x, c1.y, r52.x
+// (rpt1)shr.b r51.y, (r)c2.x, 16
+// mull.u r53.y, r48.x, c2.x
+// mull.u r53.z, r48.y, c2.y
+// (rpt1)mull.u r52.y, (r)r48.x, (r)r51.y
+// (rpt1)shl.b r52.w, (r)r52.y, 16
+// add.u r52.w, r52.w, r53.y
+// add.u r53.x, r53.x, r53.z
 // mov.u32u32 r0.w, 0
-// mov.f32f32 r1.x, c4.x
-// shl.b r51.y, r51.y, 16
+// sel.b32 r51.w, r51.w, r53.w, c4.x
+// cov.u32f32 (even)r54.y, r51.w
+// sel.b32 r52.x, r52.x, r54.x, c4.y
+// cov.u32f32 (even)r52.x, r52.x
 // shr.b r48.x, r48.x, 16
-// shl.b r51.z, r51.z, 16
 // shr.b r48.y, r48.y, 16
-// add.u r51.y, r51.y, r51.w
 // mull.u r48.x, c2.x, r48.x
-// add.u r51.z, r51.z, r52.x
 // mull.u r48.y, c2.y, r48.y
 // shl.b r48.x, r48.x, 16
 // shl.b r48.y, r48.y, 16
-// add.u r48.x, r48.x, r51.y
-// add.u r48.y, r48.y, r51.z
-// (ss)add.u r0.x, r48.x, r0.x
-// (nop2) add.u r0.y, r48.y, r0.y
-// cov.u32f32 (even)r1.y, r0.x
-// cov.u32f32 (even)r2.x, r0.y
-// (nop1) mull.u r3.y, r0.y, c4.x
-// add.f r1.y, r1.y, (0.5)
-// add.f r2.x, r2.x, (0.5)
-// (nop1) madsh.m16 r1.x, r0.y, r1.x, r3.y
-// mul.f r1.y, r1.y, c4.y
-// mul.f r2.x, r2.x, c4.z
-// (nop1) madsh.m16 r0.y, c4.x, r0.y, r1.x
-// mul.f r1.y, r1.y, c8.x
-// mul.f r2.x, r2.x, c8.x
+// add.u r48.x, r48.x, r52.w
+// add.u r48.y, r48.y, r53.x
+// (ss)rcp r54.y, r54.y
+// rcp r52.x, r52.x
+// sad.s32 r0.x, r48.x, r0.x, c1.x
+// sad.s32 r0.y, r48.y, r0.y, c1.y
+// mov.u32u32 r1.y, r51.w
+// nop
+// cov.u32f32 (even)r1.x, r0.x
+// cov.u32f32 (even)r1.z, r0.y
+// (nop1) mull.u r1.w, r0.y, r51.w
+// add.f r1.x, r1.x, (0.5)
+// add.f r1.z, r1.z, (0.5)
+// (nop1) madsh.m16 r1.y, r0.y, r1.y, r1.w
+// (ss)mul.f r1.x, r1.x, r54.y
+// mul.f r1.z, r1.z, r52.x
+// (nop1) madsh.m16 r0.y, r51.w, r0.y, r1.y
+// mul.f r1.x, r1.x, c8.x
+// mul.f r1.z, r1.z, c8.x
 // (nop1) add.u r0.y, r0.y, r0.x
-// add.f r1.z, r1.y, c8.y
-// add.f r1.w, r2.x, c8.y
+// add.f r2.x, r1.x, c8.y
+// add.f r2.y, r1.z, c8.y
 // (nop3) shl.b r0.y, r0.y, 2
 // (rpt1)nop
-// saml (f32)(xyzw)r2.y, r1.z, r0.w, s#0, t#0
+// saml (f32)(xyzw)r2.z, r2.x, r0.w, s#0, t#0
 // nop
-// (sy)stib.b.untyped.1d.u32.4.imm r2.y, r0.y, 0
+// (sy)stib.b.untyped.1d.u32.4.imm r2.z, r0.y, 0
 // end
 // nop
 // nop
@@ -245,13 +264,18 @@ define void @tex_sample_wide(ptr addrspace(1) %in, ptr addrspace(2) %s, ptr addr
 // nop
 // nop
 // nop
+// nop
+// nop
+// nop
+// nop
+// nop
 // ; CL: outputs:
-// ; CL: inputs: r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0) r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0)
-// ; CL prog 0/0: 54 instr, 12 nops, 42 non-nops, 2 mov, 2 cov, 160 dwords
+// ; CL: inputs: r0.x (SYSTEM_VALUE_LOCAL_INVOCATION_ID slot=40 cm=7,il=0,b=0) r48.x (SYSTEM_VALUE_WORKGROUP_ID slot=45 cm=7,il=0,b=0)
+// ; CL prog 0/0: 63 instr, 11 nops, 52 non-nops, 6 mov, 4 cov, 192 dwords
 // ; CL prog 0/0: 0 last-baryf, 0 last-helper, 0 half, 4 full, 12 constlen
-// ; CL prog 0/0: 13 cat0, 4 cat1, 33 cat2, 2 cat3, 0 cat4, 1 cat5, 1 cat6, 0 cat7
-// ; CL prog 0/0: 6 sstall, 1 (ss), 38 systall, 1 (sy), 0 loops
-// ; 29 preamble instr, 0 early-preamble
+// ; CL prog 0/0: 12 cat0, 10 cat1, 31 cat2, 6 cat3, 2 cat4, 1 cat5, 1 cat6, 0 cat7
+// ; CL prog 0/0: 6 sstall, 2 (ss), 38 systall, 1 (sy), 0 loops
+// ; 31 preamble instr, 0 early-preamble
 // 
 
 } // namespace hakios::metal::kernels

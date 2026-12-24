@@ -1298,6 +1298,16 @@ int hakios_metal_cb_dispatch2(hakios_metal_cb* cb, hakios_metal_kernel* k, const
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
 
+int hakios_metal_cb_dispatch_threads(hakios_metal_cb* cb, hakios_metal_kernel* k, const unsigned grid[3], const unsigned threads[3],
+                                     hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                     hakios_metal_texture* const* textures, unsigned textureCount,
+                                     hakios_metal_sampler* const* samplers, unsigned samplerCount) {
+    syncAll(cb);
+    const uint32_t g[3] = {grid[0], grid[1], grid[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+                        [&](const Bindings& b) { return cb->cb->dispatchThreads(k->kernel->kernel, g, t, b); });
+}
+
 int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffer* args, uint64_t argsOffset, const unsigned threads[3],
                                       hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                                       hakios_metal_texture* const* textures, unsigned textureCount,
