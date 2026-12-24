@@ -2,7 +2,8 @@
  * VideoToolbox's encoder for the phone's video hardware: H.264 and HEVC (8 bits, 4:2:0) by the kernel's HakiosVideo service
  * (drivers/iokit/BoardVideo.cpp, selectors 3 and 6 to 9; the SM7150's Venus: drivers/board/sm7150_venus_enc.h), for the
  * camera's films, screen recording and any app that writes a video. It is part of libhakios-videocodecd.dylib
- * (components/media/inject_videocodecd.c): videocodecd encodes for the others.
+ * (components/media/inject_videocodecd.c: videocodecd encodes for the others) and of libhakios-capture.dylib
+ * (components/camera/src/inject_capture.c: cameracaptured encodes its own).
  *
  * VideoToolbox takes hardware encoders first, whatever their rating, and goes on to the next one when a session does not
  * start: a size the core does not take is declined there. What shows only later -- a profile the core has not (10 bits), or
@@ -258,10 +259,12 @@ kernel_open(struct encoder *e)
 		PROP(0x2005025, 1), WORD(w->profile == 4 || w->profile == 0x40);        /* 8x8 transforms: high profiles */
 	}
 	PROP(0x200501d, 7), WORD(1), WORD(5), WORD(color[3]), WORD(1), WORD(color[0]), WORD(color[1]), WORD(color[2]);
-	if (w->min_qp > 0 || w->max_qp > 0 || w->quality >= 0) {
+	bool by_quality = w->quality >= 0 && w->rate <= 0;             /* (with a bit rate as well, the bit rate it is) */
+
+	if (w->min_qp > 0 || w->max_qp > 0 || by_quality) {
 		int q = 51 - (int)(w->quality * 41 + 0.5);              /* 1: 10, 0.75: 20, 0.5: 30 */
-		int low = w->min_qp > 0 ? w->min_qp : w->quality >= 0 ? q : 1;
-		int high = w->max_qp > 0 ? w->max_qp : w->quality >= 0 ? q : 51;
+		int low = w->min_qp > 0 ? w->min_qp : by_quality ? q : 1;
+		int high = w->max_qp > 0 ? w->max_qp : by_quality ? q : 51;
 
 		PROP(0x2005009, 16);
 		WORD(low * 0x10101), WORD(0), WORD(7), WORD(0), WORD(0), WORD(0);
@@ -1063,7 +1066,7 @@ create_instance(FourCharCode codec, CFAllocatorRef allocator, VTVideoEncoderRef 
 	return status;
 }
 
-/* registers the encoder in this process (videocodecd), when the phone has the hardware */
+/* registers the encoder in this process, when the phone has the hardware */
 __attribute__((visibility("hidden"))) void
 hakios_video_encoder_register(void)
 {

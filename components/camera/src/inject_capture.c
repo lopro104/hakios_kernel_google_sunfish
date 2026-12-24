@@ -520,10 +520,13 @@ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, _
 }
 
 /*
- * The photograph's encoder: HEIC is HEVC, and VideoToolbox here has only the iPhone's hardware HEVC encoders.
+ * The encoders. A film's is the phone's video hardware (components/video/video_encoder.c, as in videocodecd: the capture
+ * graph's sessions are this process's own). A photograph's: HEIC is HEVC, and VideoToolbox here has only the iPhone's.
  * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
  * registered here, as the codec registers its decoder.
  */
+extern void hakios_video_encoder_register(void);
+
 static void
 register_hevc_encoder(void)
 {
@@ -611,6 +614,7 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
+	hakios_video_encoder_register();
 	register_hevc_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
