@@ -383,9 +383,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                         "served");
         return false;
     }
-    if (info->depth && (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget) {
+    if (info->depth && (desc.usage & ~(kTextureUsageRead | kTextureUsageWrite)) != kTextureUsageRenderTarget) {
         // a depth texture is an attachment the RB writes, and may be sampled (a shadow map): the TP reads the tiled layout
-        // as fdl6_view_init describes it (sampledDescriptor); a store into it would need the tiled IBO, which is not here
+        // as fdl6_view_init describes it (sampledDescriptor). Shader write means nothing here -- Metal has no writable
+        // depth texture type -- but the camera's Portrait asks for it all the same (usage 7): Texture::make drops it
         refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) +
                         ": a depth texture is tiled (TILE6_3) and is served as a render target (4), sampled too (5), not stored");
         return false;
@@ -471,7 +472,9 @@ const Sampler* samplerById(uint64_t id) {
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
 }
 
-std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {
+std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& asked, std::string* why) {
+    TextureDesc desc = asked;
+    if (const FormatInfo* f = formatInfo(desc.format); f != nullptr && f->depth) desc.usage &= ~kTextureUsageWrite;
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     if (!plan(desc, &info, &pitch, &bytes, why)) {

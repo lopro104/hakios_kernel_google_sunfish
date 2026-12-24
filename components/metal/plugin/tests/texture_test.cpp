@@ -844,9 +844,13 @@ TEST(a_multisample_depth_is_tiled_at_its_samples_cpp) {
             CHECK(t->buffer()->length() >= 32u * 2048 + 32u * 512);
         }
     }
-    // nor a multisample depth that is stored into
+    // a shader write means nothing on a depth texture and is dropped (the camera's Portrait asks for it); one that is no
+    // render target is refused
     TextureDesc bad = four;
-    bad.usage = kTextureUsageRenderTarget | kTextureUsageWrite;   // (read beside render target is taken, as sokol asks)
+    bad.usage = kTextureUsageRenderTarget | kTextureUsageWrite;
+    auto unwritten = Texture::make(r.gpu, bad, &why);
+    CHECK(unwritten != nullptr && unwritten->usage() == kTextureUsageRenderTarget);
+    bad.usage = kTextureUsageRead | kTextureUsageWrite;
     CHECK(has(refusedMake(r, bad), "sampled too (5), not stored"));
     TextureDesc readToo = four;
     readToo.usage = kTextureUsageRenderTarget | kTextureUsageRead;
