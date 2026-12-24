@@ -23,6 +23,13 @@
  * The minutes are battery.c's (board/battery_core.h: the charge at the current averaged over a minute); with
  * battery_time=0 none of the three is there, as before. After the idea of the OnePlus Nord 2 port's piece 0701
  * (frxncyyy/ios-denniz), which found these the keys to say it by; nothing of its code is here.
+ *
+ * Apple's own names. Much of iOS looks for the battery by the classes of Apple's driver, not by IOPMPowerSource: dasd, which
+ * decides when background work may run, takes the battery's temperature from "BatteryData" of an AppleSmartBatteryPack
+ * (VirtualTemperature, hundredths of a degree), and asked some 4400 times in the four minutes after a start without finding
+ * one; batteryintelligenced, peakpowermanagerd, ospredictiond and powerd look for them too. So the battery is an
+ * AppleSmartBattery, with one pack under it, that holds what the gauge says and nothing made up: no ID, serial number,
+ * chemistry or health. Boot-arg smart_battery=0: neither; 1: the pack alone; 2: the battery's class alone; 3: both (default).
  */
 
 #include <IOKit/IOLib.h>
@@ -65,7 +72,78 @@ private:
 
 OSDefineMetaClassAndStructors(HakiosBattery, IOPMPowerSource);
 
+/* the same battery, found by the name of Apple's class */
+class AppleSmartBattery : public HakiosBattery
+{
+	OSDeclareDefaultStructors(AppleSmartBattery);
+};
+
+OSDefineMetaClassAndStructors(AppleSmartBattery, HakiosBattery);
+
+class AppleSmartBatteryPack : public IOService
+{
+	OSDeclareDefaultStructors(AppleSmartBatteryPack);
+
+public:
+	void report(const struct hakios_battery_state * b);
+};
+
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
+
 static HakiosBattery * battery;
+static AppleSmartBatteryPack * batteryPack;
+
+/* a dictionary of its own with every reading: whoever is reading the last one keeps it */
+void
+AppleSmartBatteryPack::report(const struct hakios_battery_state * b)
+{
+	OSDictionary * data = OSDictionary::withCapacity(8);
+	const struct { const char * key; long long value; bool known; } values[] = {
+		{ "VirtualTemperature", b->temperature_hundredths, true },
+		{ "Temperature", b->temperature_hundredths, true },
+		{ "Voltage", b->voltage_uv / 1000, b->voltage_uv > 0 },
+		{ "StateOfCharge", (b->percent_hundredths + 50) / 100, b->percent_hundredths >= 0 },
+		{ "DesignCapacity", b->design_uah / 1000, b->design_uah > 0 },
+		{ "CycleCount", b->cycles, b->cycles > 0 },
+	};
+
+	if (data == NULL) {
+		return;
+	}
+	for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+		OSNumber * n = values[i].known ? OSNumber::withNumber((unsigned long long) values[i].value, 32) : NULL;
+
+		if (n != NULL) {
+			data->setObject(values[i].key, n);
+			n->release();
+		}
+	}
+	setProperty("BatteryData", data);
+	data->release();
+}
+
+static void
+makePack(const struct hakios_battery_state * b)
+{
+	AppleSmartBatteryPack * made = OSTypeAlloc(AppleSmartBatteryPack);
+
+	if (made == NULL || !made->init()) {
+		OSSafeReleaseNULL(made);
+		return;
+	}
+	made->report(b);
+	if (!made->attach(battery)) {
+		made->release();
+		return;
+	}
+	if (!made->start(battery)) {
+		made->detach(battery);
+		made->release();
+		return;
+	}
+	made->registerService();
+	batteryPack = made;
+}
 
 void
 HakiosBattery::number(const char * key, long long value)
@@ -220,7 +298,9 @@ HakiosBatteryReport(const void * state, unsigned size)
 		return;
 	}
 	if (battery == NULL) {
-		HakiosBattery * made = OSTypeAlloc(HakiosBattery);
+		uint32_t names = 3;
+		PE_parse_boot_argn("smart_battery", &names, sizeof(names));     /* (above: Apple's own names) */
+		HakiosBattery * made = (names & 2) != 0 ? OSTypeAlloc(AppleSmartBattery) : OSTypeAlloc(HakiosBattery);
 
 		if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
 			OSSafeReleaseNULL(made);
@@ -239,9 +319,15 @@ HakiosBatteryReport(const void * state, unsigned size)
 		}
 		made->registerService();
 		battery = made;
+		if ((names & 1) != 0) {
+			makePack(b);
+		}
 		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
 		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
 		return;
 	}
 	battery->report(b);
+	if (batteryPack != NULL) {
+		batteryPack->report(b);
+	}
 }
