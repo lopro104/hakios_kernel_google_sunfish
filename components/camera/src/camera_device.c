@@ -2309,6 +2309,20 @@ device_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 
 static unsigned requests, relinquishes;
 
+/* whether the capture graph has given one of the stream's outputs a handler for its pictures */
+static bool
+has_handler(struct stream *s)
+{
+	bool has = false;
+
+	pthread_mutex_lock(&s->lock);
+	for (int i = 0; i < OUTPUTS; i++) {
+		has = has || s->out[i].handler != NULL;
+	}
+	pthread_mutex_unlock(&s->lock);
+	return has;
+}
+
 static OSStatus
 device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef options)
 {
@@ -2325,6 +2339,10 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 	 * streams through here, but it never calls the FigCaptureStream start method, so start the stream's
 	 * frame worker from the reservation. stream_start is idempotent (it no-ops when already running),
 	 * and relinquish does not stop the worker, so the reservation thrash does not tear it down.
+	 *
+	 * Only a stream that has somewhere to put its pictures: at cameracaptured's start iOS asks for each camera in turn
+	 * only to read its formats, and both sensors ran for 2 s at every start of the phone, for nobody. (iOS 27 starts
+	 * a stream by its start method as well: no picture is given before that, graph_running.)
 	 */
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
@@ -2332,7 +2350,7 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 		for (CFIndex i = 0; i < n; i++) {
 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
 
-			if (st != NULL) {
+			if (st != NULL && has_handler(stream_of(st))) {
 				(void)stream_begin(st, false);
 			}
 		}
