@@ -93,6 +93,7 @@ arch/arm64/tools/pacstrip cache ../ios27/dyld-strip ../ios27/dyld/dyld_shared_ca
 python3 darwin/tools/fips26.py ../ios27/dyld-strip \
     AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18 \
     F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
+python3 darwin/tools/motion26.py ../ios27/dyld-strip
 bash darwin/userland/inj26.sh
 bash darwin/userland/metal.sh                 # for metal=1
 bash darwin/userland/root26-darwin.sh            # $IOS/root26-darwin.apfs, $IOS/flashboot.apfs, $IOS/jobs26

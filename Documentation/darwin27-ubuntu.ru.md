@@ -149,6 +149,7 @@ arch/arm64/tools/pacstrip cache "$DARWIN_FW/dyld-strip" "$DARWIN_FW"/dyld/dyld_s
 python3 darwin/tools/fips26.py "$DARWIN_FW/dyld-strip" \
     AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18 \
     F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
+python3 darwin/tools/motion26.py "$DARWIN_FW/dyld-strip"
 ```
 
 Два значения FIPS относятся к 24B119. Для другой сборки они берутся из лога первой загрузки
