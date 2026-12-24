@@ -686,6 +686,10 @@ percent_at(const unsigned short *curve, unsigned mv)
 	return 100;
 }
 
+static uint8_t port = 0xff;                     /* bit 4: USB input there; 0xff before the first look */
+extern bool (*hakios_sleep_cable)(void);        /* psci_smp.c */
+static bool cable_moved(void);
+
 /* kern.hakios.battery_start: the gauge's own values and the first readings after a start (dmesg has lost them by the time one looks) */
 #define START_READINGS  20
 static char start_log[3200];
@@ -814,6 +818,7 @@ poll_once(void)
 	}
 	if (current_valid) {
 		hakios_sleep_current = current_ma;      /* (the bus is mapped and the gauge answers) */
+		hakios_sleep_cable = cable_moved;
 	}
 	limit_keep(mv, ma, external);
 	top = limit_mv != 0 ? percent_at(sunfish_mv, limit_mv) : 100;
@@ -908,7 +913,6 @@ poll_again(void)
 	thread_call_enter_delayed(poll_call, deadline);
 }
 
-static uint8_t port = 0xff;                     /* bit 4: USB input there; 0xff before the first look */
 extern void hakios_usb_port_changed(void);      /* sm7150_usb.c */
 
 /* something feeds the port: a charger or a computer */
@@ -916,6 +920,15 @@ bool
 hakios_pm6150_port_in_use(void)
 {
 	return port != 0xff && (port & 0x10u);
+}
+
+/* asleep, interrupts off: the port is not as the last look awake left it (reading_due() then finds the same and tells iOS) */
+static bool
+cable_moved(void)
+{
+	uint8_t usb;
+
+	return port != 0xff && read8(0x1310, &usb) && (usb & 0x10u) != port;
 }
 
 /* Is a whole reading due now? (each half second) */

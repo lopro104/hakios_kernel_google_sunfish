@@ -524,6 +524,7 @@ psci_smp_cpu_sleep(void)
  *   - the power button;
  *   - a wake asked for (psci_sleep_wake_at: powerd's "wake", the alarms and maintenance of iokit/Kernel/GenericARMPE.cpp);
  *   - the host's request to end the run (the loader's), so that it ends as any other;
+ *   - the charger's cable, put in or taken out;
  *   - boot-arg sleep_wake_after=SECONDS, after so long (for tests with nobody at the phone).
  * Waking is Apple's way back from a power-down without the power-down: arm_init_cpu() on this processor, as its reset
  * vector would go -- as Apple's own virtual machines do in their sleep tests (ml_arm_sleep(), test_sleep_in_vm).
@@ -558,6 +559,9 @@ extern int hakios_sleep_say(char *out, size_t size);
 /* the battery's current, mA, negative when it gives: read once a second asleep (bsd/dev/board/pm6150_battery.c sets it) */
 extern int (*hakios_sleep_current)(bool *ok);
 int (*hakios_sleep_current)(bool *ok);
+/* asked twice a second: has the charger's cable been put in or taken out since this sleep began (an iPhone wakes for it too) */
+extern bool (*hakios_sleep_cable)(void);
+bool (*hakios_sleep_cable)(void);
 /* awake after so many seconds asleep (boot-arg, and kern.hakios.sleep_wake_after): for tests; 0: not */
 extern uint32_t hakios_sleep_wake_after;
 TUNABLE_WRITEABLE(uint32_t, hakios_sleep_wake_after, "sleep_wake_after", 0);
@@ -756,6 +760,8 @@ look:
 			reason = "sleep_wake_after";
 		} else if ((woken_by = gic_v3_irq_sleep_pending()) != 0) {
 			reason = "an interrupt";
+		} else if (hakios_sleep_cable != NULL && looks % (500 / PSCI_SLEEP_TICK_MS) == 0 && hakios_sleep_cable()) {
+			reason = "the cable";
 		} else if (hakios_sleep_current != NULL && looks % (1000 / PSCI_SLEEP_TICK_MS) == 0) {
 			bool ok = false;
 			int ma = hakios_sleep_current(&ok);
