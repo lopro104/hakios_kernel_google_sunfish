@@ -7670,11 +7670,29 @@ ew_if_create(void)
 	}
 }
 
+/* en0's link quality, from the beacons of the last scan or join (no newer strength is asked of the firmware) */
+static void
+ew_signal_told(void)
+{
+	int cur, dbm = 0;
+
+	BSS_LOCK();
+	cur = ew_find_cur();
+	if (cur >= 0) {
+		dbm = wp.bss[cur].rssi;
+	}
+	BSS_UNLOCK();
+	hakios_net_link_signal(dbm);            /* (0: not known, nothing said) */
+}
+
 static void
 ew_link_event(bool up)
 {
 	if (ew.attached) {
 		hakios_net_link_state(up);
+		if (up) {
+			ew_signal_told();
+		}
 	}
 }
 
@@ -9436,6 +9454,7 @@ wlan_station_loop(void)
 				wp_scan();
 				wp_bss_prune();
 				g_last_scan_us = nt_us();
+				ew_signal_told();
 				ev("EW: scan on request: %u networks in %llu ms", wp.nbss, (unsigned long long)((g_last_scan_us - t0) / 1000));
 				if (req == 1) {
 					ew_a80211_event(10, NULL, 0);

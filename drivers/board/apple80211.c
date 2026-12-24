@@ -834,6 +834,7 @@ post_quality(void)
 			lqm->noise_valid = 1;
 			lqm->noise = (int16_t)noise;
 			post(EVENT_LQM, lqm, sizeof(*lqm));
+			hakios_net_link_signal(state->bss.rssi);
 			if (said < 20) {
 				said++;
 				printf("apple80211: the link's quality told: %d dBm, noise %d, SNR %d, sent at %u kbit/s\n", lqm->rssi,

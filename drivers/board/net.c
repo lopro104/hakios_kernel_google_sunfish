@@ -311,6 +311,9 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 	}
 	n->up = up;
 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
+	if (!up && n->link->wireless) {
+		(void)ifnet_set_link_quality(n->ifp, IFNET_LQM_THRESH_UNKNOWN);
+	}
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
@@ -318,6 +321,32 @@ void
 hakios_net_link_state(bool up)
 {
 	hakios_net_link_state_unit(0, up);
+}
+
+/*
+ * The interface's link quality metric. Without one ("unknown") iOS's scheduler, dasd, takes the Wi-Fi's quality for 0 and lets no
+ * background transfer that asks for 50 or 100 run ("Network Quality Policy": iOS 27.3.1, the Pixel 4a). The two limits are this
+ * file's own choice, 3 dB apart on the way up again. Never less than "minimally viable": the kernel ends TCP connections at
+ * "bad", and the strength may be that of a while ago.
+ */
+void
+hakios_net_link_signal(int dbm)
+{
+	struct net_if *n = net_if_unit(0);
+	int now;
+
+	if (n == NULL || !n->up || dbm >= 0) {
+		return;
+	}
+	now = ifnet_link_quality(n->ifp);
+	if (dbm >= (now == IFNET_LQM_THRESH_POOR || now == IFNET_LQM_THRESH_MINIMALLY_VIABLE ? -72 : -75)) {
+		now = IFNET_LQM_THRESH_GOOD;
+	} else if (dbm >= (now == IFNET_LQM_THRESH_MINIMALLY_VIABLE ? -80 : -83)) {
+		now = IFNET_LQM_THRESH_POOR;
+	} else {
+		now = IFNET_LQM_THRESH_MINIMALLY_VIABLE;
+	}
+	(void)ifnet_set_link_quality(n->ifp, now);
 }
 
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
