@@ -10,13 +10,13 @@ namespace hakios::metal::kernels {
 constexpr uint32_t tri_fw_fs_air_words[] = {
     0x00002000, 0x47308000, 0x00000000, 0x204cc008,
     0x3f800000, 0x204cc009, 0x00000000, 0x00000300,
-    0x00000001, 0xa3c01102, 0x00000001, 0xa3801103,
-    0x00000002, 0x30840008, 0x80028003, 0x40100002,
+    0x00000001, 0xa6001102, 0x00000001, 0xa6201102,
+    0x00000001, 0xa6401103, 0x00000001, 0xa6601103,
+    0x00000002, 0x30840008, 0x80038002, 0x40100002,
     0x00000003, 0x20840006, 0x00000000, 0x00010100,
-    0x10000002, 0x40700006, 0x80088006, 0x40080806,
-    0x00000006, 0x20804005, 0x00000000, 0x00000200,
+    0x10000002, 0x40700006, 0x80068008, 0x40080808,
+    0x00000008, 0x20804005, 0x00000000, 0x00000200,
     0x10000005, 0x40700007, 0x00000000, 0x03000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -34,7 +34,7 @@ constexpr Stage tri_fw_fs_air = {
     /* .k = */ {
         /* .words = */ tri_fw_fs_air_words,
         /* .numWords = */ 64,
-        /* .instrlen = */ 1,
+        /* .instrlen = */ 2,
         /* .constlen = */ 4,
         /* .maxReg = */ 2,
         /* .maxHalfReg = */ -1,
@@ -177,15 +177,17 @@ define <4 x float> @tri_fw_fs(<4 x float> %color) local_unnamed_addr {
 // mov.u32u32 r2.x, 0
 // mov.u32u32 r2.y, 0x3f800000
 // (rpt3)nop
-// dsy (f32)(x)r0.z, r0.x
-// dsx (f32)(x)r0.w, r0.x
+// dsxpp.1 (x)r0.z, r0.x
+// dsxpp.1.p (x)r0.z, r0.x
+// dsypp.1 (x)r0.w, r0.x
+// dsypp.1.p (x)r0.w, r0.x
 // (sy)cov.f32f16 (even)hr2.x, r0.z
-// add.f r0.z, (abs)r0.w, (abs)r0.z
+// add.f r0.z, (abs)r0.z, (abs)r0.w
 // cov.f32f16 (even)hr1.z, r0.w
 // (eq)(rpt1)nop
 // mul.f r1.z, r0.z, c0.x
-// (nop3) add.f hr1.z, (abs)hr1.z, (abs)hr2.x
-// cov.f16f32 (even)r1.y, hr1.z
+// (nop3) add.f hr2.x, (abs)hr2.x, (abs)hr1.z
+// cov.f16f32 (even)r1.y, hr2.x
 // (rpt2)nop
 // mul.f r1.w, r1.y, c0.x
 // end
@@ -193,11 +195,21 @@ define <4 x float> @tri_fw_fs(<4 x float> %color) local_unnamed_addr {
 // nop
 // nop
 // nop
+// nop
+// nop
+// nop
+// nop
+// nop
+// nop
+// nop
+// nop
+// nop
+// nop
 // ; FRAG: outputs: r1.z (FRAG_RESULT_DATA0)
 // ; FRAG: inputs: r0.x (VARYING_SLOT_VAR0 slot=32 cm=f,il=0,b=1) r0.x (SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL slot=56 cm=3,il=0,b=0)
-// ; FRAG prog 0/0: 25 instr, 12 nops, 13 non-nops, 2 mov, 3 cov, 40 dwords
-// ; FRAG prog 0/0: 0 last-baryf, 12 last-helper, 0 half, 3 full, 4 constlen
-// ; FRAG prog 0/0: 13 cat0, 5 cat1, 5 cat2, 0 cat3, 0 cat4, 2 cat5, 0 cat6, 0 cat7
+// ; FRAG prog 0/0: 27 instr, 12 nops, 15 non-nops, 2 mov, 3 cov, 64 dwords
+// ; FRAG prog 0/0: 0 last-baryf, 14 last-helper, 0 half, 3 full, 4 constlen
+// ; FRAG prog 0/0: 13 cat0, 5 cat1, 5 cat2, 0 cat3, 0 cat4, 4 cat5, 0 cat6, 0 cat7
 // ; FRAG prog 0/0: 0 sstall, 0 (ss), 29 systall, 1 (sy), 0 loops
 // ; pos (ij_pixel): r0.x
 // ; data0: r1.z
