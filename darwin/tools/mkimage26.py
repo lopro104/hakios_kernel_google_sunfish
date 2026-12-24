@@ -29,6 +29,7 @@ as on 16.5 (enough for the restore-mode boot of the first probes, not for a norm
 
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
+import glob
 import importlib.util
 import os
 import plistlib
@@ -616,6 +617,14 @@ def main():
         if name.endswith('.symbols'):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
+    # `pacstrip cache` is given the cache's own files, and the .atlas, which has no code, is not among them (every guide's
+    # command): from the IPSW then. 27.3.1's image was without it, and logd back at its asking (2026-12-24)
+    if not any(name.endswith('.atlas') for name in os.listdir(CACHE)):
+        atlas = [p for d in (f'{I}/dyld', f'{I}/cryptex/os/{CACHE_DIR}') for p in glob.glob(f'{d}/dyld_shared_cache_arm64e.atlas')]
+        if atlas:
+            shutil.copy(atlas[0], os.path.join(WORK, CACHE_DIR))
+        else:
+            print('mkimage26: no dyld_shared_cache_arm64e.atlas in the IPSW: logd will not find the system libraries\' texts', file=sys.stderr)
     # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at
     # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
     # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part

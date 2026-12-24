@@ -9,6 +9,9 @@
  *   oslog 'eventMessage CONTAINS "exception"'
  * One line per event: time, process[pid], type, subsystem:category, message.
  *
+ * oslog --last SECONDS [PREDICATE]: what logd has kept of the last SECONDS (/private/var/db/diagnostics, what `log show`
+ * reads; info and debug are mostly not kept), oldest first, then ends. It outlives a restart: a day and more of it.
+ *
  * oslog --boot: from the start of the run (a line of rc.jobs), for what happens once, as the system comes up, and is
  * gone by the time anyone can log in: with boot-arg oslog=NAME[,NAME...] the events of the processes whose name
  * contains one of the NAMEs go to /private/var/tmp/oslog-boot.txt; without the boot-arg it does nothing.
@@ -20,6 +23,10 @@
 /* (the private framework is opened at run time: the SDK has nothing to link it with) */
 @protocol OSLogEventLiveStore
 + (id)liveLocalStore;
+- (void)prepareWithCompletionHandler:(void (^)(id source, NSError *error))handler;
+@end
+@protocol OSLogEventStore
++ (id)localStore;
 - (void)prepareWithCompletionHandler:(void (^)(id source, NSError *error))handler;
 @end
 @protocol OSLogEventProxy
@@ -37,6 +44,8 @@
 - (void)setInvalidationHandler:(void (^)(int reason, id info))handler;
 - (void)setFilterPredicate:(NSPredicate *)predicate;
 - (void)setFlags:(unsigned long long)flags;
+- (instancetype)initWithSource:(id)source;
+- (void)activateStreamFromDate:(NSDate *)date;
 - (void)activate;
 @end
 
@@ -82,7 +91,17 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		NSPredicate *predicate = nil;
 		NSDateFormatter *clock = [NSDateFormatter new];
+		double last = 0;
 
+		if (argc > 2 && strcmp(argv[1], "--last") == 0) {
+			last = strtod(argv[2], NULL);
+			if (!(last > 0)) {
+				fprintf(stderr, "oslog: --last wants a number of seconds\n");
+				return 2;
+			}
+			argv += 2;
+			argc -= 2;
+		}
 		if (argc > 1 && strcmp(argv[1], "--boot") == 0) {
 			predicate = boot_predicate();
 			if (predicate == nil) {
@@ -110,15 +129,17 @@ main(int argc, char **argv)
 			fprintf(stderr, "oslog: %s\n", dlerror());
 			return 1;
 		}
-		clock.dateFormat = @"HH:mm:ss.SSS";
-		setvbuf(stdout, NULL, _IOLBF, 0);
-		[[(Class<OSLogEventLiveStore>)NSClassFromString(@"OSLogEventLiveStore") liveLocalStore]
-		    prepareWithCompletionHandler:^(id source, NSError *error) {
+		clock.dateFormat = last > 86000 ? @"MM-dd HH:mm:ss.SSS" : @"HH:mm:ss.SSS";
+		setvbuf(stdout, NULL, last > 0 ? _IOFBF : _IOLBF, 0);
+		id<OSLogEventStore> store = last > 0 ? [(Class<OSLogEventStore>)NSClassFromString(@"OSLogEventStore") localStore] :
+		    [(Class<OSLogEventLiveStore>)NSClassFromString(@"OSLogEventLiveStore") liveLocalStore];
+		[store prepareWithCompletionHandler:^(id source, NSError *error) {
 			if (source == nil) {
-				fprintf(stderr, "oslog: no live source: %s\n", error.description.UTF8String);
+				fprintf(stderr, "oslog: no %s: %s\n", last > 0 ? "kept log" : "live source", error.description.UTF8String);
 				exit(1);
 			}
-			id<OSLogEventLiveStream> stream = [[NSClassFromString(@"OSLogEventLiveStream") alloc] initWithLiveSource:source];
+			id<OSLogEventLiveStream> stream = last > 0 ? [[NSClassFromString(@"OSLogEventStream") alloc] initWithSource:source] :
+			    [[NSClassFromString(@"OSLogEventLiveStream") alloc] initWithLiveSource:source];
 
 			/* (info and debug too: 0x1 | 0x2, as `log stream --level debug`) */
 			[stream setFlags:0x3];
@@ -131,10 +152,16 @@ main(int argc, char **argv)
 				    e.composedMessage.UTF8String ?: "");
 			}];
 			[stream setInvalidationHandler:^(int reason, id info) {
-				fprintf(stderr, "oslog: the stream ended (%d)\n", reason);
+				if (last == 0) {
+					fprintf(stderr, "oslog: the stream ended (%d)\n", reason);
+				}
 				exit(0);
 			}];
-			[stream activate];
+			if (last > 0) {
+				[stream activateStreamFromDate:[NSDate dateWithTimeIntervalSinceNow:-last]];
+			} else {
+				[stream activate];
+			}
 			(void)CFBridgingRetain(stream);
 		}];
 		dispatch_main();
