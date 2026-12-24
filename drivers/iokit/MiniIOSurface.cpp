@@ -684,7 +684,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	struct minisurf_result * info;
 	uint32_t width, height, format, bpe, ew, eh, bpr, alloc, offset, planeCount = 0;
 	uint32_t hsub, vsub;
-	bool wide, onePlane = false, lossless = false;
+	uint32_t lossless = 0;                  /* the bytes a pixel of a format Apple's GPU keeps compressed, plain here */
+	bool wide, onePlane = false;
 	OSArray * planeInfo;
 	OSNumber * wrapped;
 	uint64_t needed;
@@ -724,7 +725,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (format == '&BGA') {
 		format = 'BGRA';
 		onePlane = true;
-		lossless = true;
+		lossless = 4;
 	}
 	/*
 	 * ... and its ten-bit, extended-range kin, kCVPixelFormatType_Lossless_30RGBLE_XR: what a CAMetalLayer of an XR
@@ -736,7 +737,16 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (format == '&w3r') {
 		format = 'BGRA';
 		onePlane = true;
-		lossless = true;
+		lossless = 4;
+	}
+	/*
+	 * ... and the half floats, kCVPixelFormatType_Lossless_64RGBAHalf: what the widgets' renderer draws an extended-range
+	 * picture into. Left '&RhA', the picture's texture was refused, 95 times in the minute after a start (12-24).
+	 */
+	if (format == '&RhA') {
+		format = 'RGhA';
+		onePlane = true;
+		lossless = 8;
 	}
 	ew = dictNumber(props, "IOSurfaceElementWidth", 1);
 	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
@@ -745,7 +755,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (lossless) {
 		/* (the element geometry asked for is the compressed one's: plain pixels here) */
 		ew = eh = 1;
-		bpe = 4;
+		bpe = lossless;
 	}
 	if (width > MINISURF_MAX_DIMENSION || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
 		return NULL;
@@ -879,7 +889,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
 	}
 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
-	if (lossless && bpr < (uint64_t) width * 4) {
+	if (bpr < (uint64_t) width * lossless) {
 		bpr = 0;
 	}
 	if (bpr == 0) {
