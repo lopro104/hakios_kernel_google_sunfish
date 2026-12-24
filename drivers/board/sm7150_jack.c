@@ -23,7 +23,7 @@
  *   2   ... and the plug detector watched for kern.hakios.jack_secs (60): kern.hakios.jack is 0 empty, 1 headphones, 2 headset
  *   3   the RX macro's registers read and the RX bus up, the codec's second device looked for; all undone. No sound.
  *   4   as 2, and while a plug is in, the sound goes to it instead of the speaker: first two seconds of a tone, left then right, then
- *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-20; Android's is -10).
+ *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-14; Android's is -10).
  *   5   the automatic one again, after jack_check=0 (for Darwin the two are a plug pulled and put back)
  * What a run found: kern.hakios.jack_log.
  *
@@ -72,8 +72,12 @@ static uint32_t jack_log_used;
 static uint32_t jack_secs = 60;
 static int jack_state = -1;
 static uint32_t jack_running;           /* one run at a time */
-static int jack_volume = -20;
-static int jack_slope = 100;             /* percent: how much of what Darwin takes off the loudest is taken off here */
+/*
+ * Set by ear with the user on 2026-12-24. VirtualAudio takes up to 32 dB off here, the rest of its curve (3.7 dB a step below 45 %)
+ * off the samples. With -20 and all of the 32, 20 % was silent.
+ */
+static int jack_volume = -14;
+static int jack_slope = 50;             /* percent: how much of what Darwin takes off the loudest is taken off here */
 static volatile bool jack_stop;
 static bool lax;                        /* the headphones' steps: what does not read back is said, not a stop */
 static bool broken;                     /* something did not read back: no more steps, only the way back */
