@@ -58,11 +58,19 @@ constexpr uint32_t kArgbufWhole = ~0u;
 bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, std::vector<std::shared_ptr<const void>>* kept, std::string* why);
 
 // What MTLFunction's -newArgumentEncoderWithBufferIndex: lays out for the argument buffer at Metal [[buffer(SET)]] of
-// the function in BITCODE: every member the set declares, used by the function or not, as (its [[id(n)]], its byte
-// offset in the set), in id order. Metal's own answer comes from the reflection Apple's compiler writes, which no
-// function here has; the front end reads the same members off the metadata (one air_resource each, whatever reads
+// the function in BITCODE: every member the set declares, used by the function or not, in id order (a struct as its
+// fields, a number with its own size), and the set's size in *SETSIZE. Metal's own answer comes from the reflection Apple's compiler writes, which no
+// function here has; the front end reads the same members off the metadata (air_argbuf_entry, whatever reads
 // them), and only the front end runs. False with *why: the front end refused the function, or it has no set there.
-bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why);
+struct ArgumentMember {
+    uint32_t id, offset;      // its first [[id(n)]], and where that lies in the set
+    uint32_t stride, count;   // bytes an element, and how many, an id each
+    bool number;              // written in place (constantDataAtIndex:), not a descriptor
+    bool operator==(const ArgumentMember& o) const {
+        return id == o.id && offset == o.offset && stride == o.stride && count == o.count && number == o.number;
+    }
+};
+bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<ArgumentMember>* members, uint32_t* setSize, std::string* why);
 // the function's arguments as Metal's pipeline reflection lists them (air_module_reflection's lines)
 bool functionReflection(const void* bitcode, size_t size, std::string* text, std::string* why);
 

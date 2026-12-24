@@ -347,11 +347,23 @@ struct air_vertex_attribute {
    const char *function_constant;
 };
 
+/* A member of an argument buffer as the application writes it (MTLArgumentEncoder): COUNT elements with [[id]]s from ID
+ * on, STRIDE bytes apart from OFFSET. A NUMBER is written in place (constantDataAtIndex:), anything else is a descriptor
+ * of eight bytes. A struct is its fields, however deep. */
+struct air_argbuf_entry {
+   unsigned set, set_size;   /* the set's Metal [[buffer(n)]] and its bytes */
+   unsigned id, offset, stride, count;
+   bool number;
+};
+
 struct air_shader_info {
    gl_shader_stage stage;     /* MESA_SHADER_NONE for an air.visible function */
    const char *entry_point;
    unsigned num_resources;
    struct air_resource *resources;
+   /* every member of every argument buffer; only for options->interface_only */
+   unsigned num_argbuf_entries;
+   struct air_argbuf_entry *argbuf_entries;
    unsigned num_varyings;     /* vertex outputs or fragment inputs */
    struct air_varying *varyings;
 

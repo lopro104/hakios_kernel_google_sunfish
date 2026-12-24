@@ -1330,7 +1330,7 @@ TEST(argument_buffer_layouts_and_compiles_on_many_threads_agree) {
     std::vector<uint8_t> bc = bitcodeOf("argbuf_res"), k = bitcodeOf("fill_id");
     CHECK(!bc.empty() && !k.empty());
     if (bc.empty() || k.empty()) return;
-    const std::vector<std::pair<uint32_t, uint32_t>> want = {{0, 0}, {1, 8}, {2, 16}, {3, 24}};
+    const std::vector<ArgumentMember> want = {{0, 0, 8, 1, false}, {1, 8, 8, 1, false}, {2, 16, 8, 1, false}, {3, 24, 8, 1, false}};
     std::atomic<unsigned> wrong{0}, compiled{0};
     std::vector<std::thread> threads;
     for (int i = 0; i < 8; i++) {
@@ -1341,9 +1341,9 @@ TEST(argument_buffer_layouts_and_compiles_on_many_threads_agree) {
                     if (compileAir(k.data(), k.size(), &why, {}) != nullptr) compiled++;
                     continue;
                 }
-                std::vector<std::pair<uint32_t, uint32_t>> members;
+                std::vector<ArgumentMember> members;
                 std::string why;
-                if (!argumentBufferLayout(bc.data(), bc.size(), 0, &members, &why) || members != want) wrong++;
+                if (!argumentBufferLayout(bc.data(), bc.size(), 0, &members, nullptr, &why) || members != want) wrong++;
             }
         });
     }
@@ -1360,18 +1360,20 @@ TEST(the_layout_of_an_argument_buffer_comes_from_the_metadata) {
     std::vector<uint8_t> bc = bitcodeOf("argbuf_res");
     CHECK(!bc.empty());
     if (bc.empty()) return;
-    std::vector<std::pair<uint32_t, uint32_t>> members;
+    std::vector<ArgumentMember> members;
     std::string why;
-    CHECK(argumentBufferLayout(bc.data(), bc.size(), 0, &members, &why));
-    const std::vector<std::pair<uint32_t, uint32_t>> want = {{0, 0}, {1, 8}, {2, 16}, {3, 24}};
+    CHECK(argumentBufferLayout(bc.data(), bc.size(), 0, &members, nullptr, &why));
+    const std::vector<ArgumentMember> want = {{0, 0, 8, 1, false}, {1, 8, 8, 1, false}, {2, 16, 8, 1, false}, {3, 24, 8, 1, false}};
     CHECK(members == want);
-    CHECK(!argumentBufferLayout(bc.data(), bc.size(), 1, &members, &why));
+    CHECK(!argumentBufferLayout(bc.data(), bc.size(), 1, &members, nullptr, &why));
     expectRefusal(why, "argbuf_res has no argument buffer at buffer index 1 (its sets: [0]; 4 resources read)");
     // the C API, with arrays shorter than the set: the count says so
-    unsigned ids[2] = {9, 9}, offsets[2] = {9, 9};
-    CHECK_EQ(hakios_metal_argument_buffer_layout(bc.data(), bc.size(), 0, ids, offsets, 2), 4);
-    CHECK(ids[0] == 0 && ids[1] == 1 && offsets[0] == 0 && offsets[1] == 8);
-    CHECK_EQ(hakios_metal_argument_buffer_layout(bc.data(), bc.size(), 1, ids, offsets, 2), -1);
+    hakios_metal_argument_member two[2] = {};
+    unsigned setSize = 0;
+    CHECK_EQ(hakios_metal_argument_buffer_layout(bc.data(), bc.size(), 0, two, 2, &setSize), 4);
+    CHECK(two[0].id == 0 && two[1].id == 1 && two[0].offset == 0 && two[1].offset == 8 && two[1].stride == 8 && two[1].number == 0);
+    CHECK_EQ(setSize, 32u);
+    CHECK_EQ(hakios_metal_argument_buffer_layout(bc.data(), bc.size(), 1, two, 2, nullptr), -1);
 }
 
 // Argument buffers: argbuf_res takes its output buffer, a sampler and two textures as the members of one set at
@@ -1690,6 +1692,21 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         rmdir(d.c_str());
     }
     rmdir(base);
+}
+
+// a call whose result is an array of numbers (array_ret_id.ll) is translated: an element a parameter, as a struct's fields
+TEST(a_function_returning_an_array_compiles) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build)\n");
+        return;
+    }
+    const std::vector<uint8_t> bc = bitcodeOf("array_ret_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why);
+    CHECK(k != nullptr);
+    if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
 // Compute kernels are filed too, each with what its dispatch needs beside the code, under a name that knows the

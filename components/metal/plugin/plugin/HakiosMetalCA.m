@@ -1059,7 +1059,6 @@ hm_layout_rows(HakiosMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned b
 }
 - (instancetype)initWithDevice:(id)device arguments:(NSArray *)arguments;
 - (void)hakiosSetSource:(const char *)source;
-- (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets count:(NSUInteger)count;
 - (instancetype)initWithDevice:(id)device ids:(const NSUInteger *)ids offsets:(const NSUInteger *)offsets strides:(const NSUInteger *)strides
 			lengths:(const NSUInteger *)lengths data:(const BOOL *)data count:(NSUInteger)count length:(NSUInteger)length
 		      alignment:(NSUInteger)alignment;
@@ -1159,30 +1158,8 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	return self;
 }
 
-/* a function's set as its metadata lays it out (hakios_metal_argument_buffer_layout): each member at its own offset,
- * one element each -- the front end reads an array member as members of their own -- and the set eight bytes a member */
-- (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets count:(NSUInteger)count
-{
-	self = [super init];
-	if (self == nil) return nil;
-	_device = [device retain];
-	_count = count;
-	_ids = calloc(_count + 1, sizeof(NSUInteger));
-	_offsets = calloc(_count + 1, sizeof(NSUInteger));
-	_lengths = calloc(_count + 1, sizeof(NSUInteger));
-	_strides = calloc(_count + 1, sizeof(NSUInteger));
-	_data = calloc(_count + 1, sizeof(BOOL));
-	for (NSUInteger i = 0; i < _count; i++) {
-		_ids[i] = ids[i];
-		_offsets[i] = offsets[i];
-		_lengths[i] = 1;
-		_strides[i] = 8;
-		_length = MAX(_length, (NSUInteger)offsets[i] + 8);
-	}
-	return self;
-}
-
-/* a set as a pipeline's reflection lays it out (HakiosReflBufferBinding): every member's own offset, element size,
+/* a set as a pipeline's reflection lays it out (HakiosReflBufferBinding), or a function's metadata
+ * (hakios_metal_argument_buffer_layout): every member's own offset, element size,
  * array length and whether it is a number, and the set's size and alignment as the shader has them */
 - (instancetype)initWithDevice:(id)device ids:(const NSUInteger *)ids offsets:(const NSUInteger *)offsets strides:(const NSUInteger *)strides
 			lengths:(const NSUInteger *)lengths data:(const BOOL *)data count:(NSUInteger)count length:(NSUInteger)length
@@ -2209,7 +2186,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highestTexture;
 	HakiosMetalSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
 	unsigned _highestSampler;
-	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
+	NSMutableArray *_scratch;                   /* the buffers -setBytes: made and what useResource: named, until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
 	NSUInteger _imageblockWidth, _imageblockHeight;   /* setImageblockWidth:height:, 0 the group's own x and y */
 	NSUInteger _threadgroupLengths[8];          /* ... and at every index (0 the same as above) */
@@ -2252,7 +2229,7 @@ HM_REFUSES_OUT_LOUD
 	HakiosMetalTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
 	HakiosMetalSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
-	NSMutableArray *_scratch;                   /* the buffers -setVertexBytes:/-setFragmentBytes: made */
+	NSMutableArray *_scratch;                   /* the buffers -setVertexBytes:/-setFragmentBytes: made and what useResource: named */
 	MTLWinding _frontFacingWinding;             /* -setFrontFacingWinding:'s, also in _pass.winding for the draws */
 	char _refused[160];                         /* a binding or state this encoder could not take: the next draw is failed by it */
 	NSMutableIndexSet *_visibilityCounted;      /* the result words (offset / 8) a draw of this encoder has counted into */
@@ -2765,36 +2742,49 @@ hm_function_argument_encoder(id function, NSUInteger index)
 {
 	NSData *air = hm_bitcode_for(function, nil, NO);
 	NSString *name = [(id<MTLFunction>)function name];
-	unsigned *ids, *offsets;
+	hakios_metal_argument_member *members;
+	unsigned size = 0;
 	int n;
 
-	n = air != nil ? hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, NULL, NULL, 0) : -1;
+	n = air != nil ? hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, NULL, 0, &size) : -1;
 	if (n <= 0) {
 		hm_print("refused: an argument encoder for buffer %lu of %s: %s; it returns nil\n", (unsigned long)index,
 			 name != nil ? [name UTF8String] : "a function", air != nil ? hakios_metal_error() : "no bitcodeData");
 		return nil;
 	}
-	ids = calloc((size_t)n, sizeof(unsigned));
-	offsets = calloc((size_t)n, sizeof(unsigned));
+	members = calloc((size_t)n, sizeof(*members));
 	{
-		const int filled = hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, ids, offsets, (unsigned)n);
+		const int filled = hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, members, (unsigned)n, &size);
 
 		if (filled != n) {
 			hm_print("refused: an argument encoder for buffer %lu of %s: its layout read %d members, then %d: %s; it returns nil\n",
 				 (unsigned long)index, name != nil ? [name UTF8String] : "a function", n, filled, filled < 0 ? hakios_metal_error() : "");
-			free(ids);
-			free(offsets);
+			free(members);
 			return nil;
 		}
 	}
-	id encoder = [[HakiosMetalArgumentEncoder alloc] initWithDevice:[(id<MTLFunction>)function device] ids:ids offsets:offsets
-								     count:(NSUInteger)n];
+	NSUInteger *at = calloc((size_t)n * 4, sizeof(NSUInteger)), *offsets = at + n, *strides = offsets + n, *lengths = strides + n;
+	BOOL *data = calloc((size_t)n, sizeof(BOOL));
+	NSUInteger alignment = 8;
+
+	for (int i = 0; i < n; i++) {
+		at[i] = members[i].id;
+		offsets[i] = members[i].offset;
+		strides[i] = members[i].stride;
+		lengths[i] = members[i].count;
+		data[i] = members[i].number != 0;
+		/* (a vector of 16 bytes aligns the set to 16) */
+		if (data[i] && members[i].stride >= 16 && members[i].stride % 16 == 0 && members[i].offset % 16 == 0) alignment = 16;
+	}
+	id encoder = [[HakiosMetalArgumentEncoder alloc] initWithDevice:[(id<MTLFunction>)function device] ids:at offsets:offsets strides:strides
+								lengths:lengths data:data count:(NSUInteger)n length:size alignment:alignment];
+	free(at);
+	free(data);
+	free(members);
 	char source[96];
 
 	snprintf(source, sizeof(source), "buffer %lu of %s", (unsigned long)index, name != nil ? [name UTF8String] : "a function");
 	[encoder hakiosSetSource:source];
-	free(ids);
-	free(offsets);
 	return encoder;
 }
 
@@ -10271,6 +10261,18 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
  * The compute encoder: bindings and dispatches, each dispatch recorded into hakios-metal's command buffer
  * ============================================================================================================ */
 
+/* What an application says it will use through an argument buffer, kept until the encoder ends: the buffer holds a number,
+ * the draw or dispatch looks the resource up by it when it is recorded (bindArgumentBuffers, which keeps it from then on),
+ * and the application may let go of its own reference right after saying so. */
+static void
+hm_use(NSMutableArray **kept, const id *resources, NSUInteger count)
+{
+	if (*kept == nil) *kept = [[NSMutableArray alloc] init];
+	for (NSUInteger i = 0; i < count; i++) {
+		if (resources[i] != nil && [*kept lastObject] != resources[i]) [*kept addObject:resources[i]];
+	}
+}
+
 @implementation HakiosMetalComputeCommandEncoder
 
 + (void)load
@@ -10641,13 +10643,14 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
  * Served by construction, every one of these: hakios-metal invalidates the GPU's caches before each dispatch and
  * flushes them after it, one queue runs its command buffers in commit order, and every allocation is resident for its
  * whole life. A barrier, a fence or a residency request asks for an ordering that is already the only one there is.
+ * One thing useResource: does do is keep the resource alive (hm_use): an argument buffer names it by a number.
  */
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; }
 - (void)updateFence:(id)fence  { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)usage; hm_use(&_scratch, &resource, 1); }
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)usage; hm_use(&_scratch, resources, count); }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 
@@ -12621,12 +12624,13 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 {
 	(void)resources; (void)count; (void)after; (void)before;
 }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)usage; hm_use(&_scratch, &resource, 1); }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)usage; (void)stages; hm_use(&_scratch, &resource, 1); }
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)usage; hm_use(&_scratch, resources, count); }
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
-	(void)resources; (void)count; (void)usage; (void)stages;
+	(void)usage; (void)stages;
+	hm_use(&_scratch, resources, count);
 }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }

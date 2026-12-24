@@ -1335,6 +1335,11 @@ and a kernel finds itself in the whole through two driver parameters whose meani
 `air_thread_position_in_grid`): `base_workgroup_id` is the piece's first thread, `work_dim` what the last groups lack. So
 `supportsNonUniformThreadgroupSize` is YES, which the camera's Portrait insists on.
 
+**A function of the module may return an array of numbers** as it may return a struct: an out-parameter an element
+(`ret_in_members`). **A struct in an argument buffer may hold structs**: the set is flattened, however deep, each field's
+offset and `[[id]]` counted from its struct's (`argbuf_struct_fields`). What an application's encoder writes, numbers included,
+is `air_argbuf_entry`; the encoder of a function (`newArgumentEncoderWithBufferIndex:`) is made from those.
+
 #### Vertex attributes: `[[stage_in]]`, and the design for the half that is not the frontend's
 
 A vertex shader gets its vertices one of two ways. Either it reads them out of a buffer it indexes

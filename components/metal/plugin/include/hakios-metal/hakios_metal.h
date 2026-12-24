@@ -150,10 +150,16 @@ hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_stage_in(const void *bi
 void hakios_metal_kernel_free(hakios_metal_kernel *kernel);
 const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
- * lays it out: every member the set declares, in id order, its [[id(n)]] into IDS and its byte offset into OFFSETS (at
- * most MAX of them). Returns how many members the set has -- more than MAX means the arrays were too short -- or -1 with
+ * lays it out: every member the set declares, in id order, into MEMBERS (at most MAX of them), and the set's size into
+ * SET_SIZE (either may be NULL). Returns how many members the set has -- more than MAX means the arrays were too short -- or -1 with
  * hakios_metal_error(): the front end refused the function, or there is no set at that index. Only the front end runs. */
-int hakios_metal_argument_buffer_layout(const void *bitcode, size_t size, unsigned set, unsigned *ids, unsigned *offsets, unsigned max);
+typedef struct {
+	unsigned id, offset;      /* the first [[id(n)]], and its byte offset in the set */
+	unsigned stride, count;   /* bytes an element, and how many, an id each */
+	unsigned number;          /* 1: a number written in place (constantDataAtIndex:); 0: a descriptor of eight bytes */
+} hakios_metal_argument_member;
+int hakios_metal_argument_buffer_layout(const void *bitcode, size_t size, unsigned set, hakios_metal_argument_member *members, unsigned max,
+    unsigned *set_size);
 /* A function's arguments as Metal's pipeline reflection lists them, one tab-separated line each (the AIR front end's
  * air_module_reflection): into OUT, NUL-terminated, at most OUTSIZE bytes. Returns the text's whole length (call with
  * OUT NULL to size it), -1 with hakios_metal_error() when the bitcode cannot be read. */

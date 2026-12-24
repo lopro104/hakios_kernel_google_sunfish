@@ -399,17 +399,19 @@ unsigned hakios_metal_kernel_resource_count(hakios_metal_kernel* k) { return uns
 
 uint64_t hakios_metal_device_allocated_bytes(hakios_metal_device* d) { return d != nullptr && d->gpu ? d->gpu->allocatedBytes() : 0; }
 
-int hakios_metal_argument_buffer_layout(const void* bitcode, size_t size, unsigned set, unsigned* ids, unsigned* offsets, unsigned max) {
-    std::vector<std::pair<uint32_t, uint32_t>> members;
+int hakios_metal_argument_buffer_layout(const void* bitcode, size_t size, unsigned set, hakios_metal_argument_member* out, unsigned max, unsigned* setSize) {
+    std::vector<ArgumentMember> members;
+    uint32_t bytes = 0;
     std::string why;
-    if (!argumentBufferLayout(bitcode, size, set, &members, &why)) {
+    if (!argumentBufferLayout(bitcode, size, set, &members, &bytes, &why)) {
         failed(why);
         return -1;
     }
     for (unsigned i = 0; i < members.size() && i < max; i++) {
-        if (ids) ids[i] = members[i].first;
-        if (offsets) offsets[i] = members[i].second;
+        const ArgumentMember& m = members[i];
+        if (out) out[i] = hakios_metal_argument_member{m.id, m.offset, m.stride, m.count, m.number ? 1u : 0u};
     }
+    if (setSize) *setSize = bytes;
     return int(members.size());
 }
 

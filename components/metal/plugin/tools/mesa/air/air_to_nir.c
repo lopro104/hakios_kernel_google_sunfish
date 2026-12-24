@@ -2559,6 +2559,104 @@ argbuf_struct_covered(struct air_ctx *c, const struct air_type *st, const struct
    return true;
 }
 
+/* A field of a struct's member table at operand *K: a number or a resource, five fields, `air.indirect_argument` and its
+ * node D (*NESTED NULL), or a struct again, written as in the set itself -- the key and its table first, its [[id]] a bare
+ * integer (CMImaging's CRG::texture2d: a texture and a struct of four short2). *K moves on; false when it is neither. */
+static bool
+argbuf_struct_field(const struct air_md *inner, unsigned *k, uint64_t *off, uint64_t *size, uint64_t *id, const char **tn,
+                    const char **mn, const struct air_md **d, const struct air_md **nested)
+{
+   const char *lead = md_str(inner, *k);
+   const bool in = lead && !strcmp(lead, "air.struct_type_info");
+   const unsigned at = *k + (in ? 2 : 0);
+   const char *key = md_str(inner, at + 5);
+   *d = NULL;
+   *nested = NULL;
+   if (at + 6 >= inner->num_ops || !key || strcmp(key, "air.indirect_argument") || !md_int(inner, at, off) ||
+       !md_int(inner, at + 1, size))
+      return false;
+   *tn = md_str(inner, at + 3);
+   *mn = md_str(inner, at + 4);
+   *k = at + 7;
+   if (in) {
+      *nested = inner->ops[at - 1];
+      return *nested && (*nested)->kind == AIR_MD_NODE && md_int(inner, at + 6, id);
+   }
+   *d = inner->ops[at + 6];
+   if (!*d || (*d)->kind != AIR_MD_NODE)
+      return false;
+   int li = md_key(*d, "air.location_index");
+   return li >= 0 && md_int(*d, li + 1, id);
+}
+
+/* whether the struct INNER describes holds a resource at any depth; false with an error for a table this cannot read */
+static bool
+argbuf_struct_holds_descriptors(struct air_ctx *c, const struct air_md *inner, const char *smn, const struct air_argbuf *ab,
+                                unsigned depth, bool *holds)
+{
+   for (unsigned k = 0; k < inner->num_ops;) {
+      uint64_t off = 0, size = 0, id = 0;
+      const char *tn = NULL, *mn = NULL;
+      const struct air_md *d = NULL, *nested = NULL;
+      if (depth > 8 || !argbuf_struct_field(inner, &k, &off, &size, &id, &tn, &mn, &d, &nested))
+         return air_error(c, "interface: the struct member %s of the argument buffer %s "
+                             "holds a member this translator cannot read", smn, ab->name ? ab->name : "unnamed");
+      if (nested) {
+         if (!argbuf_struct_holds_descriptors(c, nested, smn, ab, depth + 1, holds))
+            return false;
+      } else if (md_key(d, "air.indirect_constant") < 0) {
+         *holds = true;
+      }
+   }
+   return true;
+}
+
+/* the fields of a struct that holds descriptors, at byte BASE and [[id]] ID0 of the set, as members of AB's own */
+static bool
+argbuf_struct_fields(struct air_ctx *c, const struct air_md *inner, uint64_t base, uint64_t id0, const char *smn,
+                     struct air_argbuf *ab)
+{
+   for (unsigned k = 0; k < inner->num_ops;) {
+      uint64_t off = 0, size = 0, id = 0, as = 0;
+      const char *tn = NULL, *mn = NULL;
+      const struct air_md *d = NULL, *nested = NULL;
+      if (!argbuf_struct_field(inner, &k, &off, &size, &id, &tn, &mn, &d, &nested))
+         return air_error(c, "interface: a member of the struct %s of the argument buffer %s has no offset, "
+                             "size or air.location_index", smn, ab->name ? ab->name : "unnamed");
+      if (nested) {
+         if (!argbuf_struct_fields(c, nested, base + off, id0 + id, smn, ab))
+            return false;
+         continue;
+      }
+      bool ib = md_key(d, "air.buffer") >= 0, it = md_key(d, "air.texture") >= 0,
+           is = md_key(d, "air.sampler") >= 0, ic = md_key(d, "air.indirect_constant") >= 0;
+      bool iw = md_key(d, "air.write") >= 0 || md_key(d, "air.read_write") >= 0;
+      if (ib && (!md_key_int(d, "air.address_space", &as) || (as != 1 && as != 2)))
+         return air_error(c, "interface: the buffer %s in the struct %s of the argument "
+                             "buffer %s has no air.address_space of 1 or 2", mn ? mn : "?",
+                          smn, ab->name ? ab->name : "unnamed");
+      if (ib + it + is + ic != 1)
+         return air_error(c, "interface: the member %s of the struct %s of the argument "
+                             "buffer %s is not one number, buffer, texture or sampler",
+                          mn ? mn : "?", smn, ab->name ? ab->name : "unnamed");
+      unsigned m = ab->num_members;
+      ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, m + 1);
+      ab->members[m] = (struct air_argbuf_member) {
+         .offset = base + off,
+         .kind = ic ? AIR_RESOURCE_CONSTANT_BUFFER :
+                 ib ? (as == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER) :
+                 is ? AIR_RESOURCE_SAMPLER : iw ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+         .metal_id = (unsigned)(id0 + id), .index = ~0u,
+         .addrspace = ib ? (unsigned)as : ic ? 2 : 0,
+         .read = true, .write = iw, .name = mn, .type_name = tn, .node = d,
+         .data = ic, .size = (unsigned)size,
+      };
+      ab->num_members = m + 1;
+      ab->has_data |= ic;
+   }
+   return true;
+}
+
 static bool
 argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
                struct air_argbuf *ab)
@@ -2594,53 +2692,11 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
           * outer id plus its own, which is how Metal numbers a struct member's
           * fields. Numbers in it stay the struct's bytes (below). */
          bool descriptors = false;
-         for (unsigned k = 0; k + 6 < inner->num_ops; k += 7) {
-            const struct air_md *d = inner->ops[k + 6];
-            if (!d || d->kind != AIR_MD_NODE)
-               return air_error(c, "interface: the struct member %s of the argument buffer %s "
-                                   "holds a member this translator cannot read", smn,
-                                ab->name ? ab->name : "unnamed");
-            if (md_key(d, "air.indirect_constant") < 0)
-               descriptors = true;
-         }
+         if (!argbuf_struct_holds_descriptors(c, inner, smn, ab, 0, &descriptors))
+            return false;
          if (descriptors) {
-            for (unsigned k = 0; k + 6 < inner->num_ops; k += 7) {
-               const struct air_md *d = inner->ops[k + 6];
-               uint64_t ioff = 0, isize = 0, iid = 0;
-               const char *imn = md_str(inner, k + 4), *itn = md_str(inner, k + 3);
-               int ili = md_key(d, "air.location_index");
-               if (!md_int(inner, k, &ioff) || !md_int(inner, k + 1, &isize) || ili < 0 ||
-                   !md_int(d, ili + 1, &iid))
-                  return air_error(c, "interface: a member of the struct %s of the argument "
-                                      "buffer %s has no offset, size or air.location_index",
-                                   smn, ab->name ? ab->name : "unnamed");
-               bool ib = md_key(d, "air.buffer") >= 0, it = md_key(d, "air.texture") >= 0,
-                    is = md_key(d, "air.sampler") >= 0, ic = md_key(d, "air.indirect_constant") >= 0;
-               bool iw = md_key(d, "air.write") >= 0 || md_key(d, "air.read_write") >= 0;
-               uint64_t ias = 0;
-               if (ib && (!md_key_int(d, "air.address_space", &ias) || (ias != 1 && ias != 2)))
-                  return air_error(c, "interface: the buffer %s in the struct %s of the argument "
-                                      "buffer %s has no air.address_space of 1 or 2", imn ? imn : "?",
-                                   smn, ab->name ? ab->name : "unnamed");
-               if (ib + it + is + ic != 1)
-                  return air_error(c, "interface: the member %s of the struct %s of the argument "
-                                      "buffer %s is not one number, buffer, texture or sampler",
-                                   imn ? imn : "?", smn, ab->name ? ab->name : "unnamed");
-               unsigned m = ab->num_members;
-               ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, m + 1);
-               ab->members[m] = (struct air_argbuf_member) {
-                  .offset = off + ioff,
-                  .kind = ic ? AIR_RESOURCE_CONSTANT_BUFFER :
-                          ib ? (ias == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER) :
-                          is ? AIR_RESOURCE_SAMPLER : iw ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
-                  .metal_id = (unsigned)(sid + iid), .index = ~0u,
-                  .addrspace = ib ? (unsigned)ias : ic ? 2 : 0,
-                  .read = true, .write = iw, .name = imn, .type_name = itn, .node = d,
-                  .data = ic, .size = (unsigned)isize,
-               };
-               ab->num_members = m + 1;
-               ab->has_data |= ic;
-            }
+            if (!argbuf_struct_fields(c, inner, off, sid, smn, ab))
+               return false;
             /* (the struct's own entry in the type table is covered by its first
              * field's offset) */
             i += 9;
@@ -3060,6 +3116,53 @@ allocate_argbuf_indices(struct air_ctx *c)
       for (unsigned k = 0; k < ab->num_members; k++)
          if (!ab->members[k].data && !argbuf_bind_member(c, ab, &ab->members[k]))
             return;
+   }
+}
+
+static void
+argbuf_add_entry(struct air_ctx *c, const struct air_argbuf *ab, const struct air_md *d, unsigned id, uint64_t offset,
+                 uint64_t size, bool number)
+{
+   uint64_t count = 1;
+   const int li = d ? md_key(d, "air.location_index") : -1;
+   if (number && (li < 0 || !md_int(d, li + 2, &count) || count == 0 || size % count))
+      count = 1;   /* (an array of numbers has an [[id]] for each) */
+   c->info->argbuf_entries = reralloc(c->mem_ctx, c->info->argbuf_entries, struct air_argbuf_entry, c->info->num_argbuf_entries + 1);
+   c->info->argbuf_entries[c->info->num_argbuf_entries++] = (struct air_argbuf_entry) {
+      .set = ab->metal_index, .set_size = ab->size, .id = id, .offset = (unsigned)offset,
+      .stride = number ? (unsigned)(size / count) : 8, .count = (unsigned)count, .number = number,
+   };
+}
+
+static void
+argbuf_add_struct_entries(struct air_ctx *c, const struct air_argbuf *ab, const struct air_md *inner, unsigned id0, uint64_t base)
+{
+   for (unsigned k = 0; k < inner->num_ops;) {
+      uint64_t off = 0, size = 0, id = 0;
+      const char *tn = NULL, *mn = NULL;
+      const struct air_md *d = NULL, *nested = NULL;
+      if (!argbuf_struct_field(inner, &k, &off, &size, &id, &tn, &mn, &d, &nested))
+         return;   /* (argbuf_struct_holds_descriptors has read all of it already) */
+      if (nested)
+         argbuf_add_struct_entries(c, ab, nested, id0 + (unsigned)id, base + off);
+      else
+         argbuf_add_entry(c, ab, d, id0 + (unsigned)id, base + off, size, true);
+   }
+}
+
+/* what an application's encoder writes, member by member: air_argbuf_entry */
+static void
+argbuf_entries(struct air_ctx *c)
+{
+   for (unsigned s = 0; s < c->num_argbufs; s++) {
+      const struct air_argbuf *ab = &c->argbufs[s];
+      for (unsigned i = 0; i < ab->num_members; i++) {
+         const struct air_argbuf_member *m = &ab->members[i];
+         if (m->data && m->node && md_key(m->node, "air.indirect_constant") < 0)
+            argbuf_add_struct_entries(c, ab, m->node, m->metal_id, m->offset);   /* (a struct of numbers: its table) */
+         else
+            argbuf_add_entry(c, ab, m->node, m->metal_id, m->offset, m->size, m->data);
+      }
    }
 }
 
@@ -6305,6 +6408,28 @@ val_holds_ptr(const struct air_val *v)
  */
 #define AIR_MAX_ARG_LEAVES 64
 
+/* A call's result that comes back a member at a time, one out-parameter each: a struct, or an array of numbers
+ * (CMImaging's gather3Pixels returns [3 x <4 x float>]). An array of anything else is not one of them and is refused
+ * where it is returned: its elements would have no parameter, and an array has no padding to leave out. */
+static bool
+ret_in_members(const struct air_type *rt)
+{
+   return rt->kind == AIR_TYPE_STRUCT ||
+          (rt->kind == AIR_TYPE_ARRAY && rt->count <= AIR_MAX_ARG_LEAVES && ret_member_is_number(rt->elem));
+}
+
+static unsigned
+ret_num_members(const struct air_type *rt)
+{
+   return rt->kind == AIR_TYPE_STRUCT ? rt->num_members : (unsigned)rt->count;
+}
+
+static const struct air_type *
+ret_member(const struct air_type *rt, unsigned i)
+{
+   return rt->kind == AIR_TYPE_STRUCT ? rt->members[i] : rt->elem;
+}
+
 /* the numbers inside a type, or why it has one that no parameter can carry */
 static bool
 type_leaves(struct air_ctx *c, const struct air_type *t,
@@ -6873,11 +6998,11 @@ translate_callee_body(struct air_ctx *c, const struct air_function *f,
     * a number belongs", which was emit_return inside the callee asking for the
     * returned struct as a register.
     */
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   bool ret_struct = has_ret && ret_in_members(rt);
    unsigned nret = 0;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++)
-         nret += ret_member_is_number(rt->members[i]);
+      for (unsigned i = 0; i < ret_num_members(rt); i++)
+         nret += ret_member_is_number(ret_member(rt, i));
    } else if (has_ret) {
       nret = 1;
    }
@@ -6916,14 +7041,14 @@ translate_callee_body(struct air_ctx *c, const struct air_function *f,
    unsigned idx = 0;
    const struct glsl_type *ret_glsl = NULL;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
+      for (unsigned i = 0; i < ret_num_members(rt); i++) {
+         if (!ret_member_is_number(ret_member(rt, i)))
             continue;
          fn->params[idx++] = (nir_parameter){
             .num_components = 1, .bit_size = 32,
             .is_return = true,
             .mode = nir_var_function_temp,
-            .type = param_glsl_type(c, rt->members[i]),
+            .type = param_glsl_type(c, ret_member(rt, i)),
          };
       }
    } else if (has_ret) {
@@ -7014,16 +7139,16 @@ translate_callee_body(struct air_ctx *c, const struct air_function *f,
     */
    if (ret_struct) {
       c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *,
-                                    MAX2(rt->num_members, 1));
-      c->num_ret_fields = rt->num_members;
+                                    MAX2(ret_num_members(rt), 1));
+      c->num_ret_fields = ret_num_members(rt);
       unsigned p = 0;
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
+      for (unsigned i = 0; i < ret_num_members(rt); i++) {
+         if (!ret_member_is_number(ret_member(rt, i)))
             continue;
          c->ret_fields[i] =
             nir_build_deref_cast(&c->b, nir_load_param(&c->b, p++),
                                  nir_var_function_temp,
-                                 param_glsl_type(c, rt->members[i]), 0);
+                                 param_glsl_type(c, ret_member(rt, i)), 0);
       }
    } else if (has_ret) {
       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
@@ -7244,7 +7369,7 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   bool ret_struct = has_ret && ret_in_members(rt);
 
    nir_variable *tmp = NULL;
    /* One local per member for a struct return, in the member order
@@ -7253,15 +7378,15 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
     * same thing an extractvalue of an undef field already reads.
     */
    nir_variable **fields = ret_struct ?
-      rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
+      rzalloc_array(c->mem_ctx, nir_variable *, MAX2(ret_num_members(rt), 1)) : NULL;
    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
    unsigned idx = 0;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
+      for (unsigned i = 0; i < ret_num_members(rt); i++) {
+         if (!ret_member_is_number(ret_member(rt, i)))
             continue;
          fields[i] = nir_local_variable_create(c->b.impl,
-                                               param_glsl_type(c, rt->members[i]),
+                                               param_glsl_type(c, ret_member(rt, i)),
                                                "callret");
          call->params[idx++] =
             nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
@@ -7318,8 +7443,8 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    nir_builder_instr_insert(&c->b, &call->instr);
 
    if (ret_struct) {
-      struct air_val *agg = air_val_agg(c, rt->num_members);
-      for (unsigned i = 0; i < rt->num_members; i++)
+      struct air_val *agg = air_val_agg(c, ret_num_members(rt));
+      for (unsigned i = 0; i < ret_num_members(rt); i++)
          if (fields[i])
             agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
       air_set(c, &in->base, agg);
@@ -9527,6 +9652,9 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
             ralloc_strdup(mem_ctx, info->resources[i].type_name);
       }
    }
+   if (info->num_argbuf_entries)
+      info->argbuf_entries = ralloc_memdup(mem_ctx, info->argbuf_entries,
+                                           info->num_argbuf_entries * sizeof(*info->argbuf_entries));
    if (info->num_varyings) {
       info->varyings = ralloc_memdup(mem_ctx, info->varyings,
                                      info->num_varyings * sizeof(*info->varyings));
@@ -9729,8 +9857,10 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     */
    if (!c.error[0] && c.num_argbufs)
       allocate_argbuf_indices(&c);
-   if (!c.error[0] && options && options->interface_only)
+   if (!c.error[0] && options && options->interface_only) {
+      argbuf_entries(&c);
       goto interface_read;
+   }
 
    /* the entry point's parameters, as the body will read them */
    for (unsigned i = 0; i < (wrap ? 0 : c.num_params) && !c.error[0]; i++) {
