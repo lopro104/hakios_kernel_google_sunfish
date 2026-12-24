@@ -5888,6 +5888,41 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* A loop inside one AIR block (nir_push_loop is for a structured impl): a head that tests, a body that goes back to the
+ * head, an exit where translation carries on. What changes from one trip to the next lives in a local variable. */
+static nir_block *
+air_new_block(struct air_ctx *c)
+{
+   nir_block *n = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
+   n->cf_node.parent = &c->b.impl->cf_node;
+   return n;
+}
+
+void
+air_loop_head(struct air_ctx *c, struct air_loop *lp)
+{
+   lp->head = air_new_block(c);
+   lp->body = air_new_block(c);
+   lp->exit = air_new_block(c);
+   nir_goto(&c->b, lp->head);
+   c->b.cursor = nir_after_block(lp->head);
+}
+
+void
+air_loop_test(struct air_ctx *c, struct air_loop *lp, nir_def *go_on)
+{
+   nir_goto_if(&c->b, lp->body, go_on, lp->exit);
+   c->b.cursor = nir_after_block(lp->body);
+}
+
+void
+air_loop_end(struct air_ctx *c, struct air_loop *lp)
+{
+   nir_goto(&c->b, lp->head);
+   c->b.cursor = nir_after_block(lp->exit);
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {

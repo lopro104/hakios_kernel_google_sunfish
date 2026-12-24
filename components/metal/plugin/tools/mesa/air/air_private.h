@@ -401,6 +401,10 @@ int air_null_texture_slot(struct air_ctx *c);
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
+struct air_loop { nir_block *head, *body, *exit; };
+void air_loop_head(struct air_ctx *c, struct air_loop *lp);
+void air_loop_test(struct air_ctx *c, struct air_loop *lp, nir_def *go_on);
+void air_loop_end(struct air_ctx *c, struct air_loop *lp);
 bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *out);
 /* llvm.memcpy of BYTES with a local that holds a pointer (AIR_PTR_SLOT) on either side, in BLOCK; *DONE false, and
  * nothing done, when neither is one */

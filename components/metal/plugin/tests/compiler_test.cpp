@@ -806,6 +806,14 @@ TEST(compiler_matches_the_stage_fixtures) {
         if (fs == nullptr) std::printf("       local_path_fs: %s\n", why.c_str());
         if (fs != nullptr) CHECK_EQ(fs->stage.k.pvtmemSize, 0u);
     }
+    // operations on bits against their answers (air_run prints 1 1 1 1)
+    {
+        std::vector<uint8_t> bc = bitcodeOf("bits_fs");
+        std::string why;
+        auto fs = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(fs != nullptr);
+        if (fs == nullptr) std::printf("       bits_fs: %s\n", why.c_str());
+    }
     // forty single floats between the stages: four to a slot, linked when both list the same, refused when they do not
     {
         std::vector<uint8_t> v = bitcodeOf("pack_vs"), f = bitcodeOf("pack_fs"), g = bitcodeOf("pack_less_fs");
@@ -1134,6 +1142,18 @@ TEST(a_kernel_counting_leading_zeros_compiles) {
         return;
     }
     std::vector<uint8_t> bc = bitcodeOf("clz_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) std::printf("       %s\n", why.c_str());
+}
+
+// a memcpy of 7 bytes, and one of a length read from a buffer (Metal's own copy kernels, ClothPhysics)
+TEST(a_kernel_copying_odd_and_run_time_lengths_compiles) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("copy_odd_id");
     CHECK(!bc.empty());
     if (bc.empty()) return;
     std::string why;
