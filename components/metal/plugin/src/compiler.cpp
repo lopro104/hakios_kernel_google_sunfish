@@ -1987,14 +1987,9 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         out->stage.k.numTextureSlots = std::max(out->stage.k.numTextureSlots, i + 1);
         out->stage.fbRead = 1;
     }
-    // The varyings' names, VAR0 first. The front end records the VERTEX side as the mangled string after the
-    // air.vertex_output key ("generated(5colorDv4_f)", air_to_nir.c:2571-2573) and the FRAGMENT side as air.arg_name
-    // ("color", :2499-2511) -- two different strings for one varying, and air_shader_info has no field for the FS's
-    // mangled name (nir_air.h: air_varying holds one name). A by-name link needs the same string on both sides, so the
-    // FS's names are left EMPTY here rather than filled with a name that cannot match (the gap air-vs-fs.md names:
-    // the front end would have to record md_str(node, key + 1) for an air.fragment_input). With one varying both
-    // sides land on VAR0 by order and the link is by slot (render::link), which is what the milestone needs.
-    if (out->stage.kind == kStageVertex) {
+    // The varyings' names, VAR0 first: the string after air.vertex_output and after air.fragment_input
+    // ("generated(5colorDv4_f)", "user(locn0)"), the same on both sides: what linkProgram pairs them by
+    {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
@@ -2014,7 +2009,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         return nullptr;
     }
     const Stage& V = vs->stage;
-    const Stage& F = fs->stage;
+    Stage F = fs->stage;
     if (V.kind != kStageVertex) {
         refuse(why, vs->name + " is not a vertex stage");
         return nullptr;
@@ -2052,10 +2047,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         refuse(why, stageName(*fs) + " writes a stencil reference: no stencil attachment is served");
         return nullptr;
     }
-    if (F.sampleMaskRegid != a6xx::kRegidNone || F.writesSmask) {
-        refuse(why, stageName(*fs) + " writes a sample mask: no multisampling is served");
-        return nullptr;
-    }
+    // (a stage writing a sample mask is served: the draw gives its register to the rasterizer's output, render.cpp)
     // (a stage that runs once a sample is served: one that reads a multisample target, lowerFbRead, and the draw sets
     // PER_SAMP_MODE for it, render.cpp)
     // (a dual-source stage is served: the draw takes its second colour as the blend's second source, render.cpp)
@@ -2090,6 +2082,26 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         refuse(why, "the two stages need " + std::to_string(V.k.constlen + F.k.constlen) + " vec4 of constants together (" + std::to_string(V.k.constlen) +
                         " + " + std::to_string(F.k.constlen) + "): the pipeline has " + std::to_string(kMaxConstPipeline) + " (ir3_compiler.c max_const_pipeline)");
         return nullptr;
+    }
+    // --- the varyings, paired by name: the front end numbers each side's in the order it lists them, and the lists differ
+    // when the vertex stage writes one the fragment stage does not take (a WebGL page's did, and every varying after
+    // it was read from its neighbour's place). The fragment stage's take the slots of the vertex stage's of the same name.
+    // All of them or none: a name the vertex stage does not have leaves the order, which is what a stage without
+    // names has too.
+    {
+        uint8_t slots[kMaxStageInputs] = {};
+        bool named = true;
+        for (uint32_t i = 0; i < F.numInputs && named; i++) {
+            slots[i] = F.inputs[i].slot;
+            if (F.inputs[i].sysval || F.inputs[i].slot < VARYING_SLOT_VAR0 || F.inputs[i].slot >= VARYING_SLOT_VAR0 + 32) continue;
+            const size_t at = F.inputs[i].slot - VARYING_SLOT_VAR0;
+            const std::string* name = at < fs->varyingNames.size() ? &fs->varyingNames[at] : nullptr;
+            size_t k = 0;
+            while (name != nullptr && k < vs->varyingNames.size() && vs->varyingNames[k] != *name) k++;
+            named = name != nullptr && !name->empty() && k < vs->varyingNames.size();
+            slots[i] = uint8_t(VARYING_SLOT_VAR0 + k);
+        }
+        for (uint32_t i = 0; i < F.numInputs && named; i++) F.inputs[i].slot = slots[i];
     }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();

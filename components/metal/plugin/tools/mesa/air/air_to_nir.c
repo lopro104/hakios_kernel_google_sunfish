@@ -3510,8 +3510,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          var->data.interpolation = INTERP_MODE_SMOOTH;
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
-      if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
-         add_varying(c, name, slot, air_nir_components(t), node);
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         /* the linking name is the string after the key, as the vertex side's ("generated(5colorDv4_f)", "user(locn0)");
+          * air.arg_name is the member's own name, for a reader */
+         int key = md_key(node, "air.fragment_input");
+         const char *link = key >= 0 ? md_str(node, key + 1) : NULL;
+         add_varying(c, link ? link : name, slot, air_nir_components(t), node);
+      }
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */

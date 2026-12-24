@@ -796,16 +796,35 @@ TEST(compiler_matches_the_stage_fixtures) {
         CHECK_EQ(s->stage.k.numUbos, 0u);
         CHECK_EQ(s->stage.k.numTextureSlots, 0u);
     }
-    // the varyings' names: the VS side carries the mangled name the front end recorded, VAR0 first; the FS side is
-    // left empty because air_shader_info only has air.arg_name ("color") for it, which cannot match the VS's string
-    // (src/compiler.cpp says so; air-vs-fs.md's varying-names gap)
-    if (colorVs != nullptr) {
-        CHECK_EQ(colorVs->varyingNames.size(), size_t(1));
-        if (!colorVs->varyingNames.empty()) CHECK(colorVs->varyingNames[0] == "generated(5colorDv4_f)");
+    // the varyings' names: the mangled name the front end records, VAR0 first, the same string on both sides
+    for (const auto& s : {colorVs, colorFs}) {
+        if (s == nullptr) continue;
+        CHECK_EQ(s->varyingNames.size(), size_t(1));
+        if (!s->varyingNames.empty()) CHECK(s->varyingNames[0] == "generated(5colorDv4_f)");
     }
     if (flatVs != nullptr) CHECK(flatVs->varyingNames.empty());
-    if (colorFs != nullptr) CHECK(colorFs->varyingNames.empty());
     if (flatFs != nullptr) CHECK(flatFs->varyingNames.empty());
+
+    // a vertex stage that writes one more varying, before the colour, which the fragment stage does not take: the colour is
+    // still the colour's register
+    if (colorVs != nullptr && colorFs != nullptr && colorVs->stage.numOutputs < kMaxStageOutputs) {
+        auto more = std::make_shared<CompiledStage>(*colorVs);
+        uint32_t color = a6xx::kRegidNone;
+        for (uint32_t i = 0; i < more->stage.numOutputs; i++) {
+            if (more->stage.outputs[i].slot != 32) continue;   // VAR0
+            color = more->stage.outputs[i].regid;
+            more->stage.outputs[more->stage.numOutputs] = more->stage.outputs[i];
+            more->stage.outputs[more->stage.numOutputs].regid = uint8_t(color + 4);
+            more->stage.outputs[i].slot = 33;
+        }
+        more->stage.numOutputs++;
+        more->varyingNames = {"generated(1uDv2_f)", colorVs->varyingNames.empty() ? "" : colorVs->varyingNames[0]};
+        std::string why;
+        auto p = linkProgram(more, colorFs, PixelFormat::kRGBA8Unorm, &why);
+        CHECK(p != nullptr);
+        if (p == nullptr) std::printf("       %s\n", why.c_str());
+        else CHECK_EQ(uint32_t(p->program.link.var[0].regid), color);
+    }
 }
 
 // a kernel through compileStage and a stage through compileAir: each refused by name, not compiled into the other shape
@@ -961,9 +980,8 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     CHECK(link(vs, m) == nullptr);
     expectRefusal(why, "the fragment stage tri_flat_fs writes a stencil reference: no stencil attachment is served");
     m = copyOf(fs);
-    m->stage.sampleMaskRegid = 4;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs writes a sample mask: no multisampling is served");
+    m->stage.sampleMaskRegid = 4;   // a stage writing a sample mask links: the draw gives its register to the output
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.fbRead = 1;   // a framebuffer fetch is the draw's to serve now (its slot is checked there): the pipeline links
     CHECK(link(vs, m) != nullptr);
