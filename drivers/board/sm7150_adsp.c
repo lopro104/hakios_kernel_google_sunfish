@@ -2429,6 +2429,7 @@ static struct {
 	uint16_t cvp;                           /* a call's path */
 	bool attached, started, running, failed;
 	bool quiet;                             /* a trial: the amplifiers muted */
+	bool ears;                              /* the path ends at the headphones' port, not the speakers' */
 	bool tuned;                             /* the path has the maker's topology and settings */
 	bool at_muted;                          /* what the DSP was last told of the mute button */
 	bool loud_set;                          /* the amplifiers' volumes are a call's; what they were: */
@@ -2442,6 +2443,7 @@ static volatile uint32_t voice_states;          /* its calls' states, a byte eac
 static volatile bool voice_muted;               /* iOS's mute button, for the call that runs */
 static uint32_t voice_call_on;                  /* boot-arg and sysctl voice_call */
 static int voice_volume = -14, voice_speaker = -1;
+static int voice_ears = 1;                      /* sysctl voice_ears: a call goes to the headphones when iOS's route is them */
 /*
  * What the next call does to the microphone. 0x10F70: nothing, the default: with an echo canceller the other side heard nothing at
  * all (two calls on 2026-12-23: the maker's, 0, and the DSP's own, 0x10F71; every command and nearly every setting was taken, the
@@ -2769,19 +2771,21 @@ voice_down(void)
 	say("adsp: voice: over: %s\n", voice_said);
 }
 
+#define VOICE_AT_EARS   3       /* at_speaker: the headphones (their volume is the jack's driver's); the microphone as for the loudspeaker: the phone is not at the mouth */
+
 /* The amplifiers as a call wants them; also when the volume or the speaker is changed in a call. */
 static void
 voice_loudness(void)
 {
 	const int volume = voice.quiet ? -102 : MAX(MIN(voice_volume, 0), -102),
-	    speaker = voice_speaker < 0 ? !hakios_audio_receiver() : voice_speaker;
+	    speaker = voice.ears ? VOICE_AT_EARS : voice_speaker < 0 ? !hakios_audio_receiver() : voice_speaker;
 
 	if (voice.loud_set && volume == voice.at_volume && speaker == voice.at_speaker) {
 		return;
 	}
 	/* the loudspeaker in a call is the bottom one alone, as Android's voice-speaker is: the top one adds to the echo */
-	(void)hakios_amp_volume(0x40, speaker == 1 ? -102 : volume, voice.loud_set ? NULL : &voice.before[0]);
-	(void)hakios_amp_volume(0x41, speaker ? volume : -102, voice.loud_set ? NULL : &voice.before[1]);
+	(void)hakios_amp_volume(0x40, speaker == 1 || voice.ears ? -102 : volume, voice.loud_set ? NULL : &voice.before[0]);
+	(void)hakios_amp_volume(0x41, speaker && !voice.ears ? volume : -102, voice.loud_set ? NULL : &voice.before[1]);
 	/* the microphone as Android has it in a call: 16.5 dB over a recording's level at the ear, 22.5 on the speakers */
 	if (!hakios_rt5514_gain(speaker ? 53 : 45)) {
 		say("adsp: voice: the microphone's level was not taken\n");
@@ -2950,7 +2954,7 @@ voice_up(uint16_t rx_port, uint16_t tx_port, bool quiet)
 	}
 	voice.running = true;
 	voice.calls++;
-	say("adsp: voice: A CALL'S SOUND RUNS (%s): %s\n", quiet ? "a trial, muted" : voice.at_speaker == 0 ? "the earpiece" : voice.at_speaker == 1 ? "the loudspeaker" : "both speakers", voice_said);
+	say("adsp: voice: A CALL'S SOUND RUNS (%s): %s\n", quiet ? "a trial, muted" : voice.ears ? "the headphones" : voice.at_speaker == 0 ? "the earpiece" : voice.at_speaker == 1 ? "the loudspeaker" : "both speakers", voice_said);
 	return true;
 failed:
 	voice.failures++;
@@ -3026,6 +3030,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_call, CTLFLAG_RW | CTLFLAG_LOCKED, &vo
     "1: the DSP carries a call's sound when the modem has one");
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_volume, 0, "a call's loudness in dB, -102 to 0");
 SYSCTL_INT(_kern_hakios, OID_AUTO, voice_speaker, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_speaker, 0, "a call on: 0 the earpiece, 1 the loudspeaker, 2 both, -1 what iOS has chosen");
+SYSCTL_INT(_kern_hakios, OID_AUTO, voice_ears, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_ears, 0, "1: a call goes to the headphones while iOS's route is them; 0: never");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_tx_topology, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_tx_topology, 0,
     "what the next call does to the microphone: 0 as the phone's maker has it, 0x10F70 nothing, 0x10F71 the DSP's own echo canceller");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, audiopd, CTLFLAG_RW | CTLFLAG_LOCKED, &rpc_audiopd, 0,
@@ -3117,6 +3122,7 @@ darwin_fill(int16_t *p)
 static bool darwin_mode, period_had_sound;
 extern volatile uint32_t hakios_jack_tone;
 volatile uint32_t hakios_jack_tone;
+#define AFE_PORT_HEADPHONES     0xb030          /* RX_CDC_DMA_RX_0 */
 static struct { bool port, path, routed; uint32_t path_id, speaker_id; } headphones;    /* headphones_up() */
 
 /* A period of 1 kHz at -20 dBFS in both channels (or of silence), where the DSP reads it, and the write that says so. */
@@ -3822,8 +3828,8 @@ step_tone(bool darwin)
 		 * while there is sound and for three seconds after, then paused (configured, GLOBAL_EN off); an error bit, looked
 		 * for every half second while it is on, powers it down for the rest of the run.
 		 */
-		uint32_t silent_ms = 0, look_ms = 0, report_ms = 0, starts = 0, mic_idle_ms = 0;
-		bool wrote = true, dead = !amp_ready;
+		uint32_t silent_ms = 0, look_ms = 0, report_ms = 0, starts = 0, mic_idle_ms = 0, ears_ms = 0;
+		bool wrote = true, dead = !amp_ready, ears_refused = false;
 
 		uint32_t trial_ms = 0;
 
@@ -3876,20 +3882,36 @@ step_tone(bool darwin)
 			} else if (!mic_needed) {
 				mic.failed = false;             /* (a failed start is tried again when Darwin opens it anew) */
 			}
+			/*
+			 * The headphones: iOS's route says so and the plug is in. In a call the path is made anew at the other port, once the route
+			 * has stood for 300 ms (iOS changes it back and forth while it settles); macros_poll() ends it before the port goes.
+			 */
+			const bool ears = voice_ears != 0 && headphones.routed && !ears_refused && !tap_wanted && hakios_audio_headphones();
+
+			ears_ms = voice.running && ears != voice.ears ? ears_ms + step : 0;
+			if (ears_ms >= 300 && !alone.on) {
+				say("adsp: voice: the call moves to %s\n", ears ? "the headphones" : "the phone's own speakers");
+				voice_down();
+			}
 			if (call && !voice.running && !voice.failed && (mic.running || mic.failed)) {
 				voice_said[0] = 0;
 				if (tap_wanted && trial_ms != 0 && !voice_wanted) {
 					(void)voice_sessions();         /* (the modem's, to go back to) */
 					(void)alone_begin();
 				}
-				voice.failed = !voice_up(AFE_PORT_SEC_MI2S_RX, AFE_PORT_TERT_TDM_TX, trial_ms != 0);
+				voice.ears = ears;
+				voice.failed = !voice_up(ears ? AFE_PORT_HEADPHONES : AFE_PORT_SEC_MI2S_RX, AFE_PORT_TERT_TDM_TX, trial_ms != 0);
+				if (voice.failed && ears) {     /* rather at the phone's own ear than not heard: until this call ends */
+					ears_refused = true;
+					voice.failed = false;
+				}
 			} else if (!call) {
 				if (voice.running) {
 					tap_down();
 					voice_down();
 				}
 				alone_end();
-				voice.failed = false;
+				voice.failed = ears_refused = false;
 			}
 			if (voice.running) {
 				voice_loudness();
@@ -3904,7 +3926,7 @@ step_tone(bool darwin)
 						tap_up();
 					}
 				}
-				sound_now = true;               /* the amplifiers stay on: the voice does not pass through here */
+				sound_now = sound_now || !voice.ears;   /* the amplifiers stay on: the voice does not pass through here */
 			}
 			if (trial_ms != 0) {
 				trial_ms = trial_ms > step ? trial_ms - step : 0;
@@ -4165,7 +4187,6 @@ macro_clock(uint32_t id, uint32_t hz, bool enable)
 }
 
 /* Darwin's stream moved from the speaker's path to the headphones': the codec's DMA port and a path of its own, and back */
-#define AFE_PORT_HEADPHONES     0xb030          /* RX_CDC_DMA_RX_0 */
 
 static bool
 playback_route(uint32_t path)
@@ -4232,6 +4253,9 @@ macros_poll(void)
 	__asm__ volatile ("dmb ish" ::: "memory");
 	macros_ok = true;
 	if (!(wanted & 4)) {
+		if (voice.running && voice.ears) {
+			voice_down();           /* the plug is out in a call: it goes on at the phone's own speakers (darwin_mode's loop) */
+		}
 		headphones_down();              /* (before the clocks its port runs on) */
 	}
 	if (wanted != 0 && !macros_voted) {
