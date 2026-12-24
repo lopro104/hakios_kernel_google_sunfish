@@ -2108,6 +2108,15 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
             slots[i] = uint8_t(VARYING_SLOT_VAR0 + k);
         }
         for (uint32_t i = 0; i < F.numInputs && named; i++) F.inputs[i].slot = slots[i];
+        // (slots of several varyings each, air_to_nir.c's pack_varyings: only the same ones on both sides)
+        auto packed = [](const CompiledStage& s) {
+            for (const std::string& v : s.varyingNames) if (v.compare(0, 7, "packed:") == 0) return true;
+            return false;
+        };
+        if (!named && (packed(*vs) || packed(*fs))) {
+            refuse(why, vs->name + " and " + fs->name + " have too many varyings to give each its own place, and do not list the same ones");
+            return nullptr;
+        }
     }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();

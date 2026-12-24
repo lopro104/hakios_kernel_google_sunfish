@@ -806,6 +806,24 @@ TEST(compiler_matches_the_stage_fixtures) {
         if (fs == nullptr) std::printf("       local_path_fs: %s\n", why.c_str());
         if (fs != nullptr) CHECK_EQ(fs->stage.k.pvtmemSize, 0u);
     }
+    // forty single floats between the stages: four to a slot, linked when both list the same, refused when they do not
+    {
+        std::vector<uint8_t> v = bitcodeOf("pack_vs"), f = bitcodeOf("pack_fs"), g = bitcodeOf("pack_less_fs");
+        std::string why;
+        std::shared_ptr<CompiledStage> vs = v.empty() ? nullptr : compileStage(v.data(), v.size(), &why);
+        std::shared_ptr<CompiledStage> fs = f.empty() ? nullptr : compileStage(f.data(), f.size(), &why);
+        std::shared_ptr<CompiledStage> less = g.empty() ? nullptr : compileStage(g.data(), g.size(), &why);
+        CHECK(vs != nullptr && fs != nullptr && less != nullptr);
+        if (vs == nullptr || fs == nullptr || less == nullptr) std::printf("       %s\n", why.c_str());
+        if (vs && fs && less) {
+            CHECK_EQ(vs->varyingNames.size(), size_t(10));
+            auto linked = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+            CHECK(linked != nullptr);
+            if (linked == nullptr) std::printf("       %s\n", why.c_str());
+            CHECK(linkProgram(vs, less, PixelFormat::kRGBA8Unorm, &why) == nullptr);
+            expectRefusal(why, "pack_vs and pack_less_fs have too many varyings to give each its own place, and do not list the same ones");
+        }
+    }
     // six [[clip_distance]]s: two slots of outputs, linked after the position, the link agreeing with Mesa's
     {
         std::vector<uint8_t> bc = bitcodeOf("clip_six_vs");

@@ -235,6 +235,7 @@ struct air_ctx {
       unsigned binding;
       unsigned offset;      /* bytes, when has_offset */
       bool has_offset;
+      bool is_image;        /* a texture bound at program scope that the shader writes */
       bool skip;            /* llvm.* lists, and anything that failed */
 
       /* A PROGRAM-SCOPE VARIABLE THAT IS A VALUE, not memory. Set by
@@ -253,6 +254,11 @@ struct air_ctx {
       uint64_t bits;
       unsigned bit_size;
    } *global_plan;
+
+   /* the stage has more varyings than the hardware has places for (pack_varyings): its single floats go four to a slot;
+    * PACK_SLOT is the one being filled, PACK_USED of its components taken, PACK_BASE its driver location */
+   bool pack;
+   unsigned pack_slot, pack_used, pack_base;
 
    /* Samplers older compilers give as `inttoptr (i64 STATE to ptr addrspace(2))` in the call itself, where newer
     * ones name a global __air_sampler_state: one inline sampler per distinct state word (plan_cast_samplers). */
@@ -300,6 +306,7 @@ struct air_ctx {
    unsigned num_outputs;
    struct {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
+      bool gated_off;         /* its function constant predicate leaves it out */
       unsigned index;         /* dual-source index */
       nir_variable *var;
    } *outputs;
