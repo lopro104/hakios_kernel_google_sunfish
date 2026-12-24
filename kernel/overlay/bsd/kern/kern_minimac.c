@@ -78,6 +78,14 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 	 */
 	if ((*cs_flags & CS_ADHOC) && !miniamfi_has_teamid(cs_blob)) {
 		*cs_flags |= CS_PLATFORM_BINARY;
+		/*
+		 * The same by its other name, csops(CS_OPS_VALIDATION_CATEGORY): iOS 27's own programs ask for that. nsurlsessiond
+		 * lets only the platform's have a download unpacked on its way in ("Client tried to set an SZExtractor but is not a
+		 * platform binary"): refused, mobileassetd got its archives as they are, still encrypted, threw them away ("Failed
+		 * to decrypt asset content") and fetched them again after the next start, 1 GB each time (27.3.1, the Pixel 4a).
+		 * Third-party programs stay without one (0): App Store and development signatures are not told apart here.
+		 */
+		(void)csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_PLATFORM);
 	}
 	return 0;
 }
