@@ -508,6 +508,8 @@ GenericARMPE::setGMTTimeOfDay(long secs)
 enum { kWakeCalendar, kWakeMaintenance, kWakeSleepService, kWakeKinds };
 static long gWakeUTC[kWakeKinds];       /* seconds since 1970; 0: none */
 static long gWakeRelative;              /* seconds after sleeping; 0: none */
+static uint32_t gWakeOver[kWakeKinds];  /* those taken back because they were over: said with the next one asked for */
+static long gWakeGiven;                 /* the date the last sleep was given to end at */
 
 /* An IOPMCalendarStruct (UTC) in seconds since 1970; 0 for one without a year (a wake taken back). */
 static long
@@ -535,6 +537,7 @@ wakeSetting(OSObject * target, const OSSymbol * type, OSObject * value, uintptr_
 	OSData * data = OSDynamicCast(OSData, value);
 	OSNumber * number = OSDynamicCast(OSNumber, value);
 	long secs = 0;
+	static uint32_t said;
 
 	if (data != NULL && data->getLength() == sizeof(IOPMCalendarStruct)) {
 		secs = calendarSeconds((const IOPMCalendarStruct *) data->getBytesNoCopy());
@@ -547,6 +550,11 @@ wakeSetting(OSObject * target, const OSSymbol * type, OSObject * value, uintptr_
 	findBootEpoch();
 	IOLog("GenericARMPE: a wake asked for: %s, %ld s from now\n", type->getCStringNoCopy(),
 	    refcon < kWakeKinds ? (secs != 0 ? secs - (gBootEpoch + hwSeconds()) : 0) : gWakeRelative);
+	if (gWakeOver[0] + gWakeOver[1] + gWakeOver[2] != said) {
+		said = gWakeOver[0] + gWakeOver[1] + gWakeOver[2];
+		IOLog("GenericARMPE: taken back because they were over, so far: %u by calendar, %u maintenance, %u sleep service\n",
+		    gWakeOver[0], gWakeOver[1], gWakeOver[2]);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -582,11 +590,21 @@ scheduledWake(void)
 	long now = gBootEpoch + hwSeconds(), earliest = 0;
 	uint64_t interval;
 
+	/*
+	 * One that is over is taken back, as the real-time clock's alarm is when it has gone off: nobody else does, and kept, it
+	 * ended every later sleep after a second (160 in an hour, 2026-12-24). Only one that came due just now, on the way
+	 * into this sleep, still ends it, once.
+	 */
 	for (int i = 0; i < kWakeKinds; i++) {
+		if (gWakeUTC[i] != 0 && gWakeUTC[i] <= now && (gWakeUTC[i] == gWakeGiven || gWakeUTC[i] < now - 10)) {
+			gWakeOver[i]++;
+			gWakeUTC[i] = 0;
+		}
 		if (gWakeUTC[i] != 0 && (earliest == 0 || gWakeUTC[i] < earliest)) {
 			earliest = gWakeUTC[i];
 		}
 	}
+	gWakeGiven = earliest;
 	if (gWakeRelative != 0 && (earliest == 0 || now + gWakeRelative < earliest)) {
 		earliest = now + gWakeRelative;
 	}

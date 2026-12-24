@@ -103,7 +103,7 @@ static unsigned arb_channels;
 static thread_call_t poll_call;
 
 /* what is counted */
-static bool counting;
+static bool counting, after_sleep;
 static int64_t charge_uah;
 static uint64_t count_ms, shown_ms;
 static int shown = -1;
@@ -779,13 +779,61 @@ smoothed(unsigned raw, int ma, uint64_t now)
 	return (unsigned)shown;
 }
 
+/*
+ * The voltage and the current of one moment: the current before and after the voltage, until both agree. Read a few registers
+ * apart they were not: the voltage under a burst of load with the current from beside it (3588 mV at "-331 mA", the cell at
+ * 3.83 V) looked like an empty cell, and the percentage went from 100 to 5 in 45 minutes (2026-12-24). false: the load moved
+ * all the time, and the voltage says nothing about the charge.
+ */
+#define PAIR_TRIES              8
+#define PAIR_APART_MA           50
+static uint32_t pairs_unsteady;
+
+static bool
+read_pair(uint8_t subtype, unsigned *mv, int *ma)
+{
+	const int unit = subtype == 3 ? 152588 : 305176;        /* nA a count */
+
+	for (unsigned i = 0; i < PAIR_TRIES; i++) {
+		uint16_t before, voltage, after;
+		int64_t first, second;
+
+		if (!read16(0x48c2, &before) || !read16(0x48c0, &voltage) || !read16(0x48c2, &after) || before == 0x8000 ||
+		    after == 0x8000 || voltage == 0x8000) {
+			return false;
+		}
+		/* the PMIC: negative is charging. Here: positive. */
+		first = -(int64_t)(int16_t)before * unit / 1000000;
+		second = -(int64_t)(int16_t)after * unit / 1000000;
+		if (first - second <= PAIR_APART_MA && second - first <= PAIR_APART_MA) {
+			*mv = (unsigned)(((uint64_t)voltage * 194637u) / 1000000u);
+			*ma = (int)((first + second) / 2);
+			return true;
+		}
+	}
+	pairs_unsteady++;
+	return false;
+}
+
+/* How long the system slept since the last call, ms: the continuous time goes on asleep, the absolute one does not. */
+static uint64_t
+slept_ms(void)
+{
+	static uint64_t before;
+	uint64_t now, was = before;
+
+	absolutetime_to_nanoseconds(mach_continuous_time() - mach_absolute_time(), &now);
+	before = now /= 1000000ULL;
+	return was == 0 || now < was ? 0 : now - was;
+}
+
 static void
 poll_once(void)
 {
 	struct hakios_battery_state b = { .size = sizeof(b) };
 	uint8_t type, present, usb, path, charger, error, temperature, subtype;
 	uint16_t raw_voltage, raw_current;
-	bool current_valid, external, capable, charging, full;
+	bool current_valid, external, capable, charging, full, steady = false;
 	unsigned mv, state, percent, top;      /* top: what the limit leaves, percent of the whole */
 	int ma = 0;
 
@@ -815,6 +863,7 @@ poll_once(void)
 
 		/* The PMIC: negative is charging. Here: positive. */
 		ma = (int)(-((int64_t)signed_raw * (subtype == 3 ? 152588 : 305176)) / 1000000);
+		steady = read_pair(subtype, &mv, &ma);
 	}
 	if (current_valid) {
 		hakios_sleep_current = current_ma;      /* (the bus is mapped and the gauge answers) */
@@ -836,17 +885,14 @@ poll_once(void)
 		if (!counting || dt > 10 * 60 * 1000) {
 			charge_uah = ocv_uah;
 			counting = true;
-		} else if (dt > 30 * 1000) {
-			/*
-			 * Asleep: ~150 mA from the battery (measured 2026-12-23), nothing with the cable in. The cell has rested,
-			 * so its voltage says more now than at any other time: without a look at it seven sleeps in a row left the
-			 * percentage at 56 where ~85 was right (2026-12-24).
-			 */
-			if (!external) {
-				charge_uah -= 150000LL * dt / 3600000;
-			}
-			charge_uah += (ocv_uah - charge_uah) / 4;
 		} else {
+			const uint64_t slept = slept_ms();
+
+			/* asleep: ~150 mA from the battery (measured 2026-12-23), nothing with the cable in */
+			if (slept != 0 && !external) {
+				charge_uah -= 150000LL * (int64_t)slept / 3600000;
+			}
+			after_sleep = after_sleep || slept > 30 * 1000;
 			charge_uah += (int64_t)ma * 1000 * dt / 3600000;
 			/*
 			 * Pulled towards what the voltage says (less the cell's resistance) at every reading, not only when the
@@ -856,7 +902,16 @@ poll_once(void)
 			 * near empty: below 10 % by the voltage the count may not stay far above it, so iOS warns and shuts down
 			 * itself before the power goes. Under a heavy load the voltage says least, so there the count leads.
 			 */
-			if (raw < 10 && charge_uah > ocv_uah) {
+			if (!steady) {
+				/* (the count alone, this time) */
+			} else if (after_sleep) {
+				/*
+				 * The cell has rested, so its voltage says more now than at any other time: without a look at it
+				 * seven sleeps in a row left the percentage at 56 where ~85 was right (2026-12-24).
+				 */
+				charge_uah += (ocv_uah - charge_uah) / 4;
+				after_sleep = false;
+			} else if (raw < 10 && charge_uah > ocv_uah) {
 				charge_uah += (ocv_uah - charge_uah) / 4;
 			} else {
 				charge_uah += (ocv_uah - charge_uah) / (ma > -50 && ma < 50 ? 16 : ma < -900 ? 144 : 48);
