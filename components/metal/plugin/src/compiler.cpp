@@ -743,14 +743,13 @@ bool inlineSamplersOf(const Translation& t, std::vector<std::pair<uint32_t, Samp
 }
 
 // The slot the front end reserves for air.get_null_texture_*, which the runtime owes a 1x1 texture of its own
-// (nir_air.h). A draw binds one (CommandQueue::nullTexture); a dispatch does not yet, so a kernel asking for it is
-// refused here rather than at every dispatch. A stage's slot is marked in the kernel's table for the draw to find.
-bool nullTextures(const Translation& t, Kernel& k, bool served, std::string* why) {
+// (nir_air.h). A draw or a dispatch binds one (CommandQueue::nullTexture) at the slot marked here.
+bool nullTextures(const Translation& t, Kernel& k, std::string* why) {
     for (unsigned i = 0; i < t.info.num_resources; i++) {
         const air_resource& r = t.info.resources[i];
         if (r.kind != AIR_RESOURCE_TEXTURE || !r.null_texture) continue;
-        if (!served) {
-            return refuse(why, std::string(t.name()) + " asks for Metal's null texture at index " + std::to_string(r.index) + ": not served in a dispatch yet");
+        if (r.index < kMaxTextureSlots && k.textures[r.index].kind == kTexImage) {
+            return refuse(why, std::string(t.name()) + " stores into Metal's null texture");
         }
         // (a slot no instruction samples stays kTexNone: nothing is bound there, as for any declared and unread texture)
         if (r.index < kMaxTextureSlots && k.textures[r.index].kind == kTexSampled) k.textures[r.index].isNull = 1;
@@ -1518,7 +1517,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     auto out = std::make_unique<CompiledKernel>();
     uint32_t highestSampler = 0;
     if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info)) return nullptr;
-    if (!nullTextures(t, out->kernel, false, why)) return nullptr;
+    if (!nullTextures(t, out->kernel, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
@@ -1528,6 +1527,9 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     out->threadgroupArgBase = t.info.threadgroup_arg_base;
     out->numThreadgroupArgs = t.info.num_threadgroup_args;
     out->threadgroupBasesUbo = t.info.threadgroup_bases_ubo;
+    out->imageblockPixelBytes = t.info.imageblock_pixel_bytes;
+    static_assert(CompiledKernel::kImageblockBase == AIR_RUNTIME_IMAGEBLOCK_BASE && CompiledKernel::kImageblockWidth == AIR_RUNTIME_IMAGEBLOCK_WIDTH &&
+                  CompiledKernel::kImageblockHeight == AIR_RUNTIME_IMAGEBLOCK_HEIGHT && CompiledKernel::kRuntimeWords == AIR_RUNTIME_WORDS);
     out->runtimeAddressBindings.assign(t.info.runtime_address_bindings, t.info.runtime_address_bindings + t.info.num_runtime_addresses);
     return out;
 }
@@ -1962,7 +1964,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     OutputClasses classes;
     if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
     out->writesMemory = writesMemoryOf(t.nir);
-    if (!nullTextures(t, out->stage.k, true, why)) return nullptr;
+    if (!nullTextures(t, out->stage.k, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     // a fragment stage's device buffers past the vertex stage's in the one IBO table: every SSBO index the front end
     // emitted plus IBO_BASE, and ir3's count of them (num_ssbos, the table's extent) as far again

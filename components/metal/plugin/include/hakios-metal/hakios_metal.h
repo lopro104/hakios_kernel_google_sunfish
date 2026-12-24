@@ -168,6 +168,8 @@ int hakios_metal_kernel_resource(hakios_metal_kernel *kernel, unsigned i, unsign
 void hakios_metal_kernel_threadgroup_size(hakios_metal_kernel *kernel, unsigned size[3]);
 /* MTLComputePipelineState's numbers: the most threads a threadgroup may have, and a SIMD group's width */
 unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel *kernel);
+/* the bytes a pixel of its explicit imageblock, which is threadgroup memory here; 0 when it has none */
+unsigned hakios_metal_kernel_imageblock_bytes(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel *kernel);   /* bytes it declares statically */
 
@@ -681,6 +683,9 @@ void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length
 /* setThreadgroupMemoryLength:atIndex: for any INDEX below 8 (0 as above): a kernel with more than one [[threadgroup(n)]]
  * argument has them end to end past its static arrays in index order, each LENGTH rounded up to 16 */
 void hakios_metal_cb_set_threadgroup_length_at(hakios_metal_cb *cb, unsigned index, unsigned length);
+/* setImageblockWidth:height: for the dispatches that follow on CB: the size in pixels of a kernel's explicit imageblock
+ * (a kernel without one ignores it); 0 x 0, and what a new CB has, is a pixel for each thread of the group's x by y */
+void hakios_metal_cb_set_imageblock(hakios_metal_cb *cb, unsigned width, unsigned height);
 /* something the caller could not record: the command buffer will end in HAKIOS_METAL_ERROR, saying WHY */
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */

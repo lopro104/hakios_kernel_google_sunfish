@@ -460,6 +460,53 @@ TEST(c_api_library_and_kernel) {
     hakios_metal_close(d);
 }
 
+// A kernel's explicit imageblock is threadgroup memory the dispatch sizes: 48 bytes a pixel here, a pixel a thread of the
+// group or as many as hakios_metal_cb_set_imageblock says. Its twins: a block larger than a group's memory is refused, by
+// the group's size and by the encoder's; a kernel without a block has none and ignores the size.
+TEST(c_api_an_explicit_imageblock_is_threadgroup_memory_of_the_dispatch) {
+    std::vector<uint8_t> bc = readFile("out/host/kernels/imageblock.bc"), fill = readFile("out/host/kernels/fill_id.bc");
+    if (!hakios_metal_has_compiler() || bc.empty() || fill.empty()) {
+        std::printf("       (no compiler in this build: the imageblock did not run)\n");
+        return;
+    }
+    hakios_metal_kernel* k = hakios_metal_kernel_compile_bitcode(bc.data(), bc.size());
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", hakios_metal_error());
+        return;
+    }
+    CHECK_EQ(hakios_metal_kernel_imageblock_bytes(k), 48u);
+    CHECK_EQ(hakios_metal_kernel_max_threads(k), 32768u / 48u);
+    hakios_metal_kernel* none = hakios_metal_kernel_compile_bitcode(fill.data(), fill.size());
+    CHECK_EQ(hakios_metal_kernel_imageblock_bytes(none), 0u);
+    hakios_metal_device* d = hakios_metal_open_fake();
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+    hakios_metal_texture* t = hakios_metal_texture_new(d, 2, 125, 64, 64, 3);   // RGBA32Float
+    CHECK(t != nullptr);
+    // the group, the encoder's block (0: the group's own), and whether it fits
+    const struct { unsigned group, width, height; bool fits; } cases[] = {
+        {16, 0, 0, true}, {32, 0, 0, false}, {8, 16, 16, true}, {8, 32, 32, false}, {32, 16, 16, true}, {8, 65535, 65535, false}};
+    for (const auto& c : cases) {
+        hakios_metal_cb* cb = hakios_metal_cb_new(q);
+        const unsigned groups[3] = {1, 1, 1}, threads[3] = {c.group, c.group, 1};
+        hakios_metal_cb_set_imageblock(cb, c.width, c.height);
+        const int r = hakios_metal_cb_dispatch2(cb, k, groups, threads, nullptr, nullptr, 0, &t, 1, nullptr, 0);
+        CHECK_EQ(r, c.fits ? 0 : -1);
+        if (!c.fits) CHECK(strstr(hakios_metal_error(), "a group has 32768") != nullptr);
+        if (c.fits) {
+            hakios_metal_cb_commit(cb, nullptr, nullptr);
+            hakios_metal_cb_wait(cb);
+            CHECK(hakios_metal_cb_status(cb) == HAKIOS_METAL_COMPLETED);
+        }
+        hakios_metal_cb_free(cb);
+    }
+    hakios_metal_kernel_free(k);
+    hakios_metal_kernel_free(none);
+    hakios_metal_texture_free(t);
+    hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}
+
 // --- textures and samplers through C -------------------------------------------------------------------------------------
 
 TEST(c_api_texture_replace_and_read_convert_the_stride) {

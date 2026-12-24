@@ -13,6 +13,7 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "util/u_dynarray.h"
 
 /* Where a pointer points. AIR's address spaces say which kind of memory;
  * which buffer, and the byte offset into it, the translator tracks itself
@@ -206,6 +207,7 @@ struct air_ctx {
    /* pointers stored into scratch at a constant byte offset (scratch_ptr_store): a pointer has no bytes, so the
     * resolution is kept here, keyed by the offset + 1, and a load of a pointer from the same offset gives it back */
    struct hash_table *scratch_ptrs;
+   struct util_dynarray scratch_ranges;   /* the allocas, for a table of pointers read at a computed index */
 
    /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
     * member instead of one for the whole value: a NIR function parameter
@@ -346,6 +348,9 @@ struct air_ctx {
    /* every other immediate naming that block (runtime_word), set with it */
    nir_load_const_instr *rt_block_uses[32];
    unsigned num_rt_block_uses;
+   /* the explicit imageblock's base, width and height (nir_air.h), read at the top of the function being translated */
+   nir_function_impl *imageblock_impl;
+   nir_def *imageblock_word[3];
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
@@ -371,6 +376,8 @@ bool air_image_level_slots(struct air_ctx *c, unsigned binding, bool read, bool 
 
 /* an SSA value, with aggregates and pointers refused */
 nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
+/* the explicit imageblock's base (0), width (1) or height (2), NULL with the error said */
+nir_def *air_imageblock_word(struct air_ctx *c, unsigned which);
 
 /* the NIR type of an AIR type: bit size and components */
 unsigned air_nir_bit_size(struct air_ctx *c, const struct air_type *t);

@@ -37,7 +37,7 @@ struct Resource {
     uint8_t textureDim;     // KernelTextureDim
     uint8_t textureArray;   // 1 for the array forms
     uint8_t element;        // KernelElement
-    bool nullTexture;       // the front end's reserved slot for air.get_null_texture_*: not served by the dispatch yet
+    bool nullTexture;       // the front end's reserved slot for air.get_null_texture_*
     bool inlineSampler;     // a constexpr sampler (air_resource.inline_sampler): its state below, bound by the runtime at INDEX
     std::string typeName;   // air.arg_type_name as declared
     // a member of an argument buffer (air_resource.argbuf_*): the set's own Metal [[buffer(n)]] and the member's byte
@@ -89,6 +89,10 @@ struct CompiledKernel {
     // the buffers whose bound addresses the kernel compares (two [[buffer]] arguments asked whether they are one): words
     // 8 + 2k, 9 + 2k of the same constant buffer, the address plus offset bound at runtimeAddressBindings[k]
     std::vector<uint32_t> runtimeAddressBindings;
+    // an explicit imageblock's bytes a pixel (0: none): width x height of them in threadgroup memory, past the arguments;
+    // its base and size are words of the same constant buffer (nir_air.h, imageblock_pixel_bytes)
+    uint32_t imageblockPixelBytes = 0;
+    static constexpr uint32_t kImageblockBase = 7, kImageblockWidth = 24, kImageblockHeight = 25, kRuntimeWords = 26;
 };
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into

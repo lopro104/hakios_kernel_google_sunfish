@@ -713,12 +713,27 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_u2uN(&c->b, nir_load_local_invocation_index(&c->b), air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "get_thread_index_in_simdgroup")) {
       r = nir_u2uN(&c->b, nir_load_subgroup_invocation(&c->b), air_nir_bit_size(c, in->base.type));
+   } else if (!strcmp(op, "get_simdgroups_per_threadgroup")) {
+      r = nir_u2uN(&c->b, nir_load_num_subgroups(&c->b), air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "get_simdgroup_index_in_threadgroup")) {
       r = nir_u2uN(&c->b, nir_load_subgroup_id(&c->b), air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
+   } else if (!strcmp(op, "quad_sum") || !strcmp(op, "quad_product") || !strcmp(op, "quad_min") ||
+              !strcmp(op, "quad_max") || !strcmp(op, "quad_and") || !strcmp(op, "quad_or") || !strcmp(op, "quad_xor")) {
+      /* A reduction over a quad -- four lanes, 0-3, 4-7, ... -- given to each of them: NIR's clustered reduce, which ir3
+       * lowers as it does the whole group's (CMImaging's StyleEngine::DownScaleExact4x) */
+      const char *k = op + 5;
+      const bool fl = air_type_is_float(air_type_scalar(in->base.type));
+      const bool sg = n->num > 1 && is_signed_part(n->part[1]);
+      nir_op rop = !strcmp(k, "sum") ? (fl ? nir_op_fadd : nir_op_iadd)
+                 : !strcmp(k, "product") ? (fl ? nir_op_fmul : nir_op_imul)
+                 : !strcmp(k, "min") ? (fl ? nir_op_fmin : sg ? nir_op_imin : nir_op_umin)
+                 : !strcmp(k, "max") ? (fl ? nir_op_fmax : sg ? nir_op_imax : nir_op_umax)
+                 : !strcmp(k, "and") ? nir_op_iand : !strcmp(k, "or") ? nir_op_ior : nir_op_ixor;
+      r = nir_reduce(&c->b, a[0], .reduction_op = rop, .cluster_size = 4);
    } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
               !strcmp(op, "simd_max") || !strcmp(op, "simd_product") || !strcmp(op, "simd_and") ||
               !strcmp(op, "simd_or") || !strcmp(op, "simd_xor") || !strncmp(op, "simd_prefix_", 12)) {
@@ -1011,6 +1026,29 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    /* air.atomic.{global,local}.<op>[.<sign>].<type>(ptr, value?, order,
     * scope, volatile)
     */
+   /* air.atomic.fence(mem_flags, order, scope): Metal's atomic_thread_fence, an ordering of memory with no meeting of
+    * threads -- the flags a barrier's (1 device, 2 threadgroup, 4 texture, 8 imageblock), the scope 1 the threadgroup,
+    * 2 the device, 3 the SIMD group. (CMImaging's calculateLocalHistogramStats_all) */
+   if (n->num == 2 && !strcmp(n->part[1], "fence")) {
+      uint64_t flags = 1, scope = 2;
+      if (in->num_operands > 1)
+         air_const_uint(in->operands[1], &flags);
+      if (in->num_operands > 3)
+         air_const_uint(in->operands[3], &scope);
+      nir_variable_mode modes = 0;
+      if (flags & 1)
+         modes |= nir_var_mem_ssbo | nir_var_mem_global;
+      if (flags & (2 | 8))
+         modes |= nir_var_mem_shared;
+      if (flags & 4)
+         modes |= nir_var_image;
+      if (!modes)
+         return true;   /* (mem_none orders nothing) */
+      nir_barrier(&c->b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = scope == 1 ? SCOPE_WORKGROUP : scope == 3 ? SCOPE_SUBGROUP : SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+      return true;
+   }
    if (n->num < 3)
       return air_error(c, "intrinsic: an atomic without a name");
    const char *where = n->part[1];
@@ -1195,8 +1233,7 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
     * check: 46 of the 852 modules call air.wg.barrier at all, and they pass 1
     * in 3 of them (6 calls), 2 in 25 (43 calls) and 8 in 15 (15 calls). The
     * fifteen are exactly the fifteen CMImaging modules with an explicit
-    * imageblock, which stop at the interface (air_to_nir.c) and so never
-    * arrive here. No module of the corpus calls air.simdgroup.barrier; 509 of
+    * imageblock. No module of the corpus calls air.simdgroup.barrier; 509 of
     * the image's 10 242 do, and 106 of those stop here (components/metal/docs/air.md 10).
     */
    uint64_t flags = 2;
@@ -1213,9 +1250,6 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
    /* Flag 8 is mem_threadgroup_imageblock, and the header's name for it is why
     * it gets threadgroup memory rather than the old catch-all fallback: an
     * explicit imageblock is per-threadgroup storage and Apple calls it that.
-    * It still cannot reach this function -- an imageblock input is refused at
-    * the interface -- so this is a mode for a case that does not arrive, which
-    * is better than a default that answers for it silently.
     */
    if (flags & 8)
       modes |= nir_var_mem_shared;
@@ -1589,53 +1623,33 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
 
    if (!strcmp(op, "simd_shuffle_and_fill_down") ||
        !strcmp(op, "simd_shuffle_and_fill_up")) {
-      /* REFUSED BY NAME, and the refusal says where the answer is rather than
-       * that there is none -- which is the difference between a wall and a
-       * shrug, and this one has an address.
-       *
-       * The signature is Apple's: metal_simdgroup on this device declares
-       * `simd_shuffle_and_fill_down(T data, T filling_data, ushort delta,
-       * ushort modulo)` and a two-argument overload that passes
-       * `__metal_get_simdgroup_size()` as the modulo. So `modulo` is a WINDOW
-       * width, and the operation shuffles within a window of that many lanes
-       * and takes `filling_data` where the source lane would leave it. What the
-       * header does not state is which lane of `filling_data` it takes, and the
-       * two readings -- the lane `delta` from the window's start, or the same
-       * lane the shuffle would have had, counted on past the window -- give
-       * different answers for every call.
-       *
-       * And the modulo is not a formality that could be ignored: Apple's own
-       * calls pass a LITERAL. CMISharpnessScore::sharpnessScoreCalculatorFloat
-       * passes 32 twice and 4 once; FRC's modules pass 4, 8 and a runtime
-       * value. A literal 32 is Apple's group width written into the shader, and
-       * on a 64- or 128-lane group a plain shuffle crosses that window instead
-       * of filling at it, which is a wrong value and not an undefined one. A
-       * literal 4 is not the group width at all and would be wrong on an Apple
-       * GPU too if it were read as one.
-       *
-       * WHERE THE ANSWER IS: AGXCompilerCore in this device's own cache lowers
-       * it, and the symbols are not hidden --
-       * `AGCLLVMGen::TargetLowerer::buildShuffleAndFill` (`0x1bbefa8a4`),
-       * `...::buildShuffleAndFillCore` (`0x1bbefaa1c`) and
-       * `...::buildShuffleAndFillIfModuloIsAlpha` (`0x1bbefaf74`). The first
-       * reads one byte at offset 0x10 of the `modulo` operand -- where
-       * `llvm::Value` keeps its SubclassID -- and takes `...Core` for one value
-       * of it and `...IfModuloIsAlpha` for the rest, so a constant modulo has a
-       * path of its own, which is the path every call in this image takes. That
-       * binary also carries the string `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`,
-       * which is why the rotate refusal below is this same wall and not another
-       * one. Reading `...Core` out is what would settle the fill's source lane;
-       * it has not been read, and inventing the formula instead is the thing
-       * this frontend does not do (components/metal/docs/air.md 10.3).
-       */
-      /* INSIDE air_error's 255 BYTES, counted rather than hoped: the name is 30
-       * of them and the tail is 198, so the whole sentence arrives. The detail
-       * that does not fit is the comment above and components/metal/docs/air.md 10.3.
-       */
-      return air_error(c, "intrinsic: air.%s -- the `modulo` lane window (Apple passes "
-                          "32, 4 and 8). Which lane of `filling_data` fills is settled "
-                          "by AGXCompilerCore buildShuffleAndFillCore 0x1bbefaa1c, "
-                          "unread: components/metal/docs/air.md 10.3", n->part[0]);
+      /* simd_shuffle_and_fill_down(data, filling, delta, modulo) and _up (the overload without a modulo passes the
+       * group's own size): the group taken as windows of `modulo` lanes, and in each the two vectors as one, shifted by
+       * `delta` -- a lane whose source is past its window's end (start) reads `filling` of the lane as far into the
+       * next (previous) one. That is what a separable filter slides along a row with, and why Apple's calls give the
+       * window as a number: CMISharpnessScore 32 and 4, FRC 4 and 8, CMITextureStylesGaussianFilter. The window makes
+       * the group's width here, 64 or 128 lanes, the same to a shader written for 32. `delta` is less than the window,
+       * as Metal requires. (The first generation's front end, components/metal/tools/mesa/air, reads it so; Apple's own
+       * lowering is AGXCompilerCore's buildShuffleAndFillCore, which nobody has read.) */
+      nir_def *fill = in->num_operands > 2 ? air_get_ssa(c, in->operands[2]) : NULL;
+      nir_def *d = in->num_operands > 3 ? air_get_ssa(c, in->operands[3]) : NULL;
+      nir_def *m = in->num_operands > 4 ? air_get_ssa(c, in->operands[4]) : NULL;
+      if (!fill || !d || (in->num_operands > 4 && !m))
+         return false;
+      const bool up = !strcmp(op, "simd_shuffle_and_fill_up");
+      d = nir_u2u32(&c->b, d);
+      nir_def *size = m ? nir_u2u32(&c->b, m) : nir_load_subgroup_size(&c->b);
+      nir_def *inv = nir_load_subgroup_invocation(&c->b);
+      nir_def *pos = nir_umod(&c->b, inv, size);
+      nir_def *base = nir_isub(&c->b, inv, pos);
+      nir_def *to = up ? nir_isub(&c->b, pos, d) : nir_iadd(&c->b, pos, d);
+      nir_def *from = up ? nir_iadd(&c->b, to, size) : nir_isub(&c->b, to, size);
+      nir_def *inside = up ? nir_uge(&c->b, pos, d) : nir_ult(&c->b, to, size);
+      /* (each shuffle reads a lane of the window in every lane, its own where the other vector is the answer) */
+      nir_def *dv = nir_shuffle(&c->b, a0, nir_iadd(&c->b, base, nir_bcsel(&c->b, inside, to, pos)));
+      nir_def *fv = nir_shuffle(&c->b, fill, nir_iadd(&c->b, base, nir_bcsel(&c->b, inside, pos, from)));
+      air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, inside, dv, fv)));
+      return true;
    }
 
    if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
@@ -2472,6 +2486,164 @@ image_index_at_level(struct air_ctx *c, const struct air_ptr *tex, const struct 
                     nir_imm_int(&c->b, base + count));
 }
 
+/* -- an explicit imageblock in a kernel ------------------------------------
+ *
+ * Threadgroup memory, imageblock_pixel_bytes a pixel, a row after another (nir_air.h): where it starts and its width
+ * and height are the dispatch's to say, and are read from the runtime constants. Pixel (x, y)'s bytes past FROM.
+ */
+static nir_def *
+imageblock_pixel_offset(struct air_ctx *c, nir_def *from, nir_def *x, nir_def *y)
+{
+   nir_def *w = air_imageblock_word(c, 1);
+   if (!from || !w)
+      return NULL;
+   nir_def *pixel = nir_iadd(&c->b, nir_imul(&c->b, y, w), x);
+   return nir_iadd(&c->b, nir_imul_imm(&c->b, pixel, c->info->imageblock_pixel_bytes), from);
+}
+
+/* air.imageblock_data(<2 x i16> coord, i32, i16) -> ptr addrspace(4): the pixel's data, for the shader to load and
+ * store through as it likes. The two numbers after the coordinate are 0 in every call seen (the sample and the layer,
+ * by their widths); another is refused. */
+static bool
+imageblock_data(struct air_ctx *c, const struct air_inst *in)
+{
+   struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = in->base.type ? in->base.type->elem : NULL };
+   /* a block its function constant leaves out: the null pointer, as for any parameter left out */
+   if (!c->info->imageblock_pixel_bytes) {
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
+   nir_def *coord = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
+   if (!coord)
+      return false;
+   if (coord->num_components != 2)
+      return air_error(c, "intrinsic: air.imageblock_data with a %u-component coordinate", coord->num_components);
+   for (unsigned i = 2; i < in->num_operands; i++) {
+      uint64_t v;
+      if (!air_const_uint(in->operands[i], &v) || v)
+         return air_error(c, "intrinsic: air.imageblock_data with operand %u not zero", i);
+   }
+   coord = nir_u2u32(&c->b, coord);
+   p.class = AIR_PTR_SHARED;
+   p.offset = imageblock_pixel_offset(c, air_imageblock_word(c, 0), nir_channel(&c->b, coord, 0),
+                                      nir_channel(&c->b, coord, 1));
+   if (!p.offset)
+      return false;
+   air_set(c, &in->base, air_val_ptr(c, p));
+   return true;
+}
+
+/* air.write_imageblock_slice_to_texture_2d.<coord>.<value>(tex, slice, i1, origin, size, dst, lod, i1, i32), and
+ * _2d_array with the layer before the level: SIZE pixels of one member of the block (the slice: a pixel's data pointer plus the member's offset) from ORIGIN on,
+ * written to the texture at DST on. Metal runs it once for the group -- the shaders call it from one thread, after a
+ * barrier -- so here it is that thread's loop over the pixels. */
+static bool
+imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   if (!c->info->imageblock_pixel_bytes)
+      return true;   /* (a block left out: nothing to write) */
+   const bool array = !strcmp(n->part[0], "write_imageblock_slice_to_texture_2d_array");
+   const unsigned lod = array ? 8 : 7;
+   if ((!array && strcmp(n->part[0], "write_imageblock_slice_to_texture_2d") != 0) || in->num_operands <= lod)
+      return air_error(c, "intrinsic: air.%s with %u operands", n->part[0], in->num_operands);
+   /* the member's type, from the name's last part: [vN]{f,i}{16,32} */
+   const char *vt = n->part[n->num - 1];
+   unsigned count = 1, bits = 0;
+   char kind = 0;
+   if (sscanf(vt, "v%u%c%u", &count, &kind, &bits) != 3) {
+      count = 1;
+      if (sscanf(vt, "%c%u", &kind, &bits) != 2)
+         kind = 0;
+   }
+   static const struct air_type half = { .kind = AIR_TYPE_HALF };
+   static const struct air_type flt = { .kind = AIR_TYPE_FLOAT };
+   static const struct air_type i16 = { .kind = AIR_TYPE_INT, .bits = 16 };
+   static const struct air_type i32 = { .kind = AIR_TYPE_INT, .bits = 32 };
+   const struct air_type *scalar = NULL;
+   if (kind == 'f')
+      scalar = bits == 16 ? &half : bits == 32 ? &flt : NULL;
+   else if (kind == 'i')
+      scalar = bits == 16 ? &i16 : bits == 32 ? &i32 : NULL;
+   if (!scalar || count < 1 || count > 4)
+      return air_error(c, "intrinsic: air.%s of %s pixels", n->part[0], vt);
+   struct air_type *vec = rzalloc(c->mem_ctx, struct air_type);
+   *vec = (struct air_type){ .kind = AIR_TYPE_VECTOR, .count = count, .elem = scalar };
+   const struct air_type *et = count == 1 ? scalar : vec;
+
+   struct air_val *to = air_get(c, in->operands[1]);
+   if (to && to->kind == AIR_VAL_PTR && to->ptr.class == AIR_PTR_NONE)
+      return true;   /* (a texture its function constant leaves out: a write goes nowhere) */
+   struct air_ptr tex;
+   if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
+      return false;
+   if (!tex.is_image)
+      return air_error(c, "intrinsic: air.%s to a texture the interface says is not written", n->part[0]);
+   struct air_val *slice = air_get(c, in->operands[2]);
+   if (!slice || slice->kind != AIR_VAL_PTR || slice->ptr.class != AIR_PTR_SHARED || !slice->ptr.offset)
+      return air_error(c, "intrinsic: air.%s of a slice that is not the imageblock's", n->part[0]);
+   nir_def *origin = air_get_ssa(c, in->operands[4]), *size = air_get_ssa(c, in->operands[5]);
+   nir_def *dst = air_get_ssa(c, in->operands[6]);
+   if (!origin || !size || !dst)
+      return false;
+   /* a size left undefined is the whole block (CMImaging's writes) */
+   const struct air_constant *sk = air_value_as_constant(in->operands[5]);
+   if (sk && (sk->ckind == AIR_CONST_UNDEF || sk->ckind == AIR_CONST_POISON)) {
+      nir_def *w = air_imageblock_word(c, 1), *h = air_imageblock_word(c, 2);
+      if (!w || !h)
+         return false;
+      size = nir_vec2(&c->b, w, h);
+   }
+   /* (the name does not say whether an integer is signed, the texture's own type does: texture2d<short, write>) */
+   nir_alu_type pixel = kind == 'f' ? nir_type_float : nir_type_uint;
+   for (unsigned i = 0; i < c->info->num_resources && kind == 'i'; i++) {
+      const struct air_resource *r = &c->info->resources[i];
+      if (r->kind == AIR_RESOURCE_IMAGE && r->index == tex.binding && r->type_name &&
+          (strstr(r->type_name, "<int") || strstr(r->type_name, "<short") || strstr(r->type_name, "<char")))
+         pixel = nir_type_int;
+   }
+   struct air_tex_name t = { .op = "write", .dim = GLSL_SAMPLER_DIM_2D, .is_array = array };
+   nir_def *index = image_index_at_level(c, &tex, &t, in, lod, false, true);
+   nir_def *layer = array ? air_get_ssa(c, in->operands[7]) : NULL;
+   if (!index || (array && !layer))
+      return false;
+   if (array)
+      layer = nir_u2u32(&c->b, layer);
+   origin = nir_u2u32(&c->b, origin);
+   size = nir_u2u32(&c->b, size);
+   dst = nir_u2u32(&c->b, dst);
+
+   nir_def *from = nir_u2u32(&c->b, slice->ptr.offset);
+   nir_variable *ry = nir_local_variable_create(c->b.impl, glsl_uint_type(), "slice_y");
+   nir_variable *rx = nir_local_variable_create(c->b.impl, glsl_uint_type(), "slice_x");
+   nir_store_var(&c->b, ry, nir_imm_int(&c->b, 0), 1);
+   struct air_loop ly, lx;
+   air_loop_head(c, &ly);
+   air_loop_test(c, &ly, nir_ult(&c->b, nir_load_var(&c->b, ry), nir_channel(&c->b, size, 1)));
+   nir_store_var(&c->b, rx, nir_imm_int(&c->b, 0), 1);
+   air_loop_head(c, &lx);
+   air_loop_test(c, &lx, nir_ult(&c->b, nir_load_var(&c->b, rx), nir_channel(&c->b, size, 0)));
+   nir_def *y = nir_load_var(&c->b, ry), *x = nir_load_var(&c->b, rx);
+   nir_def *off = imageblock_pixel_offset(c, from, nir_iadd(&c->b, nir_channel(&c->b, origin, 0), x),
+                                          nir_iadd(&c->b, nir_channel(&c->b, origin, 1), y));
+   if (!off)
+      return false;
+   struct air_ptr src = { .class = AIR_PTR_SHARED, .offset = off, .pointee = et };
+   nir_def *v = air_load_ptr(c, src, et, 8);
+   if (!v)
+      return false;
+   nir_def *px = nir_iadd(&c->b, nir_channel(&c->b, dst, 0), x), *py = nir_iadd(&c->b, nir_channel(&c->b, dst, 1), y);
+   nir_def *place = array ? nir_vec3(&c->b, px, py, layer) : nir_vec2(&c->b, px, py);
+   nir_image_store(&c->b, index, nir_pad_vector(&c->b, place, 4), nir_imm_int(&c->b, 0),
+                   nir_pad_vector(&c->b, v, 4), nir_imm_int(&c->b, 0),
+                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = array,
+                   .src_type = pixel | v->bit_size);
+   nir_store_var(&c->b, rx, nir_iadd_imm(&c->b, x, 1), 1);
+   air_loop_end(c, &lx);
+   nir_store_var(&c->b, ry, nir_iadd_imm(&c->b, nir_load_var(&c->b, ry), 1), 1);
+   air_loop_end(c, &ly);
+   return true;
+}
+
 static bool
 texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
@@ -3103,6 +3275,18 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return true;
 
    const char *op = n.part[0];
+   if (!strcmp(op, "imageblock_data"))
+      return imageblock_data(c, in);
+   if (!strncmp(op, "write_imageblock_slice_to_texture_", 34))
+      return imageblock_slice_write(c, in, &n);
+   if (!strcmp(op, "get_imageblock_width") || !strcmp(op, "get_imageblock_height")) {
+      nir_def *v = c->info->imageblock_pixel_bytes ? air_imageblock_word(c, !strcmp(op, "get_imageblock_width") ? 1 : 2)
+                                                   : nir_imm_int(&c->b, 0);
+      if (!v)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, v, air_nir_bit_size(c, in->base.type))));
+      return true;
+   }
    if (strstr(op, "texture") || strstr(op, "_depth_") || !strncmp(op, "sample", 6) ||
        !strncmp(op, "gather", 6) || !strncmp(op, "read_", 5) || !strncmp(op, "write_", 6) ||
        strstr(op, "_lod_") || !strcmp(op, "get_read_sampler"))
@@ -3160,9 +3344,27 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       }
    }
 
+   /* 10, 10, 10 and 2 bits from the low end, each over its own maximum and rounded to nearest even as rgb565's are: the
+    * widths and shifts of its row in the table above (the camera's 10-bit video, NRFV1) */
+   if (!strcmp(op, "pack") && n.num >= 3 && !strcmp(n.part[1], "unorm") && !strcmp(n.part[2], "rgb10a2")) {
+      nir_def *v = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
+      if (!v)
+         return false;
+      if (v->num_components != 4)
+         return air_error(c, "intrinsic: %s of %u components", name, v->num_components);
+      v = nir_fsat(&c->b, v->bit_size == 32 ? v : nir_f2f32(&c->b, v));
+      nir_def *r = nir_imm_int(&c->b, 0);
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *q = nir_fround_even(&c->b, nir_fmul_imm(&c->b, nir_channel(&c->b, v, i), i < 3 ? 1023.0 : 3.0));
+         r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, nir_f2u32(&c->b, q), 10 * i));
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+
    if (!strcmp(op, "pack"))
       return air_error(c, "intrinsic: %s -- of Apple's pack family only "
-                          "unorm.rgb565 is translated, because only it occurs; "
+                          "unorm.rgb565 and rgb10a2 are translated, because only they occur; "
                           "the rest are unread lowerings, not undecided ones", name);
 
    return air_error(c, "intrinsic: %s", name);

@@ -52,6 +52,7 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   MODULE_CODE_GUIDLIST = 20, /* LLVM 23 writes one: the ids of the functions, which nothing here needs */
 };
 
 /* type records */
@@ -2287,6 +2288,7 @@ read_module_block(struct reader *r)
          break;
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
+      case MODULE_CODE_GUIDLIST:
       case MODULE_CODE_GCNAME:
          break;
       default:

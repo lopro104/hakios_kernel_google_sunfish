@@ -2211,6 +2211,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
+	NSUInteger _imageblockWidth, _imageblockHeight;   /* setImageblockWidth:height:, 0 the group's own x and y */
 	NSUInteger _threadgroupLengths[8];          /* ... and at every index (0 the same as above) */
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
@@ -7096,6 +7097,11 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return hakios_metal_kernel_max_threads(_kernel); }
 - (NSUInteger)threadExecutionWidth          { return hakios_metal_kernel_execution_width(_kernel); }
 - (NSUInteger)staticThreadgroupMemoryLength { return hakios_metal_kernel_threadgroup_memory(_kernel); }
+/* a kernel's explicit imageblock is threadgroup memory here, so many bytes a pixel */
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size
+{
+	return size.width * size.height * size.depth * hakios_metal_kernel_imageblock_bytes(_kernel);
+}
 - (id)device                                { return _device; }
 - (NSString *)label                         { return _label; }
 - (BOOL)supportIndirectCommandBuffers       { return NO; }   /* a dispatch's grid is read here, not by the GPU */
@@ -10523,6 +10529,15 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	}
 }
 
+/* The size of a kernel's explicit imageblock (CMImaging's and CMCapture's filters), given to each dispatch that follows:
+ * threadgroup memory of so many pixels, their data as large as the kernel declares it. Never set, it is a pixel for each
+ * thread of the group. */
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
+{
+	_imageblockWidth = width;
+	_imageblockHeight = height;
+}
+
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
 	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
@@ -10568,6 +10583,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	for (unsigned i = 1; i < 8; i++) {
 		hakios_metal_cb_set_threadgroup_length_at(cb, i, (unsigned)_threadgroupLengths[i]);
 	}
+	hakios_metal_cb_set_imageblock(cb, (unsigned)_imageblockWidth, (unsigned)_imageblockHeight);
 	if (args != nil && ![args respondsToSelector:@selector(hakiosBuffer)]) {
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");
 		hakios_metal_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
@@ -10640,7 +10656,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 - (void)signalProgress:(unsigned)value { (void)value; }
 - (void)waitForProgress:(unsigned)value { (void)value; }
 
-/* function tables, acceleration structures, stage-in regions, imageblocks and indirect command buffers are declared by
+/* function tables, acceleration structures, stage-in regions and indirect command buffers are declared by
  * <MTLComputeCommandEncoder> and refused through -forwardInvocation: above, by name */
 
 - (void)endEncoding

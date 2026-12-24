@@ -827,7 +827,21 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
 unsigned
 air_nir_components(const struct air_type *t)
 {
-   return t->kind == AIR_TYPE_VECTOR ? t->count : 1;
+   if (t->kind != AIR_TYPE_VECTOR)
+      return 1;
+   /* NIR has vectors of 1 to 5, 8 and 16. LLVM makes others out of a small array it keeps in a value (CMImaging's
+    * CMIStyleEngineCreateISPSTENCoefficients: <10 x float>, through phis, inserts and extracts), and such a one is
+    * carried in the next width up, the components past its own never read. In memory its size is its own: a load or a
+    * store of one is refused (uneven_vector). Left as they were they passed for vectors into Mesa, whose release build
+    * checks nothing: the program that asked for the pipeline crashed. */
+   return t->count <= 5 ? t->count : t->count <= 8 ? 8 : t->count <= 16 ? 16 : t->count;
+}
+
+/* a vector carried in more components than it has (air_nir_components), or in more than NIR has */
+static bool
+uneven_vector(const struct air_type *t)
+{
+   return t && t->kind == AIR_TYPE_VECTOR && (t->count > 16 || air_nir_components(t) != t->count);
 }
 
 /* The glsl type a NIR function parameter needs to carry a value of this AIR
@@ -1047,7 +1061,12 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          for (unsigned i = 0; i < k->num_elems; i++)
             if (!(comps[i] = air_get_ssa(c, k->elems[i])))
                return NULL;
-         return air_val_ssa(c, nir_vec(&c->b, comps, k->num_elems));
+         const unsigned n = MAX2(k->num_elems, air_nir_components(t));   /* (one NIR has: uneven_vector) */
+         if (n > NIR_MAX_VEC_COMPONENTS)
+            return air_error(c, "instruction: a vector constant of %u elements", n), NULL;
+         for (unsigned i = k->num_elems; i < n; i++)
+            comps[i] = comps[0];
+         return air_val_ssa(c, nir_vec(&c->b, comps, n));
       }
       struct air_val *v = air_val_agg(c, k->num_elems);
       for (unsigned i = 0; i < k->num_elems; i++)
@@ -1066,7 +1085,12 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
          for (unsigned i = 0; i < k->num_elems; i++)
             comps[i] = reinterpret_float(c, et, scalar_constant(c, et, k->data[i]));
-         return air_val_ssa(c, nir_vec(&c->b, comps, k->num_elems));
+         const unsigned n = MAX2(k->num_elems, air_nir_components(t));   /* (one NIR has: uneven_vector) */
+         if (n > NIR_MAX_VEC_COMPONENTS)
+            return air_error(c, "instruction: a vector constant of %u elements", n), NULL;
+         for (unsigned i = k->num_elems; i < n; i++)
+            comps[i] = comps[0];
+         return air_val_ssa(c, nir_vec(&c->b, comps, n));
       }
       struct air_val *v = air_val_agg(c, k->num_elems);
       for (unsigned i = 0; i < k->num_elems; i++)
@@ -1201,6 +1225,8 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    unsigned bits = air_nir_bit_size(c, type);
    if (type->kind == AIR_TYPE_POINTER)
       return air_error(c, "instruction: a pointer loaded from memory (argument buffers)"), NULL;
+   if (uneven_vector(type))
+      return air_error(c, "instruction: a vector of %u loaded from memory", (unsigned)type->count), NULL;
    if (!align)
       align = MAX2(bits / 8, 1);
    if (ptr.class == AIR_PTR_SLOT && ptr.binding < c->num_slots && !c->slots[ptr.binding].init)
@@ -1945,7 +1971,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1972,6 +1998,8 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * CS_MiniClusterCompaction take it as an input) */
    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
    /* a post-tessellation vertex function's: where in its patch the vertex lies
     * (barycentric for a triangle, (u, v) for a quad) and which patch */
    { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
@@ -2009,6 +2037,9 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   /* a quad is four consecutive lanes, and four threads in their index's order */
+   case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   case AIR_SV_QUAD_INDEX: return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 2);
    case AIR_SV_POSITION_IN_PATCH: return nir_load_tess_coord(&c->b);
    case AIR_SV_PATCH_ID: return nir_load_primitive_id(&c->b);
    }
@@ -3927,12 +3958,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return note_computed_location(c, node, param, r);
    }
 
-   /* A TILE SHADER's imageblock. Named here rather than left to the catch-all
-    * at the end of this function, because that one printed "interface: input
-    * air.imageblock" -- the key it met, which reads like a decision and was
-    * only a gap. There are two walls behind it and the near one is NOT the
-    * Adreno's, so the sentence has to say which is which or the next reader
-    * spends a day on the wrong one.
+   /* A KERNEL's explicit imageblock (CMImaging's and CMCapture's filters, QuartzCore's compute_simd_blur_*): the
+    * parameter is `%"struct.metal::_imageblock_base" { ptr addrspace(4) }`, which the body never reads -- it reaches
+    * the block through air.imageblock_data -- so it is a struct of nulls and what counts is the size of a pixel's data.
+    * The block itself is threadgroup memory here (nir_air.h, imageblock_pixel_bytes), as an Apple GPU's is.
+    * (The first generation's front end, components/metal/tools/mesa/air, does it so.)
+    *
+    * AN IMPLICIT ONE is a TILE SHADER's: the colour attachments' own tile storage, which no threadgroup memory can
+    * stand for. There are two walls behind it.
     *
     * THE NEAR WALL: nothing on this device can ask for these modules.
     * QuartzCore reaches its four tile_downsample_* pipelines from exactly two
@@ -3971,20 +4004,21 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * the pass, resolve the attachment, dispatch an ordinary kernel -- which is
     * the round trip tile shading exists to avoid, and which belongs to whoever
     * writes the pass splitting and not to this function.
-    *
-    * Only the near wall is in the message, because air_error's buffer is 256
-    * bytes (air_private.h) and vsnprintf cuts the rest off mid-word without
-    * saying so: a longer sentence would have ended at "-featureProfile" in
-    * every report, and the second wall is exactly the half that would have
-    * gone. The message names the one that decides and points here for the one
-    * that would decide next.
     */
-   if (md_key(node, "air.imageblock") >= 0)
-      return air_error(c, "interface: an imageblock input -- a tile shader nothing on "
-                          "this device can ask for: CoreAnimation builds these only "
-                          "behind -[MTLDevice supportsTileShaders] = "
-                          "supportsFamily:Apple4, and this port claims at most Apple2 "
-                          "(components/metal/docs/air.md 3 has the other wall)");
+   if (md_key(node, "air.imageblock") >= 0) {
+      const char *layout = md_str(node, md_key(node, "air.imageblock") + 1);
+      uint64_t bytes = 0;
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE || !layout || strcmp(layout, "explicit") != 0)
+         return air_error(c, "interface: an implicit imageblock input -- a tile shader nothing on "
+                             "this device can ask for: CoreAnimation builds these only "
+                             "behind supportsTileShaders = supportsFamily:Apple4, and this port "
+                             "claims less (components/metal/docs/air.md 3)");
+      if (!md_key_int(node, "air.imageblock_data_size", &bytes) || bytes == 0 || bytes > 32768)
+         return air_error(c, "interface: an explicit imageblock of %u bytes a pixel", (unsigned)bytes);
+      c->info->imageblock_pixel_bytes = (unsigned)bytes;
+      c->params[param] = air_zero_val(c, t);
+      return c->params[param] != NULL;
+   }
 
    /* system values */
    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
@@ -4520,6 +4554,15 @@ air_zero_val(struct air_ctx *c, const struct air_type *t)
    return air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), bits));
 }
 
+/* a choice between textures, or between samplers, and nothing else */
+static bool
+choice_of_handles(const struct air_val *v)
+{
+   if (v->kind == AIR_VAL_PTR_SELECT)
+      return choice_of_handles(v->elems[0]) && choice_of_handles(v->elems[1]);
+   return v->kind == AIR_VAL_PTR && (v->ptr.class == AIR_PTR_TEXTURE || v->ptr.class == AIR_PTR_SAMPLER);
+}
+
 /* Does a chosen pointer have a place in an argument buffer on either side? */
 static bool
 choice_has_argbuf(const struct air_val *v)
@@ -4932,6 +4975,27 @@ runtime_word(struct air_ctx *c, unsigned word)
                        .align_offset = 0, .range_base = 4 * word, .range = 4);
 }
 
+/* (read once a function, at its top, so that it dominates every use) */
+nir_def *
+air_imageblock_word(struct air_ctx *c, unsigned which)
+{
+   static const unsigned word[3] = { AIR_RUNTIME_IMAGEBLOCK_BASE, AIR_RUNTIME_IMAGEBLOCK_WIDTH,
+                                     AIR_RUNTIME_IMAGEBLOCK_HEIGHT };
+   if (c->imageblock_impl != c->b.impl) {
+      memset(c->imageblock_word, 0, sizeof(c->imageblock_word));
+      c->imageblock_impl = c->b.impl;
+   }
+   if (!c->imageblock_word[which]) {
+      nir_cursor at = c->b.cursor;
+      const bool top = nir_cursors_equal(at, nir_before_impl(c->b.impl));
+      c->b.cursor = nir_before_impl(c->b.impl);
+      c->imageblock_word[which] = runtime_word(c, word[which]);
+      if (!top)
+         c->b.cursor = at;
+   }
+   return c->imageblock_word[which];
+}
+
 /* the bound address of buffer BINDING, 64 bits, out of the runtime constants */
 static nir_def *
 runtime_buffer_address(struct air_ctx *c, unsigned binding)
@@ -5234,6 +5298,10 @@ narrow_int_gate(struct air_ctx *c, const struct air_inst *in)
  * computed at run time) and its texture cannot be bytes. At a constant offset it is neither: the store keeps the
  * resolution here and a pointer load from that offset takes it back. Stored more than once at an offset, the load
  * must be in the block of the last store translated, or which one it reads would depend on the path. */
+struct scratch_range {
+   uint64_t base, size;   /* the bytes of one alloca */
+};
+
 struct scratch_ptr {
    struct air_val *val;
    const struct air_block *block;
@@ -5253,6 +5321,56 @@ scratch_const_offset(const struct air_val *p, uint64_t *off)
       return false;
    *off = nir_src_as_uint(nir_src_for_ssa(p->ptr.offset));
    return true;
+}
+
+/* the constant part of a byte offset: what is left when every computed index in it is zero */
+static uint64_t
+offset_const_part(nir_def *d)
+{
+   nir_scalar s = nir_scalar_resolved(d, 0);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+      return 0;
+   return offset_const_part(nir_scalar_chase_alu_src(s, 0).def) + offset_const_part(nir_scalar_chase_alu_src(s, 1).def);
+}
+
+/* A table of textures in a local, read at a computed index (CMImaging's srlApply: four planes): the choice between all
+ * of its cells, which a texture operation resolves by running on each. Every cell of the local has to hold a texture
+ * (or a sampler) stored once; anything else is NULL, and refused by the caller. */
+#define PTR_TABLE_MOST 16
+static struct air_val *
+scratch_ptr_table(struct air_ctx *c, const struct air_ptr *p, const struct air_type *type)
+{
+   const uint64_t at = offset_const_part(p->offset);
+   const struct scratch_range *r = NULL;
+   util_dynarray_foreach(&c->scratch_ranges, struct scratch_range, i)
+      if (at >= i->base && at < i->base + i->size)
+         r = i;
+   if (!r || !c->scratch_ptrs || r->size % 8 != 0 || r->size > 8 * PTR_TABLE_MOST)
+      return NULL;
+   const struct air_ptr *first = NULL;
+   struct air_val *v = NULL;
+   for (uint64_t cell = r->base + r->size; cell > r->base;) {
+      cell -= 8;
+      struct hash_entry *e = _mesa_hash_table_search(c->scratch_ptrs, (void *)(uintptr_t)(cell + 1));
+      const struct scratch_ptr *sp = e ? e->data : NULL;
+      if (!sp || sp->stores != 1 || sp->val->kind != AIR_VAL_PTR)
+         return NULL;
+      const struct air_ptr *q = &sp->val->ptr;
+      if ((q->class != AIR_PTR_TEXTURE && q->class != AIR_PTR_SAMPLER) || q->is_image ||
+          (first && first->class != q->class))
+         return NULL;
+      first = q;
+      struct air_ptr one = *q;
+      one.pointee = type->elem ? type->elem : one.pointee;
+      struct air_val *pv = air_val_ptr(c, one);
+      v = v ? air_val_ptr_select(c, nir_ieq_imm(&c->b, nir_u2u32(&c->b, p->offset), cell), pv, v) : pv;
+   }
+   if (v)
+      air_note(c, "a table of %u textures read at a computed index: every one is read and the value of the chosen one "
+                  "is kept", (unsigned)(r->size / 8));
+   return v;
 }
 
 static void
@@ -5634,6 +5752,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          .offset = nir_imm_int(&c->b, c->scratch_size),
          .pointee = in->aux_type,
       };
+      if (!c->scratch_ranges.mem_ctx)
+         util_dynarray_init(&c->scratch_ranges, c->mem_ctx);
+      struct scratch_range range = { c->scratch_size, size };
+      util_dynarray_append(&c->scratch_ranges, struct scratch_range, range);
       c->scratch_size += size;
       air_set(c, &in->base, air_val_ptr(c, p));
       return true;
@@ -5704,6 +5826,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, res);
          return true;
       }
+      /* the handle out of a table of textures one of which was chosen: the choice itself */
+      if (p->kind == AIR_VAL_PTR_SELECT && in->base.type->kind == AIR_TYPE_POINTER && choice_of_handles(p)) {
+         air_set(c, &in->base, p);
+         return true;
+      }
       if (p->kind == AIR_VAL_PTR_SELECT) {
          nir_def *res = load_through_choice(c, p, in->base.type, in->align);
          if (!res)
@@ -5730,6 +5857,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                                 "%u times: which one it reads depends on the path", (unsigned)loff, sp->stores);
          air_set(c, &in->base, sp->val);
          return true;
+      }
+      if (in->base.type && in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_SCRATCH && p->ptr.offset) {
+         struct air_val *v = scratch_ptr_table(c, &p->ptr, in->base.type);
+         if (v) {
+            air_set(c, &in->base, v);
+            return true;
+         }
       }
       /* An argument buffer resolves before it loads: the byte offset names a
        * member and the member's descriptor names a binding, so this load
@@ -5782,6 +5916,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *sv = air_get(c, in->operands[0]);
       if (!sv)
          return false;
+      if (uneven_vector(in->operands[0]->type))
+         return air_error(c, "instruction: a vector of %u stored into memory", (unsigned)in->operands[0]->type->count);
       unsigned sslot;
       uint64_t soff;
       if (slot_is_local(c, p) && slot_at_const(c, p, &sslot, &soff))
@@ -6319,7 +6455,7 @@ ptr_offset_to_pass(struct air_val *v)
  * dereferences while adding uses: a segfault, not a message. That is the same
  * rule, for the same reason, as the type_leaves/val_leaves pair below.
  */
-#define AIR_MAX_SLOT_LEAVES 16
+#define AIR_MAX_SLOT_LEAVES 32
 
 static bool
 slot_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n)
@@ -6340,17 +6476,23 @@ slot_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n)
       if (!v->def)
          return false;
       break;
+   case AIR_VAL_PTR_SELECT:
+      /* a texture chosen at run time (NRFV1's kernelFuseEv0s: an image object whose planes are one of three exposures'):
+       * the condition crosses first, then what the two sides need */
+      if (!v->def || v->def->num_components != 1)
+         return false;
+      break;
    default:
-      /* a pointer chosen at run time, or a cell nothing wrote: neither has a
-       * form here, and both are named by the caller
-       */
+      /* a cell nothing wrote has no form here, and is named by the caller */
       return false;
    }
    if (*n >= AIR_MAX_SLOT_LEAVES)
       return false;
    if (out)
-      out[*n] = v->kind == AIR_VAL_SSA ? v->def : v->ptr.offset;
+      out[*n] = v->kind == AIR_VAL_PTR ? v->ptr.offset : v->def;
    (*n)++;
+   if (v->kind == AIR_VAL_PTR_SELECT)
+      return slot_leaves(c, v->elems[0], out, n) && slot_leaves(c, v->elems[1], out, n);
    return true;
 }
 
@@ -6388,6 +6530,14 @@ rebind_slot_contents(struct air_ctx *c, struct air_val *v, nir_def **got,
          return NULL;
       p.offset = got[(*k)++];
       return air_val_ptr(c, p);
+   }
+   case AIR_VAL_PTR_SELECT: {
+      if (*k >= ngot)
+         return NULL;
+      nir_def *cond = got[(*k)++];
+      struct air_val *a = rebind_slot_contents(c, v->elems[0], got, ngot, k);
+      struct air_val *b = a ? rebind_slot_contents(c, v->elems[1], got, ngot, k) : NULL;
+      return b ? air_val_ptr_select(c, cond, a, b) : NULL;
    }
    case AIR_VAL_SSA:
       if (*k >= ngot)
@@ -7838,8 +7988,12 @@ resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const b
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi between places one of which is not a pointer");
       const enum air_ptr_class cl = v->ptr.class;
-      if (v->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO &&
-                              cl != AIR_PTR_CONSTANT_DATA))
+      /* (textures and samplers go together as well: a texture operation on the chosen one runs on every one and keeps
+       * the result of the one the path chose, texture_op; the camera's BlinkDetection reads one of three so) */
+      const bool handle = cl == AIR_PTR_TEXTURE || cl == AIR_PTR_SAMPLER;
+      if (v->ptr.is_image || (handle && pp->n && pp->places[0].class != cl) ||
+          (!handle && pp->n && (pp->places[0].class == AIR_PTR_TEXTURE || pp->places[0].class == AIR_PTR_SAMPLER)) ||
+          (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_CONSTANT_DATA && !handle))
          return air_error(c, "instruction: a phi between pointers that name different places, "
                              "one of them not a buffer (class %u)", (unsigned)cl);
       unsigned j;
@@ -7863,12 +8017,13 @@ resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const b
    struct air_val *v = NULL;
    for (int j = (int)pp->n - 1; j >= 0; j--) {
       struct air_ptr p = pp->places[j];
-      p.offset = off;
+      if (p.class != AIR_PTR_TEXTURE && p.class != AIR_PTR_SAMPLER)
+         p.offset = off;
       p.pointee = in->base.type->elem ? in->base.type->elem : p.pointee;
       struct air_val *pv = air_val_ptr(c, p);
       v = v ? air_val_ptr_select(c, nir_ieq_imm(&c->b, which, j), pv, v) : pv;
    }
-   air_note(c, "a phi between %u buffers: every one is loaded where it is read and the value "
+   air_note(c, "a phi between %u buffers or textures: every one is loaded where it is read and the value "
                "of the one the path chose is kept", pp->n);
    air_set(c, &in->base, v);
    return true;

@@ -443,6 +443,19 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* A compute kernel's explicit imageblock: the bytes of one pixel's data, 0 when it has none. The block is
+    * threadgroup memory, a pixel after another and a row after another, past the static arrays and the threadgroup
+    * arguments: the dispatch gives it width * height * this many bytes there, and says where it starts and what
+    * its size is (setImageblockWidth:height:, or the group's x and y) in the runtime constants' words below. */
+   unsigned imageblock_pixel_bytes;
+};
+
+enum {
+   AIR_RUNTIME_IMAGEBLOCK_BASE = 7,     /* the block's first byte in threadgroup memory, 16-aligned */
+   AIR_RUNTIME_IMAGEBLOCK_WIDTH = 24,   /* ... its pixels a row (past the eight buffer addresses) */
+   AIR_RUNTIME_IMAGEBLOCK_HEIGHT = 25,  /* ... and its rows */
+   AIR_RUNTIME_WORDS = 26,
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

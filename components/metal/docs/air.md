@@ -1315,6 +1315,20 @@ attachment per use, plus the pass split. The frontend's half would be small (low
 **wrong on its own**: it would read memory where the shader asked for tile storage, which is only
 the same value after that flush. So it belongs to whoever writes the pass-splitting, not here.
 
+**The explicit one is another thing, and is served.** A kernel's `imageblock<T, imageblock_layout_explicit>` (103 of the
+215 functions of iOS 27's CMImaging, the camera's: noise reduction, fusion, portrait) is a pixel's `T` for each thread of the
+group, and in a kernel that is threadgroup memory by another name. The parameter's metadata gives the bytes a pixel; the body
+goes through `air.imageblock_data(coord, 0, 0)` and hands the result over with `air.write_imageblock_slice_to_texture_2d`,
+which is one thread's loop over the pixels here. The group's size is the dispatch's to say, and so is the block's
+(`setImageblockWidth:height:`), so its base, width and height are words of the runtime constants the dispatch fills
+(`nir_air.h`, `AIR_RUNTIME_IMAGEBLOCK_BASE`), and `maxTotalThreadsPerThreadgroup` says how many pixels fit into the GPU's 32 KiB.
+
+**A texture chosen at run time** is read on every candidate, and the value of the chosen one kept (`texture_op`). It comes out
+of an argument buffer's `select`, a `phi` between textures (the camera's `BlinkDetection`), or a local table read at a computed
+index whose every cell holds a texture stored once (`scratch_ptr_table`, CMImaging's `srlApply`); it may cross into a function
+inside a local. A write to one is refused. Metal's null texture is served in a kernel as in a draw. `plugin/tests/device/` has
+the programs that check these on the phone's GPU, pixel by pixel.
+
 #### Vertex attributes: `[[stage_in]]`, and the design for the half that is not the frontend's
 
 A vertex shader gets its vertices one of two ways. Either it reads them out of a buffer it indexes

@@ -221,6 +221,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             return refuse(why, std::string(k.name) + ": no texture bound at index " + n(i));
         }
         const Texture* tex = bindings.textures[i];
+        if (t.isNull && t.kind == kTexSampled) {
+            *out = tex;   // the queue's null texture, in whatever dimension and class the kernel samples it (as in a draw)
+            return true;
+        }
         // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
         // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
         // read through the same descriptor a draw uses, so every type a draw takes
@@ -698,12 +702,26 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     if (local != nullptr) {
         for (int i = 0; i < 3; i++) loc[i] = local[i];
     }
-    // private memory is the queue's, as for a draw: the kernel spills into it, so the submission names it for writing
     Bindings withScratch;
     const Bindings* b = &bindings;
+    // the slot the kernel reads Metal's null texture through is the queue's to fill, as for a draw
+    std::shared_ptr<Texture> null;
+    for (uint32_t i = 0; i < kMaxTextureSlots && i < k.numTextureSlots; i++) {
+        if (!k.textures[i].isNull) continue;
+        if (null == nullptr && (null = queue_.nullTexture(&why)) == nullptr) {
+            return fail(std::string("no null texture: ") + why);
+        }
+        if (b != &withScratch) {
+            withScratch = bindings;
+            b = &withScratch;
+        }
+        if (withScratch.textures.size() <= i) withScratch.textures.resize(i + 1, nullptr);
+        withScratch.textures[i] = null.get();
+    }
+    // private memory is the queue's, as for a draw: the kernel spills into it, so the submission names it for writing
     std::shared_ptr<Buffer> scratch;
     if (k.pvtmemSize != 0) {
-        withScratch = bindings;
+        if (b != &withScratch) withScratch = bindings;
         scratch = queue_.privateMemory(k.pvtmemSize, k.pvtmemPerWave, &withScratch.privateMemory, &why);
         if (scratch == nullptr) {
             return fail(std::string("no private memory: ") + why);
@@ -739,6 +757,10 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         }
     }
     if (scratch != nullptr) use(*scratch, true);
+    if (null != nullptr) {
+        use(*null->buffer(), false);
+        keep(null->buffer());
+    }
     if (args != nullptr) use(*args, false);   // the CP reads the counts from it as it runs
     // every texture bound, the kernel's or not (an extra one is harmless to name): its memory is used for the flight and
     // kept alive until completion, written when the kernel stores through it
