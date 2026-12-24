@@ -42,6 +42,14 @@ static char original[CONF_SIZE];        /* the list as init set it */
 static char last[CONF_SIZE];            /* the one this program set last */
 static uint64_t scanned;                /* the applications() of the last scan that went well */
 
+/*
+ * The last scan, kept over a restart: a scan reads the head of every program and library there is, 4 s of a processor right after
+ * a start. A line "2 APPLICATIONS LIST" -- both hashes; 2 is the format, to be counted up when a scan would find something
+ * else -- and the list it made.
+ */
+#define KEPT            "/private/var/db/hakios-glapps"
+#define KEPT_FORMAT     2
+
 /* Whether FILE is a Mach-O; if so *GL is set when it links OpenGL ES. -1: a Mach-O that cannot be read */
 static int
 links_gl(const char *file, bool *gl)
@@ -257,6 +265,17 @@ narrowed(char *out, size_t size, unsigned *count, const char **why)
 	return true;
 }
 
+static uint64_t
+hash_of(const char *text)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+
+	for (; *text != 0; text++) {
+		h = (h ^ (uint8_t)*text) * 0x100000001b3ull;
+	}
+	return h;
+}
+
 /* The applications there are, by their containers' names (an installation or an update makes one of its own) and theirs,
  * whatever the order. 0: not read */
 static uint64_t
@@ -267,16 +286,51 @@ applications(void)
 	return entries(APPLICATIONS, "", ^bool (const char *container, const char *uuid) {
 		(void)uuid;
 		return entries(container, ".app", ^bool (const char *app, const char *name) {
-			uint64_t h = 0xcbf29ce484222325ull;
 			(void)name;
-
-			for (const char *p = app; *p != 0; p++) {
-				h = (h ^ (uint8_t)*p) * 0x100000001b3ull;
-			}
-			all += h;
+			all += hash_of(app);
 			return true;
 		});
 	}) ? all : 0;
+}
+
+/* The list of the last scan, if it was of the applications THERE and began from the same list as now */
+static bool
+kept(uint64_t there, char *list, size_t size)
+{
+	unsigned long long apps = 0, from = 0;
+	int format = 0;
+	bool good = false;
+	FILE *f = there != 0 ? fopen(KEPT, "r") : NULL;
+
+	if (f == NULL) {
+		return false;
+	}
+	if (fscanf(f, "%d %llx %llx", &format, &apps, &from) == 3 && fgetc(f) == '\n' && format == KEPT_FORMAT && apps == there &&
+	    from == hash_of(original) && fgets(list, (int)size, f) != NULL) {
+		const size_t n = strlen(list);
+
+		/* (its end is there: the file is whole) */
+		good = n > 1 && list[n - 1] == '\n';
+		list[good ? n - 1 : 0] = 0;
+	}
+	fclose(f);
+	return good;
+}
+
+static void
+keep(uint64_t there, const char *list)
+{
+	FILE *f = there != 0 ? fopen(KEPT ".new", "w") : NULL;
+
+	if (f == NULL) {
+		return;
+	}
+	const bool written = fprintf(f, "%d %llx %llx\n%s\n", KEPT_FORMAT, (unsigned long long)there,
+	    (unsigned long long)hash_of(original), list) > 0;
+
+	if (fclose(f) != 0 || !written || rename(KEPT ".new", KEPT) != 0) {
+		(void)unlink(KEPT ".new");
+	}
 }
 
 static void
@@ -291,7 +345,8 @@ narrow(bool only_say)
 	static char now[CONF_SIZE];
 	const char *why = NULL;
 	unsigned count = 0;
-	const bool good = narrowed(now, sizeof(now), &count, &why);
+	const bool known = !only_say && kept(there, now, sizeof(now));
+	const bool good = known || narrowed(now, sizeof(now), &count, &why);
 
 	if (only_say) {
 		printf("%s\n", good ? now : why);
@@ -300,6 +355,8 @@ narrow(bool only_say)
 	scanned = good ? there : 0;
 	if (!good) {
 		strlcpy(now, original, sizeof(now));
+	} else if (!known) {
+		keep(there, now);
 	}
 	if (strcmp(now, last) == 0) {
 		return;
@@ -309,7 +366,9 @@ narrow(bool only_say)
 		return;
 	}
 	strlcpy(last, now, sizeof(last));
-	if (good) {
+	if (known) {
+		printf("hakios-glapps: the applications are those of the last scan, and so is the list\n");
+	} else if (good) {
 		printf("hakios-glapps: OpenGL ES in %u programs; the other applications start without a library of ours for it\n", count);
 	} else {
 		printf("hakios-glapps: %s: every application keeps it\n", why);
