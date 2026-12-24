@@ -73,6 +73,7 @@ static uint32_t jack_secs = 60;
 static int jack_state = -1;
 static uint32_t jack_running;           /* one run at a time */
 static int jack_volume = -20;
+static int jack_slope = 100;             /* percent: how much of what Darwin takes off the loudest is taken off here */
 static volatile bool jack_stop;
 static bool lax;                        /* the headphones' steps: what does not read back is said, not a stop */
 static bool broken;                     /* something did not read back: no more steps, only the way back */
@@ -595,7 +596,7 @@ volume_wanted(void)
 	} else {
 		(void)hakios_audio_volume(&below, &muted, &generation);
 	}
-	return muted ? -84 : MIN(MAX(jack_volume - (int)(below / 8), -84), 0);
+	return muted ? -84 : MIN(MAX(jack_volume - (int)below * MIN(MAX(jack_slope, 0), 100) / 800, -84), 0);
 }
 
 static void
@@ -953,6 +954,8 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, jack_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_jack_check, "I",
     "the headphone jack by hand: 0 what runs is ended, 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus, 4 the sound too");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_volume, 0, "jack_check=4: the headphones' volume, -84 to 0 dB (Android's: -10)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, jack_slope, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_slope, 0, "percent of Darwin's steps under the loudest that the headphones take (0 to 100)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, jack_volume_now, CTLFLAG_RD | CTLFLAG_LOCKED, &volume_now, 0, "the headphones' digital volume now, dB");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_secs, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_secs, 0, "jack_check=2: how long the detector is watched");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack, CTLFLAG_RD | CTLFLAG_LOCKED, &jack_state, 0, "-1 not watched, 0 empty, 1 headphones, 2 a headset");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, jack_log, CTLFLAG_RD | CTLFLAG_LOCKED, jack_log, 0, "what the last jack_check found");
