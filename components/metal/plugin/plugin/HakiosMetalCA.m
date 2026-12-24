@@ -104,6 +104,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <os/log.h>
@@ -112,6 +113,34 @@
 #include "ca_paths.h"
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
+
+/*
+ * What a crash report says of this image (its "asi"): the section __DATA,__crash_info, as Apple's libraries have it
+ * (crashreporter_annotations_t, version 5), which ReportCrash reads out of the dead process. Here it is the last refusal, with
+ * the time of day: a client given no texture or pipeline often aborts itself with a sentence that only says so ("VectorKit
+ * received null texture from Metal", 2026-12-23), and the line hm_print wrote is gone by the time the report is read.
+ */
+static struct {
+	uint64_t version, message, signature, backtrace, message2, thread, dialog_mode, abort_cause;
+} hm_crash_info __attribute__((used, section("__DATA,__crash_info"))) = { .version = 5 };
+
+static void
+hm_crash_note(const char *line)
+{
+	static char note[512];          /* (its last byte is never written: a report made in the middle of this still ends) */
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	const time_t now = time(NULL);
+	struct tm day;
+
+	if (pthread_mutex_trylock(&lock) != 0) {
+		return;                 /* another thread's refusal of the same moment says as much */
+	}
+	if (localtime_r(&now, &day) != NULL) {
+		snprintf(note, sizeof(note) - 1, "last refused, at %02d:%02d:%02d: %s", day.tm_hour, day.tm_min, day.tm_sec, line);
+		hm_crash_info.message = (uint64_t)(uintptr_t)note;
+	}
+	pthread_mutex_unlock(&lock);
+}
 
 static void hm_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int hm_print_fd = -1;    /* where hm_print writes: stderr, the console, or (metal_m2v=1) a copy of stderr kept aside */
@@ -137,6 +166,9 @@ hm_print(const char *fmt, ...)
 		line[sizeof(line) - 2] = '\n';   /* (cut: the line still ends where a line ends) */
 	}
 	va_end(ap);
+	if (strncmp(fmt, "refused", 7) == 0) {
+		hm_crash_note(line + n);
+	}
 	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
 	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
 	{
