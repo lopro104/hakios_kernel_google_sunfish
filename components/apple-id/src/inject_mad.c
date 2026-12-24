@@ -19,12 +19,14 @@
 #include <objc/message.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 static bool ours;
 
+/* (what is wrong or was changed, once each: the state is asked for every few seconds, the PC's battery polls included) */
 static void
 say(const char *format, ...)
 {
@@ -81,10 +83,6 @@ watched_MGCopyAnswer(CFStringRef key)
 	int forced = ours ? forced_answer(key) : (-2147483647 - 1);
 
 	if (forced != (-2147483647 - 1)) {
-		char name[64] = "";
-
-		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
-		say("hakios: mad: MGCopyAnswer(%s) -> forced %d (dev-fused)\n", name, forced);
 		return CFNumberCreate(NULL, kCFNumberIntType, &forced);
 	}
 	return MGCopyAnswer(key);
@@ -110,7 +108,6 @@ new_should_hactivate(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	say("hakios: mad: -[DeviceType should_hactivate] -> forced YES\n");
 	return 1;
 }
 
@@ -150,8 +147,13 @@ new_get_state(id self, SEL _cmd, void (^block)(id, id))
 		if (was != NULL && CFGetTypeID(was) == CFStringGetTypeID()) {
 			CFStringGetCString((CFStringRef)was, s, sizeof(s), kCFStringEncodingUTF8);
 		}
-		say("hakios: mad: getActivationState -> \"%s\" (err %p)%s\n", s, (void *)err,
-		    answer != (CFTypeRef)state ? "; forcing \"Activated\"" : "");
+		if (answer != (CFTypeRef)state && strcmp(s, "Activated") != 0) {
+			static atomic_flag said = ATOMIC_FLAG_INIT;
+
+			if (!atomic_flag_test_and_set(&said)) {
+				say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing \"Activated\"\n", s, (void *)err);
+			}
+		}
 		block((id)answer, answer != (CFTypeRef)state ? NULL : err);
 		if (forced != NULL) {
 			CFRelease(forced);
@@ -167,7 +169,6 @@ hakios_mad_init(void)
 	const char *name = getprogname();
 
 	ours = name != NULL && strcmp(name, "mobileactivationd") == 0;
-	say("hakios: mad: ours is in, loaded by \"%s\"%s\n", name != NULL ? name : "(null)", ours ? "" : " (watching nothing)");
 	if (ours) {
 		Class device_type = objc_getClass("DeviceType");
 		Method m = device_type != Nil ? class_getInstanceMethod(device_type,
@@ -176,7 +177,6 @@ hakios_mad_init(void)
 		if (m != NULL) {
 			old_should_hactivate = (char (*)(id, SEL))method_getImplementation(m);
 			method_setImplementation(m, (IMP)new_should_hactivate);
-			say("hakios: mad: -[DeviceType should_hactivate] hooked to answer YES\n");
 		} else {
 			say("hakios: mad: DeviceType/should_hactivate NOT found (class %s)\n",
 			    device_type != Nil ? "there" : "MISSING");
@@ -189,7 +189,6 @@ hakios_mad_init(void)
 			if (g != NULL) {
 				old_get_state = (void (*)(id, SEL, void (^)(id, id)))method_getImplementation(g);
 				method_setImplementation(g, (IMP)new_get_state);
-				say("hakios: mad: -[MobileActivationDaemon getActivationStateWithCompletionBlock:] hooked\n");
 			} else {
 				say("hakios: mad: getActivationStateWithCompletionBlock: NOT found (daemon %s)\n",
 				    daemon != Nil ? "there" : "MISSING");
