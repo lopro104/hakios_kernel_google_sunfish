@@ -2,6 +2,7 @@
  * pm_test: the system's sleep from a shell, for the kernel's sleep (osfmk/arm64/psci_smp.c psci_smp_sleep_boot_cpu()).
  *
  *   pm_test assertions      what keeps the system awake now: powerd's assertions by process, and their sum
+ *   pm_test wakes           the wakes asked of powerd and by whom (IOPMCopyScheduledPowerEvents()), and the repeating ones
  *   pm_test sleep           asks for system sleep at once (IOPMSleepSystem(), what powerd itself does), as root
  *   pm_test wake SECONDS    asks powerd for a wake so many seconds from now (IOPMSchedulePowerEvent(), kIOPMAutoWake):
  *                           powerd gives the root domain a date, which the kernel turns into the sleeping processor's
@@ -35,6 +36,8 @@ extern IOReturn IOPMSleepSystem(io_connect_t fb);
 extern IOReturn IOServiceClose(io_connect_t connect);
 extern IOReturn IOPMSchedulePowerEvent(CFDateRef time_to_wake, CFStringRef my_id, CFStringRef type);
 extern IOReturn IOPMCancelScheduledPowerEvent(CFDateRef time_to_wake, CFStringRef my_id, CFStringRef type);
+extern CFArrayRef IOPMCopyScheduledPowerEvents(void);
+extern CFDictionaryRef IOPMCopyRepeatingPowerEvents(void);
 extern IOReturn IOPMCopyAssertionsByProcess(CFDictionaryRef *assertions_by_pid);
 extern IOReturn IOPMCopyAssertionsStatus(CFDictionaryRef *assertions_status);
 
@@ -95,6 +98,30 @@ main(int argc, char **argv)
 		IOServiceClose(root);
 		return result == 0 ? 0 : 1;
 	}
+	if (argc >= 2 && strcmp(argv[1], "wakes") == 0) {
+		CFArrayRef events = IOPMCopyScheduledPowerEvents();
+		CFDictionaryRef repeating = IOPMCopyRepeatingPowerEvents();
+		CFIndex count = events != NULL ? CFArrayGetCount(events) : 0;
+
+		printf("pm_test: %ld wakes asked for\n", (long)count);
+		for (CFIndex i = 0; i < count; i++) {
+			CFDictionaryRef event = CFArrayGetValueAtIndex(events, i);
+			CFDateRef when = CFDictionaryGetValue(event, CFSTR("time"));
+
+			if (when != NULL) {
+				printf("in %.0f s: ", CFDateGetAbsoluteTime(when) - CFAbsoluteTimeGetCurrent());
+			}
+			show(event);
+		}
+		if (events != NULL) {
+			CFRelease(events);
+		}
+		if (repeating != NULL) {
+			show(repeating);
+			CFRelease(repeating);
+		}
+		return 0;
+	}
 	if (argc >= 3 && strcmp(argv[1], "debugwake") == 0) {
 		int seconds = (int)strtol(argv[2], NULL, 0);
 		io_service_t root = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOPMrootDomain"));
@@ -125,6 +152,6 @@ main(int argc, char **argv)
 		CFRelease(when);
 		return result == 0 ? 0 : 1;
 	}
-	fprintf(stderr, "usage: pm_test assertions | sleep | wake SECONDS | cancel SECONDS | debugwake SECONDS\n");
+	fprintf(stderr, "usage: pm_test assertions | wakes | sleep | wake SECONDS | cancel SECONDS | debugwake SECONDS\n");
 	return 2;
 }
