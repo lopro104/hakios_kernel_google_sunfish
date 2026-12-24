@@ -1200,6 +1200,7 @@ static struct {
 	struct vb in[8], dpb[32], opb[32], intl[16];
 	uint32_t intl_type[16];
 	bool eos, hold, stopping, started, service;
+	bool enc;               /* an encoder (sm7150_venus_enc.h): in[] are pictures, opb[] packets */
 	struct { uint32_t iova; uint64_t tag; uint32_t flags; } ready[READY];  /* service: decoded, not yet taken */
 	int nready;
 	/*
@@ -1837,6 +1838,7 @@ dec_close(void)
 	(void)q_wait(0, 50);
 	say("venus: the session closed %s\n", ok ? "cleanly" : "with something unanswered");
 	if (!ok) {
+		say_fault();
 		svc_dead = true;
 	}
 }
@@ -2084,8 +2086,9 @@ hakios_venus_close(void)
 	lck_mtx_lock(&power_lock);
 	absolutetime_to_nanoseconds(st.decode_abs, &ns_d);
 	absolutetime_to_nanoseconds(st.frame_abs, &ns_f);
-	say("venus: the session: %u decodes in %llu ms (%u waited for an input buffer), %u frames taken in %llu ms, "
-	    "%u asks found none\n", st.decodes, ns_d / 1000000, st.input_waits, st.frames, ns_f / 1000000, st.empty);
+	say("venus: the session: %u %s in %llu ms (%u waited for an input buffer), %u %s taken in %llu ms, "
+	    "%u asks found none\n", st.decodes, dc.enc ? "pictures" : "decodes", ns_d / 1000000, st.input_waits, st.frames,
+	    dc.enc ? "packets" : "frames", ns_f / 1000000, st.empty);
 	dec_close();
 	while (dc.zc && dc.nopb > 0) {  /* (after the core stopped: unshown before the client lets them go) */
 		lent_drop(dc.nopb - 1, false);
@@ -2120,7 +2123,7 @@ hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos)
 	uint64_t t0 = mach_absolute_time();
 	int r;
 
-	if (!dc.service || !dc.started) {
+	if (!dc.service || !dc.started || dc.enc) {
 		return ENXIO;
 	}
 	for (uint32_t waited = 0; b == NULL; waited++) {
@@ -2172,7 +2175,7 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 
 	uint64_t t0 = mach_absolute_time();
 
-	if (!dc.service || !dc.started || dc.zc) {
+	if (!dc.service || !dc.started || dc.zc || dc.enc) {
 		return ENXIO;
 	}
 	for (uint32_t t = 0; dc.nready == 0; t++) {
@@ -2278,6 +2281,8 @@ hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags, ui
 	st.frame_abs += mach_absolute_time() - t0;
 	return 0;
 }
+
+#include "sm7150_venus_enc.h"
 
 extern void HakiosVideoStart(void);    /* iokit/Kernel/BoardVideo.cpp */
 

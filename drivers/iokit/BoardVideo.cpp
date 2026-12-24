@@ -20,6 +20,15 @@
  * Zero copy (open in: width, height, 1): no copy -- the client lends surfaces of its pool (4) and the core decodes into
  * them; take (5) says which holds the next frame. A lent surface is held here until it is taken or the session ends.
  *
+ * The encoder (sm7150_venus_enc.h), a session in the decoder's place:
+ *
+ *   6 open    in: width, height, 1 = HEVC (else H.264), address and words of the list of properties to set
+ *   7 picture in: an NV12 IOSurface (0: the end of the stream), the tag its packet will have, how long to wait (ms)
+ *             kIOReturnNotReady: no input buffer free yet (take packets)
+ *   8 packet  in: how long to wait (ms), address and room for it; out: its tag, flags, length; kIOReturnNotReady: none
+ *             yet; kIOReturnOverrun: it needs more room; kIOReturnUnderrun: the end and none left
+ *   9 set     in: address and words of a list, while the session runs
+ *
  * The frame is copied by the kernel from the core's buffer into the surface's planes (NV12, the layout the client
  * asked VideoToolbox's pool for: rows of a multiple of 128 bytes, the chroma plane after a multiple of 32 rows). The
  * surface's memory must be the kernel's (a surface made by IOSurface.framework), not memory of the client's own.
@@ -44,6 +53,10 @@ int hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags
 void hakios_venus_close(void);
 int hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos);
 int hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *tag, uint32_t *flags, uint32_t *size);
+int hakios_venus_enc_open(uint32_t width, uint32_t height, int hevc, uint64_t list, uint32_t words);
+int hakios_venus_enc_set(uint64_t list, uint32_t words);
+int hakios_venus_enc_frame(const struct hakios_venus_dst *src, uint64_t tag, uint32_t ms);
+int hakios_venus_enc_take(uint32_t ms, uint64_t data, uint32_t room, uint32_t *len, uint64_t *tag, uint32_t *flags);
 void HakiosVideoStart(void);
 }
 
@@ -126,6 +139,7 @@ class HakiosVideoUserClient : public IOUserClient
 	IOReturn frame(uint32_t sid, uint32_t ms, uint64_t * out);
 	IOReturn lend(uint32_t sid);
 	IOReturn take(uint32_t ms, uint64_t * out);
+	IOReturn picture(uint32_t sid, uint64_t tag, uint32_t ms);
 
 public:
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -167,6 +181,47 @@ HakiosVideoUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
+/* a surface's two planes in the kernel: false when they are not there or not within it */
+static bool
+planesOf(MiniIOSurface * s, struct hakios_venus_dst * dst)
+{
+	const struct minisurf_plane * y = &s->planes[0], * c = &s->planes[1];
+	uint64_t room = s->info.allocSize;
+
+	if (s->client != NULL || s->kbase == NULL || s->info.planeCount < 2 ||
+	    (uint64_t)y->offset + (uint64_t)y->bytesPerRow * y->height > room ||
+	    (uint64_t)c->offset + (uint64_t)c->bytesPerRow * c->height > room) {
+		return false;
+	}
+	dst->y = s->pixels() + y->offset;
+	dst->c = s->pixels() + c->offset;
+	dst->y_stride = y->bytesPerRow;
+	dst->c_stride = c->bytesPerRow;
+	dst->y_rows = y->height;
+	dst->c_rows = c->height;
+	return true;
+}
+
+/* (with gVideoLock held) */
+IOReturn
+HakiosVideoUserClient::picture(uint32_t sid, uint64_t tag, uint32_t ms)
+{
+	struct hakios_venus_dst src = { };
+	MiniIOSurface * s;
+	IOReturn ret;
+
+	if (sid == 0) {
+		return fromErrno(hakios_venus_enc_frame(NULL, tag, ms));
+	}
+	s = MiniIOSurfaceCopy(sid);
+	if (s == NULL) {
+		return kIOReturnNotFound;
+	}
+	ret = planesOf(s, &src) ? fromErrno(hakios_venus_enc_frame(&src, tag, ms)) : kIOReturnBadArgument;
+	MiniIOSurfaceDrop(s);
+	return ret;
+}
+
 /* (with gVideoLock held) */
 IOReturn
 HakiosVideoUserClient::frame(uint32_t sid, uint32_t ms, uint64_t * out)
@@ -182,21 +237,10 @@ HakiosVideoUserClient::frame(uint32_t sid, uint32_t ms, uint64_t * out)
 		if (s == NULL) {
 			return kIOReturnNotFound;
 		}
-		const struct minisurf_plane * y = &s->planes[0], * c = &s->planes[1];
-		uint64_t room = s->info.allocSize;
-
-		if (s->client != NULL || s->kbase == NULL || s->info.planeCount < 2 ||
-		    (uint64_t)y->offset + (uint64_t)y->bytesPerRow * y->height > room ||
-		    (uint64_t)c->offset + (uint64_t)c->bytesPerRow * c->height > room) {
+		if (!planesOf(s, &dst)) {
 			MiniIOSurfaceDrop(s);
 			return kIOReturnBadArgument;
 		}
-		dst.y = s->pixels() + y->offset;
-		dst.c = s->pixels() + c->offset;
-		dst.y_stride = y->bytesPerRow;
-		dst.c_stride = c->bytesPerRow;
-		dst.y_rows = y->height;
-		dst.c_rows = c->height;
 	}
 	error = hakios_venus_frame(ms, sid != 0 ? &dst : NULL, &tag, &flags, &size);
 	if (s != NULL) {
@@ -285,11 +329,11 @@ IOReturn
 HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
 {
-	static const uint32_t ins[6] = { 2, 4, 2, 0, 1, 1 }, outs[6] = { 0, 0, 3, 0, 0, 5 };
+	static const uint32_t ins[10] = { 2, 4, 2, 0, 1, 1, 5, 3, 3, 2 }, outs[10] = { 0, 0, 3, 0, 0, 5, 0, 0, 3, 0 };
 	IOReturn ret = kIOReturnSuccess;
 
 	(void)dispatch, (void)target, (void)reference;
-	if (selector > 5 || (args->scalarInputCount != ins[selector] && !(selector == 0 && args->scalarInputCount == 3)) ||
+	if (selector > 9 || (args->scalarInputCount != ins[selector] && !(selector == 0 && args->scalarInputCount == 3)) ||
 	    args->scalarOutputCount < outs[selector]) {
 		return kIOReturnBadArgument;
 	}
@@ -304,6 +348,13 @@ HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		    kIOReturnSuccess) {
 			gVideoOwner = this;
 		}
+	} else if (selector == 6) {
+		if (gVideoOwner != NULL) {
+			ret = kIOReturnBusy;
+		} else if ((ret = fromErrno(hakios_venus_enc_open((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
+		    args->scalarInput[2] != 0, args->scalarInput[3], (uint32_t)args->scalarInput[4]))) == kIOReturnSuccess) {
+			gVideoOwner = this;
+		}
 	} else if (gVideoOwner != this) {
 		ret = kIOReturnNotOpen;
 	} else if (selector == 1) {
@@ -315,6 +366,20 @@ HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		ret = lend((uint32_t)args->scalarInput[0]);
 	} else if (selector == 5) {
 		ret = take((uint32_t)(args->scalarInput[0] < 1000 ? args->scalarInput[0] : 1000), args->scalarOutput);
+	} else if (selector == 7) {
+		ret = picture((uint32_t)args->scalarInput[0], args->scalarInput[1],
+		    (uint32_t)(args->scalarInput[2] < 1000 ? args->scalarInput[2] : 1000));
+	} else if (selector == 8) {
+		uint32_t len = 0, flags = 0;
+		uint64_t tag = 0;
+
+		ret = fromErrno(hakios_venus_enc_take((uint32_t)(args->scalarInput[0] < 1000 ? args->scalarInput[0] : 1000),
+		    args->scalarInput[1], (uint32_t)args->scalarInput[2], &len, &tag, &flags));
+		args->scalarOutput[0] = tag;
+		args->scalarOutput[1] = flags;
+		args->scalarOutput[2] = len;
+	} else if (selector == 9) {
+		ret = fromErrno(hakios_venus_enc_set(args->scalarInput[0], (uint32_t)args->scalarInput[1]));
 	} else {
 		hakios_venus_close();
 		lentDropAll();
