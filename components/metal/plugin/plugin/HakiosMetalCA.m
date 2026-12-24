@@ -652,9 +652,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	BOOL _swizzled;                     /* a swizzled view: _texture is the core's, read through _swizzle */
 	MTLTextureSwizzleChannels _swizzle;
 	void (^_deallocator)(void *, NSUInteger);   /* a no-copy texture's: its caller's bytes are given back at dealloc */
-	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
-	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
-	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
+	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709, 3 BT.2020 */
+	BOOL _ycbcrFull;                    /* ... '420f', 'xf20' (full range) rather than '420v', 'x420' (video range) */
+	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540, 505, 543), which it answers */
 	hakios_metal_texture *_ycbcrPlanes[2]; /* ... its luma and chroma, when the GPU converts (NULL: the processor does) */
 	hakios_metal_buffer *_ycbcrMatrix;  /* ... and the matrix it converts with */
 	BOOL _ycbcrDone;                    /* ... which it has done once: a later failure keeps the last picture */
@@ -5039,6 +5039,21 @@ hm_next_resource_id(void)
 
 /* the nil this device returns for a texture it cannot make, with the sentence that says why: Metal validates nothing before
  * this call (the base class has no -newTextureWithDescriptor: at all), so this line is the only account of the refusal */
+/* the bits a component of Metal's private two-plane formats served here, over a surface that has them; 0 for any other format:
+ * YCBCR8_420_2P (500) and RGB8_420_2P (540), YCBCR10_420_2P (505) and RGB10_420_2P (543) -- MTLPixelFormatGetName's names */
+static unsigned hm_two_plane(MTLPixelFormat format, IOSurfaceRef surface)
+{
+	const OSType fourcc = IOSurfaceGetPixelFormat(surface);
+
+	if (format == (MTLPixelFormat)500 || format == (MTLPixelFormat)540) {
+		return 8;
+	}
+	if (format == (MTLPixelFormat)505 || format == (MTLPixelFormat)543) {
+		return fourcc == 0x78663230 || fourcc == 0x78343230 ? 10 : 0;   /* 'xf20', 'x420' */
+	}
+	return 0;
+}
+
 static id
 hm_refuse_texture(NSString *why)
 {
@@ -5605,10 +5620,11 @@ hm_tex_log(MTLTextureDescriptor *d)
 	 * One plane of a surface of several as a plain texture: an R8 view of a '420f' surface's luma, an RG8 one of its
 	 * chroma -- what a kernel writes a frame through (PosterBoard's, over a 1024x2048 '420f': refused as "2 planes" until
 	 * 30.11). The plane where the surface's own description puts it, at the GPU's alignment or refused by name. (The
-	 * private two-plane formats, 500 and 540, below: both planes as one texture, sampled.)
+	 * private two-plane formats, 500 and 540 and their 10-bit ones, below: both planes as one texture, sampled.)
 	 */
-	if (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface) && [descriptor pixelFormat] != 500 &&
-	    [descriptor pixelFormat] != 540) {
+	const unsigned twoPlane = hm_two_plane([descriptor pixelFormat], surface);   /* bits a component, 0: none of them */
+
+	if (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface) && twoPlane == 0) {
 		const uint8_t *base = IOSurfaceGetBaseAddress(surface), *at = IOSurfaceGetBaseAddressOfPlane(surface, plane);
 		hakios_metal_texture *one = base != NULL && at != NULL && at >= base ?
 			hakios_metal_texture_new_iosurface_plane(_gpu, IOSurfaceGetID(surface), (unsigned)[descriptor pixelFormat],
@@ -5634,11 +5650,12 @@ hm_tex_log(MTLTextureDescriptor *d)
 		[t hakiosSetIOSurface:surface plane:plane];
 		return t;
 	}
-	if (([descriptor pixelFormat] == 500 || [descriptor pixelFormat] == 540) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
+	if (twoPlane != 0 && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
 		/* the private two-plane formats a decoded picture is sampled through, read and never drawn into: 500,
 		 * CoreAnimation's for a photo, sampled as RGB; and 540 (MTLPixelFormatRGB8_420_2P by the descriptor's own
 		 * description), VideoToolbox's for the live wallpaper's 512x512 '420f' frames, sampled as the planes'
-		 * own values (-hakiosConvertYCbCr) */
+		 * own values (-hakiosConvertYCbCr). 505 and 543 are the same two over a 10-bit surface ('xf20', 'x420': HDR
+		 * video, an iPhone's 10-bit HEIC): converted on the GPU into RGB10A2, or refused */
 		/* as an RGBA8 copy converted from the planes (-hakiosShadowYCbCr:): the texture unit here does not convert
 		 * as Apple's does */
 		/* (compressed where it is large enough, as hm_compress decides for a texture of its own: the copy is sampled
@@ -5648,11 +5665,12 @@ hm_tex_log(MTLTextureDescriptor *d)
 		/* the GPU converts (hakios_metal_cb_convert_ycbcr): the copy is then a target, which this processor does not
 		 * write. The processor's own loop took 50-150 ms a 1080p frame of a video, backboardd's whole budget and more */
 		const unsigned drawn = (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+		const unsigned copied = twoPlane == 10 ? 90 : 70;       /* RGB10A2Unorm, RGBA8Unorm */
 		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
-			copy = hakios_metal_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height], drawn);
+			copy = hakios_metal_texture_new_compressed(_gpu, copied, (unsigned)[descriptor width], (unsigned)[descriptor height], drawn);
 		}
 		if (copy == NULL) {
-			copy = hakios_metal_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width], (unsigned)[descriptor height], 1, drawn);
+			copy = hakios_metal_texture_new_levels(_gpu, 2, copied, (unsigned)[descriptor width], (unsigned)[descriptor height], 1, drawn);
 		}
 		if (copy != NULL) {
 			t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
@@ -5662,10 +5680,16 @@ hm_tex_log(MTLTextureDescriptor *d)
 					return t;
 				}
 			}
-			HM_ONCE("a two-plane YCbCr surface is converted on the processor, slowly: %s\n", hakios_metal_error());
 			[t release];
 			t = nil;
 			copy = NULL;
+			if (twoPlane == 8) {
+				HM_ONCE("a two-plane YCbCr surface is converted on the processor, slowly: %s\n", hakios_metal_error());
+			}
+		}
+		if (twoPlane != 8) {
+			return hm_refuse_texture([NSString stringWithFormat:@"a %lux%lu RGB10A2 copy of a 10-bit two-plane surface: %s",
+							    (unsigned long)[descriptor width], (unsigned long)[descriptor height], hakios_metal_error()]);
 		}
 		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
 			copy = hakios_metal_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height],
@@ -6466,10 +6490,12 @@ HM_REFUSES_OUT_LOUD
 	if (matrix != NULL) {
 		if (CFGetTypeID(matrix) == CFStringGetTypeID() && CFStringFind((CFStringRef)matrix, CFSTR("709"), 0).location != kCFNotFound) {
 			_ycbcr = 2;
+		} else if (CFGetTypeID(matrix) == CFStringGetTypeID() && CFStringFind((CFStringRef)matrix, CFSTR("2020"), 0).location != kCFNotFound) {
+			_ycbcr = 3;
 		}
 		CFRelease(matrix);
 	}
-	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != 0x34323076;   /* not '420v' */
+	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != 0x34323076 && IOSurfaceGetPixelFormat(surface) != 0x78343230;   /* '420v', 'x420' */
 	if (_ycbcrMatrix != NULL) {
 		[self hakiosFillMatrix];
 	}
@@ -6481,12 +6507,14 @@ HM_REFUSES_OUT_LOUD
 	const unsigned w = hakios_metal_texture_width(_texture), h = hakios_metal_texture_height(_texture);
 	hakios_metal_device *gpu = [_device hakiosDevice];
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+	const BOOL ten = hakios_metal_texture_format(_texture) == 90;
+	const unsigned plain[2] = { ten ? 20 : 10, ten ? 60 : 30 };      /* R16, RG16 (10 bits at the top of each 16); R8, RG8 */
 
 	for (unsigned p = 0; p < 2; p++) {
-		_ycbcrPlanes[p] = hakios_metal_texture_new_iosurface_plane(gpu, IOSurfaceGetID(surface), p == 0 ? 10 : 30 /* R8, RG8 */,
+		_ycbcrPlanes[p] = hakios_metal_texture_new_iosurface_plane(gpu, IOSurfaceGetID(surface), plain[p],
 			p == 0 ? w : (w + 1) / 2, p == 0 ? h : (h + 1) / 2, (unsigned)MTLTextureUsageShaderRead,
 			(uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, p) - base), (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, p),
-			(unsigned)IOSurfaceGetWidthOfPlane(surface, p), (unsigned)IOSurfaceGetHeightOfPlane(surface, p), p + 1);
+			(unsigned)IOSurfaceGetWidthOfPlane(surface, p), (unsigned)IOSurfaceGetHeightOfPlane(surface, p), (p + 1) * (ten ? 2 : 1));
 		if (_ycbcrPlanes[p] == NULL) {
 			return NO;
 		}
@@ -6494,17 +6522,25 @@ HM_REFUSES_OUT_LOUD
 	return (_ycbcrMatrix = hakios_metal_buffer_new(gpu, 48)) != NULL;
 }
 
-/* the matrix -hakiosConvertYCbCr applies, as the GPU's three rows: (Y, Cb, Cr, 1), each 0 to 1, to R, G and B */
+/* the matrix -hakiosConvertYCbCr applies, as the GPU's three rows: (Y, Cb, Cr, 1), each 0 to 1, to R, G and B. A 10-bit value V
+ * lies at the top of its 16 bits, which the GPU reads as 64 V / 65535: brought to V / 1023 in the same rows */
 - (void)hakiosFillMatrix
 {
-	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f / 255.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
-	const float half = 128.0f / 255.0f, r = 2.0f * (1.0f - kr) * cs, b = 2.0f * (1.0f - kb) * cs;
+	const BOOL ten = hakios_metal_texture_format(_texture) == 90;
+	const float kr = _ycbcr == 3 ? 0.2627f : _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 3 ? 0.0593f : _ycbcr == 2 ? 0.0722f : 0.114f;
+	const float kg = 1.0f - kr - kb, most = ten ? 1023.0f : 255.0f, one = ten ? 4.0f : 1.0f, read = ten ? 65535.0f / 65472.0f : 1.0f;
+	const float ys = _ycbcrFull ? 1.0f : most / (219.0f * one), yo = _ycbcrFull ? 0.0f : 16.0f * one / most;
+	const float cs = _ycbcrFull ? 1.0f : most / (224.0f * one);
+	const float half = 128.0f * one / most, r = 2.0f * (1.0f - kr) * cs, b = 2.0f * (1.0f - kb) * cs;
 	const float gb = -kb * b / kg, gr = -kr * r / kg;
 	const float rgb[12] = { ys, 0, r, -yo * ys - half * r,  ys, gb, gr, -yo * ys - half * (gb + gr),  ys, b, 0, -yo * ys - half * b };
-	const float planes[12] = { 0, 0, 1, 0,  1, 0, 0, 0,  0, 1, 0, 0 };   /* 540: R Cr, G Y, B Cb */
+	const float planes[12] = { 0, 0, 1, 0,  1, 0, 0, 0,  0, 1, 0, 0 };   /* 540, 543: R Cr, G Y, B Cb */
+	const float *from = _ycbcrFormat == (MTLPixelFormat)540 || _ycbcrFormat == (MTLPixelFormat)543 ? planes : rgb;
+	float *to = hakios_metal_buffer_contents(_ycbcrMatrix);
 
-	memcpy(hakios_metal_buffer_contents(_ycbcrMatrix), _ycbcrFormat == (MTLPixelFormat)540 ? planes : rgb, 48);
+	for (unsigned i = 0; i < 12; i++) {
+		to[i] = i % 4 == 3 ? from[i] : from[i] * read;
+	}
 }
 
 static void hm_converted(hakios_metal_cb *cb, void *context)
@@ -6547,7 +6583,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0), chromaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1);
 	const size_t cw = IOSurfaceGetWidthOfPlane(_iosurface, 1), ch = IOSurfaceGetHeightOfPlane(_iosurface, 1);
 	/* Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B */
-	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
+	const float kr = _ycbcr == 3 ? 0.2627f : _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 3 ? 0.0593f : _ycbcr == 2 ? 0.0722f : 0.114f;
+	const float kg = 1.0f - kr - kb;
 	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
 	uint8_t *rows = malloc(w * h * 4);
 

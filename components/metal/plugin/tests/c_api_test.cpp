@@ -1175,6 +1175,20 @@ TEST(c_api_a_two_plane_picture_is_converted) {
         hakios_metal_cb_free(cb);
         hakios_metal_texture_free(t);
     }
+    // 10 bits a component: planes of 16-bit elements, into RGB10A2Unorm
+    hakios_metal_texture* y10 = hakios_metal_texture_new(d, 2, 20, 640, 360, 1);
+    hakios_metal_texture* c10 = hakios_metal_texture_new(d, 2, 60, 320, 180, 1);
+    hakios_metal_texture* to10 = hakios_metal_texture_new(d, 2, 90, 640, 360, 5);
+    CHECK(y10 != nullptr && c10 != nullptr && to10 != nullptr);
+    hakios_metal_cb* cb10 = hakios_metal_cb_new(q);
+    CHECK_EQ(hakios_metal_cb_convert_ycbcr(cb10, y10, c10, m, to10), 0);
+    hakios_metal_cb_commit(cb10, nullptr, nullptr);
+    hakios_metal_cb_wait(cb10);
+    CHECK(hakios_metal_cb_status(cb10) == HAKIOS_METAL_COMPLETED);
+    hakios_metal_cb_free(cb10);
+    hakios_metal_texture_free(y10);
+    hakios_metal_texture_free(c10);
+    hakios_metal_texture_free(to10);
     // refused, with the reason: no chroma
     hakios_metal_cb* bad = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_convert_ycbcr(bad, y, nullptr, m, y), -1);

@@ -2041,12 +2041,19 @@ int hakios_metal_cb_convert_ycbcr(hakios_metal_cb* cb, hakios_metal_texture* lum
                                  hakios_metal_texture* to) {
     // (kept for the process's life; a compile that failed is not tried again for every frame)
     static std::string why;
-    static hakios_metal_program* const program = [] {
+    static const auto linked = [](unsigned format) {
         hakios_metal_program* p =
-            hakios_metal_program_new_bitcode(kernels::ycbcr_vs_bc, sizeof kernels::ycbcr_vs_bc, kernels::ycbcr_fs_bc, sizeof kernels::ycbcr_fs_bc, 70);
+            hakios_metal_program_new_bitcode(kernels::ycbcr_vs_bc, sizeof kernels::ycbcr_vs_bc, kernels::ycbcr_fs_bc, sizeof kernels::ycbcr_fs_bc, format);
         if (p == nullptr) why = std::string("the YCbCr conversion's program did not compile: ") + hakios_metal_error();
         return p;
-    }();
+    };
+    // 8 bits a component into RGBA8Unorm, 10 into RGB10A2Unorm (90)
+    const bool ten = to != nullptr && hakios_metal_texture_format(to) == 90;
+    static hakios_metal_program *eightBit, *tenBit;
+    static std::once_flag eightOnce, tenOnce;
+    if (ten) std::call_once(tenOnce, [] { tenBit = linked(90); });
+    else std::call_once(eightOnce, [] { eightBit = linked(70); });
+    hakios_metal_program* const program = ten ? tenBit : eightBit;
     if (program == nullptr || cb == nullptr || luma == nullptr || chroma == nullptr || matrix == nullptr || to == nullptr) {
         failed(program == nullptr ? why : "a YCbCr conversion without its textures or matrix");
         return -1;
