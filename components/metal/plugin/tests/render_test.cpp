@@ -4747,23 +4747,28 @@ TEST(draws_into_the_same_attachments_share_one_pass) {
 
 // A command buffer let go of right after its commit is destroyed by the queue's own thread, the queue holding the last
 // reference: its buffers go back to the pool then without the queue's lock (taking that lock there hung the window
-// server at boot). Fifty such, then one waited for: they all ran, and the pool gave their slabs to the later ones.
+// server at boot). Four rounds of fifty such, then one waited for: they all ran, and the pool gave their slabs to the
+// later ones. (How many are alive in a round is how far the queue's thread was behind: on a busy PC all fifty-one, a slab
+// and stamps each. What the pool promises is that the next round makes no more: without it the four come to over 400.)
 TEST(a_command_buffer_released_in_flight_gives_its_buffers_back) {
     Rig r;
     auto t = target(r);
     RenderPass pass;
     pass.color0 = t.get();
-    for (int i = 0; i < 50; i++) {
-        auto cb = r.queue->commandBuffer();
-        for (int k = 0; k < 3; k++) CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
-        cb->commit();
+    for (int round = 0; round < 4; round++) {
+        for (int i = 0; i < 50; i++) {
+            auto cb = r.queue->commandBuffer();
+            for (int k = 0; k < 3; k++) CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+            cb->commit();
+        }
+        auto last = r.queue->commandBuffer();
+        CHECK(last->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+        last->commit();
+        last->waitUntilCompleted();
+        CHECK(last->status() == CommandBuffer::kCompleted);
+        if (getenv("HAKIOS_METAL_TEST_LIVE") != nullptr) std::printf("       round %d: %u buffers alive\n", round, unsigned(r.fake->liveBuffers()));
     }
-    auto last = r.queue->commandBuffer();
-    CHECK(last->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
-    last->commit();
-    last->waitUntilCompleted();
-    CHECK(last->status() == CommandBuffer::kCompleted);
-    CHECK(r.fake->liveBuffers() < 40u);   // (each of the 51 made its own slab and stamps without the pool: over 100)
+    CHECK(r.fake->liveBuffers() < 150u);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 

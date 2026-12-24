@@ -604,16 +604,25 @@ TEST(a_level_past_the_textures_is_answered_at_once_as_its_last) {
             TextureLevel level{};
         };
         auto a = std::make_shared<Answer>();
-        std::thread([x, a] {
+        std::thread asker([x, a] {
             const TextureLevel L = x->level(~0u);
             std::lock_guard<std::mutex> g(a->m);
             a->level = L;
             a->done = true;
             a->cv.notify_all();
-        }).detach();
-        std::unique_lock<std::mutex> g(a->m);
-        CHECK(a->cv.wait_for(g, std::chrono::seconds(5), [&] { return a->done; }));
-        if (!a->done) continue;
+        });
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> g(a->m);
+            done = a->cv.wait_for(g, std::chrono::seconds(5), [&] { return a->done; });
+        }
+        CHECK(done);
+        if (!done) {   // (it hangs, the failure this test is for: left to itself)
+            asker.detach();
+            continue;
+        }
+        // waited for to its end: its copy of the texture outlived the GPU of this test otherwise (seen on a busy PC)
+        asker.join();
         const TextureLevel last = x->level(2);
         CHECK_EQ(last.width, 16u);
         CHECK_EQ(a->level.offset, last.offset);
