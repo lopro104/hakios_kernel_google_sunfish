@@ -58,6 +58,8 @@ SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values
 /* the system's sleep (osfmk/arm64/psci_smp.c): what it was like; whether it is allowed (iokit/Kernel/IOPMrootDomain.cpp) */
 extern int hakios_sleep_say(char *out, size_t size);
 extern uint32_t hakios_sleep_wake_after, hakios_sleep_save, gSleepDisabledFlag;
+extern bool (*hakios_stay_awake)(void);
+bool (*hakios_stay_awake)(void);        /* a driver's reason for no sleep now (the hotspot): asked by IOPMrootDomain with every request for one */
 
 static int
 sysctl_sleep SYSCTL_HANDLER_ARGS
