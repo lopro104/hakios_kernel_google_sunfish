@@ -1514,6 +1514,15 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_change_time, ts_of(st.ctime));
 	VATTR_RETURN(vap, va_fileid, node->n_id);
 	VATTR_RETURN(vap, va_linkid, node->n_id);
+	if (node->n_type == VREG && (st.internal_flags & APFS_INODE_WAS_CLONED) == 0) {
+		/*
+		 * No file shares blocks here: clonefile() gives the copy its own. So each is a clone group of its own, with no
+		 * other full clone, and all its blocks are freed with it.
+		 */
+		VATTR_RETURN(vap, va_clone_id, node->n_id);
+		VATTR_RETURN(vap, va_clone_refcnt, 0);
+		VATTR_RETURN(vap, va_private_size, alloc);
+	}
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
@@ -2143,6 +2152,21 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 #define RW_APFSIOC_PURGEABLE_FROM       _IOC(IOC_INOUT, 'J', 111, 48)
+/*
+ * APFSIOC_CLONEGROUP_ITERATE: the groups of files that share blocks, from a clone's and a file's number on, into the
+ * caller's buffer; the length that was filled comes back, and 0 says there are no more. It is what a volume with
+ * VOL_CAP_FMT_CLONE_MAPPING owes spaceattributiond. That one leaves at once without the capability and never takes the
+ * request it was started for, so launchd started it again every 10 seconds, for good. Here no file shares blocks
+ * (rw_clone_node): the list is empty.
+ */
+struct rw_clonegroup_iterate {
+	uint32_t version, flags;
+	uint64_t clone_id, file_id;
+	uint64_t from, to;
+	uint32_t unused, length;
+	uint64_t buffer;
+};
+#define RW_APFSIOC_CLONEGROUP_ITERATE   _IOWR('J', 116, struct rw_clonegroup_iterate)
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
@@ -2163,6 +2187,9 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		return 0;
 	case RW_APFSIOC_PURGEABLE_FROM:
 		return ENOTSUP;
+	case RW_APFSIOC_CLONEGROUP_ITERATE:
+		((struct rw_clonegroup_iterate *)(void *)ap->a_data)->length = 0;
+		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
 		return 0;
@@ -2860,7 +2887,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
 		    (rm->rm_v.case_fold ? 0 : VOL_CAP_FMT_CASE_SENSITIVE) | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS |
 		    VOL_CAP_FMT_2TB_FILESIZE | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | VOL_CAP_FMT_CLONE_MAPPING;
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_EXTENDED_SECURITY |
 		    VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE;
@@ -2869,7 +2896,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_NO_ROOT_TIMES | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
 		    VOL_CAP_FMT_CASE_SENSITIVE | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_2TB_FILESIZE |
 		    VOL_CAP_FMT_OPENDENYMODES | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | VOL_CAP_FMT_CLONE_MAPPING;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_NFSEXPORT | VOL_CAP_INT_READDIRATTR |
 		    VOL_CAP_INT_EXCHANGEDATA | VOL_CAP_INT_COPYFILE | VOL_CAP_INT_ALLOCATE | VOL_CAP_INT_VOL_RENAME |
