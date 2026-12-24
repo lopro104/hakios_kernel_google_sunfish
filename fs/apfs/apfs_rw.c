@@ -1535,6 +1535,44 @@ ns_of(struct timespec ts)
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/*
+ * UF_COMPRESSED set on a file: Apple's libraries pack a file's contents into its attributes, leave the file itself
+ * empty and set the flag last. This volume keeps files as they are, so the contents are put back into the file, in one
+ * transaction. 0 also for a file that has nothing packed; an error leaves the file as it was.
+ */
+static int
+rw_unpack(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	uint64_t size = 0;
+	bool undone = true;
+	int error;
+
+	rw_lock(rm);
+	error = node->n_gone ? ENOENT : apfs_fs_packed_size(&rm->rm_v, node->n_id, &size);
+	if (error == 0 && ubc_getsize(vp) != 0) {
+		error = ENOATTR;                /* (written since, not on the disk yet: it has contents of its own) */
+	}
+	if (error == 0 && size > UINT32_MAX) {
+		error = EINVAL;
+	}
+	/* (rw_may_change may let go of the lock: looked at again) */
+	if (error == 0 && (error = rw_may_change(rm, size / 4096 + 1)) == 0 &&
+	    (error = node->n_gone ? ENOENT : apfs_fs_packed_size(&rm->rm_v, node->n_id, &size)) == 0) {
+		rw_begin(rm);
+		error = apfs_fs_unpack(&rm->rm_v, node->n_id, &undone);
+		/* (put back as it was: blocks were allotted and freed, but the volume is whole) */
+		(void)rw_changed(rm, undone ? 0 : error, "unpacking a file");
+		map_drop(rm, node);
+	}
+	rw_unlock(rm);
+	if (error == 0) {
+		(void)ubc_setsize(vp, (off_t)size);
+	}
+	return error == ENOATTR ? 0 : error;
+}
+
 static int
 apfs_rw_setattr(struct vnop_setattr_args *ap)
 {
@@ -1593,6 +1631,9 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
 		/* (UF_COMPRESSED is not kept: a file here is never compressed, and the flag would make it read as empty) */
+		if ((vap->va_flags & UF_COMPRESSED) && node->n_type == VREG && (error = rw_unpack(vp)) != 0) {
+			return error;
+		}
 		a.bsd_flags = vap->va_flags & ~(uint32_t)UF_COMPRESSED;
 		mask |= APFS_SET_FLAGS;
 		VATTR_SET_SUPPORTED(vap, va_flags);
@@ -2289,6 +2330,12 @@ apfs_rw_pathconf(struct vnop_pathconf_args *ap)
 
 /* ---- extended attributes ---- */
 
+static bool
+is_rsrc(const char *name)
+{
+	return strcmp(name, APFS_RSRC_FORK_XATTR_NAME) == 0;
+}
+
 static int
 apfs_rw_getxattr(struct vnop_getxattr_args *ap)
 {
@@ -2308,6 +2355,30 @@ apfs_rw_getxattr(struct vnop_getxattr_args *ap)
 		if (error == 0) {
 			*ap->a_size = len;
 		}
+		return error;
+	}
+	if (is_rsrc(ap->a_name)) {
+		/* the resource fork alone is read in parts: from the caller's position, as much as there is room for */
+		off_t pos = uio_offset(ap->a_uio);
+
+		if (pos < 0) {
+			return EINVAL;
+		}
+		room = (uint32_t)MIN(MIN((uint64_t)uio_resid(ap->a_uio), APFS_RW_MAX_XATTR),
+		    (uint64_t)pos < len ? len - (uint64_t)pos : 0);
+		if (room == 0) {
+			return 0;
+		}
+		if ((copy = kalloc_data(room, Z_WAITOK)) == NULL) {
+			return ENOMEM;
+		}
+		rw_lock_shared(rm);
+		error = apfs_fs_read_rsrc(&rm->rm_v, node->n_id, copy, room, (uint32_t)pos, &len);
+		rw_unlock_shared(rm);
+		if (error == 0 && len != 0) {
+			error = uiomove(copy, (int)len, ap->a_uio);
+		}
+		kfree_data(copy, room);
 		return error;
 	}
 	if ((size_t)uio_resid(ap->a_uio) < len) {
@@ -2337,8 +2408,12 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 	struct apfs_rwmount *rm = node->n_mount;
 	size_t size = (size_t)uio_resid(ap->a_uio);
 	void *data = NULL;
+	off_t pos = uio_offset(ap->a_uio);
 	int error, xflags = 0;
 
+	if (is_rsrc(ap->a_name) && size != 0 && (pos < 0 || (uint64_t)pos + size > UINT32_MAX)) {
+		return EINVAL;
+	}
 	if (size > APFS_RW_MAX_XATTR || strlen(ap->a_name) > XATTR_MAXNAMELEN) {
 		return E2BIG;
 	}
@@ -2363,8 +2438,10 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 	rw_lock(rm);
 	if ((error = rw_may_change(rm, size / 4096 + 1)) == 0) {
 		rw_begin(rm);
-		error = rw_changed(rm, apfs_fs_setxattr(&rm->rm_v, node->n_id, ap->a_name, data, (uint32_t)size, xflags),
-		    "setting an attribute");
+		/* (the resource fork is written in parts, each at its position, the rest of it kept) */
+		error = rw_changed(rm, is_rsrc(ap->a_name) && size != 0 ?
+		    apfs_fs_write_rsrc(&rm->rm_v, node->n_id, data, (uint32_t)size, (uint32_t)pos, xflags) :
+		    apfs_fs_setxattr(&rm->rm_v, node->n_id, ap->a_name, data, (uint32_t)size, xflags), "setting an attribute");
 	}
 	rw_unlock(rm);
 	if (data != NULL) {

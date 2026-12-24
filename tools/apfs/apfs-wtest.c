@@ -22,6 +22,7 @@
  *
  * Built by tools/apfs/build-wtest.sh from the kernel's own files.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -1416,9 +1417,308 @@ cmd_purge(const char *path)
 	return 0;
 }
 
+/* ---- file-system compression ---- */
+
+static uint8_t *
+slurp(const char *dir, const char *base, const char *ext, size_t *len)
+{
+	char p[1024];
+	uint8_t *b;
+	FILE *f;
+
+	snprintf(p, sizeof(p), "%s/%s.%s", dir, base, ext);
+	*len = 0;
+	if ((f = fopen(p, "rb")) == NULL) {
+		return NULL;
+	}
+	fseek(f, 0, SEEK_END);
+	*len = (size_t)ftell(f);
+	rewind(f);
+	b = malloc(*len + 1);
+	if (fread(b, 1, *len, f) != *len) {
+		*len = 0;
+	}
+	fclose(f);
+	return b;
+}
+
+/* A file packed the way Apple's library does it: the pieces, then the table before them, then the attribute */
+static int
+pk_make(struct apfs_wvol *v, const char *name, const uint8_t *cmpf, size_t nc, const uint8_t *head, size_t nh,
+    const uint8_t *body, size_t nb, uint64_t *id)
+{
+	struct apfs_fs_attr a = { .mtime = 1600000000ull * 1000000000ull };
+	int err = apfs_fs_create(v, APFS_ROOT_DIR_INO_NUM, name, 0644, id);
+
+	for (size_t at = 0; err == 0 && at < nb; at += 1u << 20) {
+		err = apfs_fs_write_rsrc(v, *id, body + at, (uint32_t)(nb - at < 1u << 20 ? nb - at : 1u << 20),
+		    (uint32_t)(nh + at), 0);
+	}
+	if (err == 0 && nh != 0) {
+		err = apfs_fs_write_rsrc(v, *id, head, (uint32_t)nh, 0, 0);
+	}
+	if (err == 0) {
+		err = apfs_fs_setxattr(v, *id, "com.apple.decmpfs", cmpf, (uint32_t)nc, 0);
+	}
+	return err != 0 ? err : apfs_fs_setattr(v, *id, APFS_SET_MTIME, &a);
+}
+
+/* 0: the file is unpacked and right; 1: packed as before, its own data empty; -1: neither */
+static int
+pk_state(struct apfs_wvol *v, uint64_t id, const uint8_t *plain, size_t n, bool rsrc)
+{
+	struct apfs_fs_inode st;
+	uint32_t l1 = 0, l2 = 0;
+	uint64_t got = 0;
+	uint8_t *b;
+	int e1 = apfs_fs_getxattr(v, id, "com.apple.decmpfs", NULL, 0, &l1);
+	int e2 = apfs_fs_getxattr(v, id, "com.apple.ResourceFork", NULL, 0, &l2), r = -1;
+
+	if (apfs_fs_stat(v, id, &st) != 0 || st.mtime != 1600000000ull * 1000000000ull) {
+		return -1;
+	}
+	if (e1 == 0) {
+		return st.size == 0 && (e2 == 0) == rsrc ? 1 : -1;
+	}
+	b = malloc(n + 1);
+	if (e2 != 0 && st.size == n && apfs_fs_read(v, id, 0, b, n, &got) == 0 && got == n &&
+	    (plain == NULL || memcmp(b, plain, n) == 0)) {
+		r = 0;
+	}
+	free(b);
+	return r;
+}
+
+#define PK_MAX 256
+static struct apfs_w pk_w;
+static struct apfs_wvol pk_v;
+
+static int
+pk_open(const char *image)
+{
+	int err;
+
+	if (open_w(image, &pk_w) != 0) {
+		return 1;
+	}
+	if ((err = apfs_wvol_open(&pk_w, 0, &pk_v)) != 0) {
+		fprintf(stderr, "packed: open: %d\n", err);
+		return 1;
+	}
+	pk_v.now = 1764400000ull * 1000000000ull;
+	return 0;
+}
+
+static int
+pk_commit(bool close_it)
+{
+	int err;
+
+	if ((err = apfs_wvol_flush(&pk_v)) != 0 || (err = apfs_w_commit(&pk_w)) != 0) {
+		fprintf(stderr, "packed: commit: %d (%s)\n", err, pk_w.why ? pk_w.why : "");
+		return 1;
+	}
+	if (close_it) {
+		apfs_wvol_close(&pk_v);
+		apfs_w_close(&pk_w);
+		close(fd_dev);
+	}
+	return 0;
+}
+
+/*
+ * packed IMAGE DIR [N]: DIR has NAME.cmpf (the attribute), .head and .body (the resource fork's table and pieces) and
+ * .plain, one set per file. Each is packed, unpacked and compared, also after the volume is opened again; then N files
+ * with damage, which must come out right or stay as they were; one of 40 MB; parts of a fork against a model.
+ */
+static int
+cmd_packed(const char *image, const char *dir, int n)
+{
+	static struct { char base[128]; uint8_t *c, *h, *b, *p; size_t nc, nh, nb, np; uint64_t id; } f[PK_MAX];
+	int count = 0, bad = 0, right = 0, kept = 0, err;
+	DIR *d = opendir(dir);
+	struct dirent *de;
+	bool undone;
+	uint64_t id;
+
+	while (d != NULL && (de = readdir(d)) != NULL && count < PK_MAX) {
+		char *dot = strrchr(de->d_name, '.');
+
+		if (dot != NULL && strcmp(dot, ".cmpf") == 0) {
+			snprintf(f[count].base, sizeof(f[count].base), "%.*s", (int)(dot - de->d_name), de->d_name);
+			f[count].c = slurp(dir, f[count].base, "cmpf", &f[count].nc);
+			f[count].h = slurp(dir, f[count].base, "head", &f[count].nh);
+			f[count].b = slurp(dir, f[count].base, "body", &f[count].nb);
+			f[count].p = slurp(dir, f[count].base, "plain", &f[count].np);
+			count++;
+		}
+	}
+	if (d != NULL) {
+		closedir(d);
+	}
+	if (count == 0 || pk_open(image) != 0) {
+		fprintf(stderr, "packed: nothing in %s\n", dir);
+		return 1;
+	}
+	for (int k = 0; k < count; k++) {
+		uint64_t size = 0;
+
+		err = pk_make(&pk_v, f[k].base, f[k].c, f[k].nc, f[k].h, f[k].nh, f[k].b, f[k].nb, &f[k].id);
+		if (err != 0 || pk_state(&pk_v, f[k].id, f[k].p, f[k].np, f[k].nh != 0) != 1 ||
+		    apfs_fs_packed_size(&pk_v, f[k].id, &size) != 0 || size != f[k].np) {
+			printf("  %s: not packed (%d)\n", f[k].base, err);
+			bad++;
+		} else if ((err = apfs_fs_unpack(&pk_v, f[k].id, &undone)) != 0 || !undone ||
+		    pk_state(&pk_v, f[k].id, f[k].p, f[k].np, false) != 0) {
+			printf("  %s: not unpacked right (%d)\n", f[k].base, err);
+			bad++;
+		} else if (apfs_fs_unpack(&pk_v, f[k].id, &undone) != ENODATA || !undone) {
+			printf("  %s: unpacked twice\n", f[k].base);
+			bad++;
+		}
+	}
+	if (pk_commit(true) != 0 || pk_open(image) != 0) {
+		return 1;
+	}
+	for (int k = 0; k < count; k++) {
+		if (pk_state(&pk_v, f[k].id, f[k].p, f[k].np, false) != 0) {
+			printf("  %s: not right after the volume was opened again\n", f[k].base);
+			bad++;
+		}
+	}
+	printf("packed: %d files as Apple's library packs them, %d bad\n", count, bad);
+
+	rng = 4711;
+	for (int t = 0; t < n; t++) {
+		int k = (int)(rnd() % (uint32_t)count), what = (int)(rnd() % 4), s;
+		uint8_t *c = malloc(f[k].nc + 1), *h = malloc(f[k].nh + 1), *b = malloc(f[k].nb + 1);
+		size_t nb = f[k].nb, nc = f[k].nc;
+		uint64_t size = 0;
+		char name[32];
+
+		memcpy(c, f[k].c, nc);
+		if (f[k].nh) {
+			memcpy(h, f[k].h, f[k].nh);
+			memcpy(b, f[k].b, nb);
+		}
+		for (int q = 1 + (int)(rnd() % 4); q > 0; q--) {
+			if (what == 0 && f[k].nh) {
+				h[rnd() % f[k].nh] = (uint8_t)rnd();
+			} else if (what == 1 && nb) {
+				b[rnd() % (nb < 600 ? nb : 600)] ^= (uint8_t)(1 + rnd() % 255);
+			} else if (what == 2 && nb) {
+				nb = rnd() % nb;
+			} else {
+				c[4 + rnd() % (nc - 4)] = (uint8_t)rnd();      /* (the type and length too) */
+			}
+		}
+		snprintf(name, sizeof(name), "damaged-%d", t);
+		if ((err = pk_make(&pk_v, name, c, nc, h, f[k].nh, b, nb, &id)) != 0) {
+			printf("  damaged %d: not made (%d)\n", t, err);
+			bad++;
+		} else {
+			(void)apfs_fs_packed_size(&pk_v, id, &size);
+			err = apfs_fs_unpack(&pk_v, id, &undone);
+			s = pk_state(&pk_v, id, NULL, (size_t)size, f[k].nh != 0);
+			if (!undone || (err != 0 && err != EINVAL) || s != (err == 0 ? 0 : 1)) {
+				printf("  damaged %d (%s): %d, state %d, undone %d\n", t, f[k].base, err, s, undone);
+				bad++;
+			}
+			right += err == 0;
+			kept += err != 0;
+			if ((err = apfs_fs_unlink(&pk_v, APFS_ROOT_DIR_INO_NUM, name)) != 0) {
+				printf("  damaged %d: not removed (%d)\n", t, err);
+				bad++;
+			}
+		}
+		free(c);
+		free(h);
+		free(b);
+		if (t % 50 == 49 && pk_commit(false) != 0) {
+			return 1;
+		}
+	}
+	printf("packed: %d damaged files: %d unpacked, %d refused and kept, %d bad so far\n", n, right, kept, bad);
+
+	{       /* 40 MB of stored pieces */
+		uint32_t len = 40u * 1024 * 1024 + 12345, cnt = (len + 65535) / 65536, nh = (cnt + 1) * 4;
+		uint8_t c[16] = { 'f', 'p', 'm', 'c', 10 }, *p = malloc(len), *h = malloc(nh), *b = malloc(len + cnt);
+
+		for (uint32_t i = 0; i < len; i++) {
+			p[i] = (uint8_t)(i * 2654435761u >> 13);
+		}
+		for (uint32_t i = 0; i <= cnt; i++) {
+			uint32_t from = nh + (i == cnt ? len + cnt : i * 65537);
+
+			memcpy(h + 4 * i, &from, 4);
+			if (i < cnt) {
+				b[i * 65537] = 0xcc;
+				memcpy(b + i * 65537 + 1, p + i * 65536, i + 1 == cnt ? len - i * 65536 : 65536);
+			}
+		}
+		memcpy(c + 8, &len, 4);
+		if ((err = pk_make(&pk_v, "big", c, 16, h, nh, b, len + cnt, &id)) != 0 ||
+		    (err = apfs_fs_unpack(&pk_v, id, &undone)) != 0 || pk_state(&pk_v, id, p, len, false) != 0) {
+			printf("  40 MB: %d\n", err);
+			bad++;
+		}
+		free(p);
+		free(h);
+		free(b);
+	}
+	if (pk_commit(false) != 0) {
+		return 1;
+	}
+
+	/* a fork in parts, against a model */
+	for (int t = 0; t < 40; t++) {
+		uint8_t *m = calloc(1, 1u << 20), *q = malloc(1u << 20), *g = malloc(1u << 20);
+		uint32_t size = 0, got, span = t % 2 ? 6000 : 300000;
+		char name[32];
+
+		snprintf(name, sizeof(name), "fork-%d", t);
+		err = apfs_fs_create(&pk_v, APFS_ROOT_DIR_INO_NUM, name, 0644, &id);
+		for (int o = 0; o < 40 && err == 0; o++) {
+			uint32_t pos = rnd() % span, len = 1 + rnd() % (o % 3 ? 5000 : span);
+
+			for (uint32_t i = 0; i < len; i++) {
+				q[i] = (uint8_t)rnd();
+			}
+			memcpy(m + pos, q, len);
+			size = pos + len > size ? pos + len : size;
+			err = apfs_fs_write_rsrc(&pk_v, id, q, len, pos, 0);
+			pos = rnd() % (size + 100);
+			len = rnd() % (2 * span);
+			if (err == 0 && (err = apfs_fs_read_rsrc(&pk_v, id, g, len, pos, &got)) == 0 &&
+			    (got != (pos >= size ? 0 : len < size - pos ? len : size - pos) || memcmp(g, m + pos, got) != 0)) {
+				err = -1;
+			}
+			if (err == 0 && ((err = apfs_fs_getxattr(&pk_v, id, "com.apple.ResourceFork", g, 1u << 20, &got)) == 0) &&
+			    (got != size || memcmp(g, m, size) != 0)) {
+				err = -2;
+			}
+		}
+		if (err != 0) {
+			printf("  fork %d: %d\n", t, err);
+			bad++;
+		}
+		free(m);
+		free(q);
+		free(g);
+	}
+	if (pk_commit(true) != 0) {
+		return 1;
+	}
+	printf("packed: %d bad\n", bad);
+	return bad != 0;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc >= 4 && strcmp(argv[1], "packed") == 0) {
+		return cmd_packed(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 500);
+	}
 	if (argc >= 3 && strcmp(argv[1], "purge") == 0) {
 		return cmd_purge(argv[2]);
 	}

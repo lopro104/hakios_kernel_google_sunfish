@@ -3219,7 +3219,7 @@ apfs_inflate_counted(struct apfs_nx *nx, const uint8_t *src, size_t src_len, uin
  * a piece that starts with 'Z' is a stream of it, one whose first byte has its low four bits
  * set is stored after that byte.
  */
-static int
+int
 apfs_decode_piece(uint32_t type, struct libdeflate_decompressor *d, const uint8_t *src,
     size_t src_len, uint8_t *dst, size_t dst_len, size_t *out, bool *fell_back)
 {

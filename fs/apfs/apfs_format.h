@@ -892,6 +892,8 @@ struct apfs_decmpfs_disk_header {
 
 #define APFS_DECMPFS_TYPE_ZLIB_ATTR  3   /* zlib, bytes in the attribute */
 #define APFS_DECMPFS_TYPE_ZLIB_RSRC  4   /* zlib, bytes in the resource fork */
+#define APFS_DECMPFS_TYPE_LZVN_ATTR  7   /* LZVN, bytes in the attribute */
+#define APFS_DECMPFS_TYPE_LZVN_RSRC  8   /* LZVN, bytes in the resource fork */
 #define APFS_DECMPFS_TYPE_RAW_ATTR   9   /* uncompressed, bytes in the attribute */
 #define APFS_DECMPFS_TYPE_RAW_RSRC   10  /* uncompressed, bytes in the resource fork */
 #define APFS_DECMPFS_TYPE_LZFSE_ATTR 11

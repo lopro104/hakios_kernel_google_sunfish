@@ -461,6 +461,12 @@ struct apfs_cfile {
 
 /* 0, or an errno; a failed open has given back whatever it made, and leaves nothing to close (closing is harmless) */
 int apfs_nx_open(struct apfs_nx *nx, const struct apfs_dev *dev);
+
+/* One piece of a compressed file: zlib or LZBITMAP (types 3, 4, 13, 14); by any method, exactly WANT bytes or EINVAL */
+struct libdeflate_decompressor;
+int apfs_decode_piece(uint32_t type, struct libdeflate_decompressor *d, const uint8_t *src, size_t src_len, uint8_t *dst,
+    size_t dst_len, size_t *out, bool *fell_back);
+int apfs_decmpfs_piece(uint32_t type, const uint8_t *src, size_t len, uint8_t *dst, size_t want);  /* (apfs_lzfse.c) */
 void apfs_nx_close(struct apfs_nx *nx);
 /* The hash APFS keeps with a name in its directory record (22 bits); false: the name cannot be hashed */
 bool apfs_name_hash(const char *name, size_t name_len, bool fold, uint32_t *hash);

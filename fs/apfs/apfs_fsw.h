@@ -174,6 +174,21 @@ int apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst);
 #define APFS_XATTR_REPLACE 2
 /* (values up to 3804 bytes are kept in the record, longer ones in a data stream of their own) */
 int apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void *val, uint32_t len, int xflags);
+/*
+ * The resource fork is the one attribute written and read in parts: LEN bytes at POS, the rest of it kept (it grows as
+ * needed, zeroes in a gap), and LEN bytes at most from POS into BUF, *GOT how many there were.
+ */
+int apfs_fs_write_rsrc(struct apfs_wvol *v, uint64_t id, const void *val, uint32_t len, uint32_t pos, int xflags);
+int apfs_fs_read_rsrc(struct apfs_wvol *v, uint64_t id, void *buf, uint32_t len, uint32_t pos, uint32_t *got);
+
+/*
+ * File-system compression: a file whose contents are packed into com.apple.decmpfs (and its resource fork), its own
+ * data empty. _packed_size: how long it is unpacked; ENOATTR if it is no such file. _unpack: the contents put where a
+ * file's contents belong and the attributes removed. On an error the file is as it was and *UNDONE says so (EINVAL:
+ * packed contents that do not hold together); *UNDONE false: the volume may be half changed.
+ */
+int apfs_fs_packed_size(struct apfs_wvol *v, uint64_t id, uint64_t *size);
+int apfs_fs_unpack(struct apfs_wvol *v, uint64_t id, bool *undone);
 int apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name);
 /* NAME's value into BUF (room ROOM; BUF NULL: only its length); *LEN its length; ENOATTR, ERANGE */
 int apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, uint32_t room, uint32_t *len);

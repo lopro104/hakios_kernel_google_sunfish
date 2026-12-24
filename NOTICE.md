@@ -18,6 +18,8 @@
 
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)
 - `fs/apfs/libzbitmap/`, `apfs_zbitmap.c`: libzbitmap, GPL-2.0+ OR MIT, taken under MIT (Corellium LLC)
+- `fs/apfs/lzfse/`, `apfs_lzfse.c`: the LZFSE and LZVN decoders of https://github.com/lzfse/lzfse, BSD 3-clause (Apple Inc.;
+  `fs/apfs/lzfse/LICENSE`), their #includes changed
 
 ## Linux
 

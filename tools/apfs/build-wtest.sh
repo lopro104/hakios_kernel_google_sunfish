@@ -12,7 +12,8 @@ done
 mkdir -p "$(dirname "$OUT")"
 OBJ=$(mktemp -d)
 trap 'rm -rf "$OBJ"' EXIT
-cc -std=c11 -O2 -w -I"$HERE/host-shim" -c -o "$OBJ/apfs_deflate.o" "$SRC/apfs_deflate.c"
-cc -std=c11 -D_DEFAULT_SOURCE -O2 -g -Wall -Wextra -Wno-unused-parameter -I"$SRC" -I"$HERE" ${TOOL_CFLAGS:-} -o "$OUT" \
-	"$HERE/apfs-wtest.c" "$SRC/apfs_node.c" "$SRC/apfs_w.c" "$SRC/apfs_bt.c" "$SRC/apfs_fsw.c" "$SRC/apfs_lib.c" "$SRC/apfs_zbitmap.c" "$OBJ/apfs_deflate.o" -lz -lcrypto -pthread
+${CC:-cc} -std=c11 -O2 -w -I"$HERE/host-shim" -c -o "$OBJ/apfs_deflate.o" "$SRC/apfs_deflate.c"
+${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -O2 -g -w ${TOOL_CFLAGS:-} -I"$SRC" -c -o "$OBJ/apfs_lzfse.o" "$SRC/apfs_lzfse.c"
+${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -O2 -g -Wall -Wextra -Wno-unused-parameter -I"$SRC" -I"$HERE" ${TOOL_CFLAGS:-} -o "$OUT" \
+	"$HERE/apfs-wtest.c" "$SRC/apfs_node.c" "$SRC/apfs_w.c" "$SRC/apfs_bt.c" "$SRC/apfs_fsw.c" "$SRC/apfs_lib.c" "$SRC/apfs_zbitmap.c" "$OBJ/apfs_lzfse.o" "$OBJ/apfs_deflate.o" -lz -lcrypto -pthread
 echo "build-wtest.sh: $OUT (from $SRC)"

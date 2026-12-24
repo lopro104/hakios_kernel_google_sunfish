@@ -1155,13 +1155,22 @@ stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep)
 	return err;
 }
 
+/* Bytes go through a buffer of our own (a caller's may lie anywhere): one block, or for many of them this much */
+#define STREAM_BOUNCE 65536
+
+static uint32_t
+bounce_size(uint32_t bs, uint64_t len)
+{
+	return len >= 4 * (uint64_t)bs && bs < STREAM_BOUNCE ? STREAM_BOUNCE : bs;
+}
+
 /* Bytes of the stream at OFF read from the device (holes and past the end read as zeroes) */
 static int
 stream_read(struct apfs_wvol *v, uint64_t stream, uint64_t off, uint8_t *buf, uint64_t len)
 {
 	struct apfs_w *w = v->w;
-	uint32_t bs = w->bs;
-	uint8_t *blk = apfs_alloc(bs);
+	uint32_t bs = w->bs, room = bounce_size(bs, len);
+	uint8_t *blk = apfs_alloc(room);
 	int err = 0;
 
 	if (blk == NULL) {
@@ -1175,9 +1184,13 @@ stream_read(struct apfs_wvol *v, uint64_t stream, uint64_t off, uint8_t *buf, ui
 			memset(buf, 0, take);
 			err = 0;
 		} else if (err == 0) {
-			uint64_t pb = e.phys + (off - e.logical) / bs;
+			uint64_t pb = e.phys + (off - e.logical) / bs, run = bs;
 
-			if ((err = w->dev.read(w->dev.ctx, pb * bs, blk, bs)) == 0) {
+			if (in == 0 && len >= bs) {     /* as many whole blocks as lie together */
+				run = MIN(MIN(len - len % bs, room), e.logical + e.length - off);
+				take = run;
+			}
+			if ((err = w->dev.read(w->dev.ctx, pb * bs, blk, run)) == 0) {
 				memcpy(buf, blk + in, take);
 			}
 		}
@@ -1185,7 +1198,7 @@ stream_read(struct apfs_wvol *v, uint64_t stream, uint64_t off, uint8_t *buf, ui
 		buf += take;
 		len -= take;
 	}
-	apfs_free(blk, bs);
+	apfs_free(blk, room);
 	return err;
 }
 
@@ -1194,8 +1207,8 @@ static int
 stream_put_bytes(struct apfs_wvol *v, uint64_t stream, uint64_t off, const uint8_t *buf, uint64_t len)
 {
 	struct apfs_w *w = v->w;
-	uint32_t bs = w->bs;
-	uint8_t *blk = apfs_alloc(bs);
+	uint32_t bs = w->bs, room = bounce_size(bs, len);
+	uint8_t *blk = apfs_alloc(room);
 	int err = 0;
 
 	if (blk == NULL) {
@@ -1211,7 +1224,9 @@ stream_put_bytes(struct apfs_wvol *v, uint64_t stream, uint64_t off, const uint8
 		}
 		pb = e.phys + (off - e.logical) / bs;
 		if (take == bs) {
-			err = w->dev.write(w->dev.ctx, pb * bs, buf, bs);
+			take = MIN(MIN(len - len % bs, room), e.logical + e.length - off);
+			memcpy(blk, buf, take);
+			err = w->dev.write(w->dev.ctx, pb * bs, blk, take);
 		} else if ((err = w->dev.read(w->dev.ctx, pb * bs, blk, bs)) == 0) {
 			memcpy(blk + in, buf, take);
 			err = w->dev.write(w->dev.ctx, pb * bs, blk, bs);
@@ -1220,7 +1235,7 @@ stream_put_bytes(struct apfs_wvol *v, uint64_t stream, uint64_t off, const uint8
 		buf += take;
 		len -= take;
 	}
-	apfs_free(blk, bs);
+	apfs_free(blk, room);
 	return err;
 }
 
@@ -1679,6 +1694,143 @@ apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void 
 	return op_end(v, err);
 }
 
+#define RSRC_GAP_MAX (16u << 20)        /* (zeroes written before a part that starts past the end) */
+
+/* LEN bytes at POS of the resource fork of ID */
+static int
+rsrc_put(struct apfs_wvol *v, uint64_t id, const uint8_t *data, uint32_t len, uint32_t pos)
+{
+	uint8_t key[XATTR_KEY_MAX], *val = NULL;
+	uint32_t klen = xattr_key(id, APFS_RSRC_FORK_XATTR_NAME, key), bs = v->w->bs;
+	uint64_t end = (uint64_t)pos + len, have = 0;
+	struct xrec *x = apfs_alloc(sizeof(*x));
+	struct stream s = { 0, NULL, NULL, false };
+	bool is_stream = false;
+	int err;
+
+	if (x == NULL || (val = apfs_alloc(XATTR_VAL_MAX)) == NULL) {
+		err = ENOMEM;
+		goto out;
+	}
+	if ((err = xrec_get(v, key, klen, x)) == 0) {
+		is_stream = (x->flags & APFS_XATTR_DATA_STREAM) != 0;
+		have = is_stream ? x->xs.dstream.size : x->len;
+	} else if (err != ENOENT) {
+		goto out;
+	}
+	err = 0;
+	if (end > UINT32_MAX || (pos > have && pos - have > RSRC_GAP_MAX)) {
+		err = EINVAL;
+		goto out;
+	}
+	if (!is_stream && MAX(end, have) <= APFS_XATTR_MAX_EMBEDDED_SIZE) {
+		/* (x->data past x->len is zeroes: x is fresh) */
+		memcpy(x->data + pos, data, len);
+		err = xattr_set(v, id, APFS_RSRC_FORK_XATTR_NAME, x->data, (uint32_t)MAX(end, have), 0);
+		goto out;
+	}
+	if (!is_stream) {
+		/* it outgrows its record: a stream, what the record held first */
+		memset(&x->xs, 0, sizeof(x->xs));
+		x->xs.xattr_obj_id = VSB(v)->apfs_next_obj_id++;
+	}
+	s.id = x->xs.xattr_obj_id;
+	s.ds = &x->xs.dstream;
+	if (MAX(end, have) > s.ds->alloced_size) {
+		err = stream_append(v, &s, (MAX(end, have) + bs - 1) / bs - s.ds->alloced_size / bs);
+	}
+	if (err == 0 && !is_stream && have != 0) {
+		err = stream_put_bytes(v, s.id, 0, x->data, have);
+	}
+	if (err == 0 && pos > have) {
+		uint8_t *z = apfs_alloc(STREAM_BOUNCE);
+
+		if (z == NULL) {
+			err = ENOMEM;
+		}
+		for (uint64_t at = have; err == 0 && at < pos; at += STREAM_BOUNCE) {
+			err = stream_put_bytes(v, s.id, at, z, MIN((uint64_t)STREAM_BOUNCE, pos - at));
+		}
+		if (z != NULL) {
+			apfs_free(z, STREAM_BOUNCE);
+		}
+	}
+	if (err == 0 && (err = stream_put_bytes(v, s.id, pos, data, len)) == 0) {
+		uint16_t f = APFS_XATTR_DATA_STREAM, l = (uint16_t)sizeof(x->xs);
+
+		s.ds->size = MAX(end, have);
+		s.ds->total_bytes_written += len;
+		memcpy(val, &f, 2);
+		memcpy(val + 2, &l, 2);
+		memcpy(val + 4, &x->xs, sizeof(x->xs));
+		err = apfs_bt_put(&v->fs, key, klen, val, 4 + (uint32_t)sizeof(x->xs));
+	}
+out:
+	if (val != NULL) {
+		apfs_free(val, XATTR_VAL_MAX);
+	}
+	if (x != NULL) {
+		apfs_free(x, sizeof(*x));
+	}
+	return err;
+}
+
+int
+apfs_fs_write_rsrc(struct apfs_wvol *v, uint64_t id, const void *val, uint32_t len, uint32_t pos, int xflags)
+{
+	uint32_t have;
+	struct ino i;
+	int err = apfs_fs_getxattr(v, id, APFS_RSRC_FORK_XATTR_NAME, NULL, 0, &have);
+
+	if (err != 0 && err != ENOATTR_APFS) {
+		return err;
+	}
+	if ((xflags & APFS_XATTR_CREATE) && err == 0) {
+		return EEXIST;
+	}
+	if ((xflags & APFS_XATTR_REPLACE) && err != 0) {
+		return ENOATTR_APFS;
+	}
+	op_begin(v);
+	if ((err = rsrc_put(v, id, val, len, pos)) == 0 && (err = ino_load(v, id, &i)) == 0) {
+		touch(v, &i, false);
+		if ((err = xattr_flags_sync(v, &i)) == 0) {
+			err = ino_store(v, &i);
+		}
+		ino_free(v, &i);
+	}
+	return op_end(v, err);
+}
+
+int
+apfs_fs_read_rsrc(struct apfs_wvol *v, uint64_t id, void *buf, uint32_t len, uint32_t pos, uint32_t *got)
+{
+	uint8_t key[XATTR_KEY_MAX];
+	uint32_t klen = xattr_key(id, APFS_RSRC_FORK_XATTR_NAME, key);
+	struct xrec *x = apfs_alloc(sizeof(*x));
+	int err;
+
+	*got = 0;
+	if (x == NULL) {
+		return ENOMEM;
+	}
+	if ((err = xrec_get(v, key, klen, x)) == 0) {
+		bool stream = (x->flags & APFS_XATTR_DATA_STREAM) != 0;
+		uint64_t size = stream ? x->xs.dstream.size : x->len;
+
+		if (pos < size) {
+			*got = (uint32_t)MIN((uint64_t)len, size - pos);
+			if (stream) {
+				err = stream_read(v, x->xs.xattr_obj_id, pos, buf, *got);
+			} else {
+				memcpy(buf, x->data + pos, *got);
+			}
+		}
+	}
+	apfs_free(x, sizeof(*x));
+	return err == ENOENT ? ENOATTR_APFS : err;
+}
+
 static int
 xattr_remove(struct apfs_wvol *v, uint64_t id, const char *name)
 {
@@ -1927,6 +2079,268 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 			ino_free(v, &i);
 		}
 	}
+	return op_end(v, err);
+}
+
+/* ---- file-system compression ---- */
+
+#define PACKED_HEAD      16                     /* the magic, the type, the length */
+#define PACKED_ATTR_MAX  (1u << 20)
+#define PACKED_PIECE_MAX (APFS_DECMPFS_BLOCK_SIZE + 4096)      /* (a stored one: 65537) */
+#define UNPACK_BUF       (16u * APFS_DECMPFS_BLOCK_SIZE)
+
+static uint32_t
+le32_at(const uint8_t *p)
+{
+	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* com.apple.decmpfs of ID (*A, *LEN: the caller frees it): its type and the unpacked length; ENOATTR: no packed file */
+static int
+packed_attr(struct apfs_wvol *v, uint64_t id, uint8_t **a, uint32_t *len, uint32_t *type, uint64_t *size)
+{
+	struct apfs_fs_inode st;
+	int err;
+
+	*a = NULL;
+	if ((err = apfs_fs_stat(v, id, &st)) != 0) {
+		return err;
+	}
+	if (S_TYPE(st.mode) != S_REG || st.size != 0) {
+		return ENOATTR_APFS;
+	}
+	if ((err = apfs_fs_getxattr(v, id, APFS_DECMPFS_XATTR_NAME, NULL, 0, len)) != 0) {
+		return err;
+	}
+	if (*len < PACKED_HEAD || *len > PACKED_ATTR_MAX) {
+		return ENOATTR_APFS;
+	}
+	if ((*a = apfs_alloc(*len)) == NULL) {
+		return ENOMEM;
+	}
+	if ((err = apfs_fs_getxattr(v, id, APFS_DECMPFS_XATTR_NAME, *a, *len, len)) == 0 &&
+	    le32_at(*a) != APFS_DECMPFS_MAGIC) {
+		err = ENOATTR_APFS;
+	}
+	if (err != 0) {
+		apfs_free(*a, *len);
+		*a = NULL;
+		return err;
+	}
+	*type = le32_at(*a + 4);
+	*size = le32_at(*a + 8) | (uint64_t)le32_at(*a + 12) << 32;
+	return 0;
+}
+
+int
+apfs_fs_packed_size(struct apfs_wvol *v, uint64_t id, uint64_t *size)
+{
+	uint32_t len, type;
+	uint8_t *a;
+	int err = packed_attr(v, id, &a, &len, &type, size);
+
+	if (err == 0) {
+		apfs_free(a, len);
+	}
+	return err;
+}
+
+/* Exactly LEN bytes at POS of the resource fork */
+static int
+rsrc_exact(struct apfs_wvol *v, uint64_t id, uint8_t *buf, uint32_t len, uint64_t pos)
+{
+	uint32_t got;
+	int err;
+
+	if (pos + len > UINT32_MAX) {
+		return EINVAL;
+	}
+	err = apfs_fs_read_rsrc(v, id, buf, len, (uint32_t)pos, &got);
+	return err == ENOATTR_APFS || (err == 0 && got != len) ? EINVAL : err;
+}
+
+/*
+ * Where the COUNT pieces lie in the resource fork, into TAB as COUNT + 1 pairs' worth of start and length. zlib's
+ * (type 4) is an old resource fork: at its start, big-endian, where the resource's data begin; four bytes on the count
+ * and a start and length for each piece, counted from there. The others': COUNT + 1 starts, a piece ends at the next.
+ */
+static int
+packed_table(struct apfs_wvol *v, uint64_t id, uint32_t type, uint32_t count, uint64_t *tab)
+{
+	uint8_t head[4];
+	uint32_t bytes = type == APFS_DECMPFS_TYPE_ZLIB_RSRC ? count * 8 : (count + 1) * 4;
+	uint64_t base = 0, at = 0;
+	uint8_t *t;
+	int err;
+
+	if (type == APFS_DECMPFS_TYPE_ZLIB_RSRC) {
+		if ((err = rsrc_exact(v, id, head, 4, 0)) != 0) {
+			return err;
+		}
+		base = ((uint64_t)head[0] << 24 | (uint64_t)head[1] << 16 | (uint64_t)head[2] << 8 | head[3]) + 4;
+		if ((err = rsrc_exact(v, id, head, 4, base)) != 0) {
+			return err;
+		}
+		if (le32_at(head) != count) {
+			return EINVAL;
+		}
+		at = base + 4;
+	}
+	if ((t = apfs_alloc(bytes)) == NULL) {
+		return ENOMEM;
+	}
+	if ((err = rsrc_exact(v, id, t, bytes, at)) == 0) {
+		for (uint32_t k = 0; k < count && err == 0; k++) {
+			if (type == APFS_DECMPFS_TYPE_ZLIB_RSRC) {
+				tab[2 * k] = base + le32_at(t + 8 * k);
+				tab[2 * k + 1] = le32_at(t + 8 * k + 4);
+			} else {
+				uint32_t from = le32_at(t + 4 * k), to = le32_at(t + 4 * k + 4);
+
+				tab[2 * k] = from;
+				tab[2 * k + 1] = to > from ? to - from : 0;
+			}
+			if (tab[2 * k + 1] == 0 || tab[2 * k + 1] > PACKED_PIECE_MAX) {
+				err = EINVAL;
+			}
+		}
+	}
+	apfs_free(t, bytes);
+	return err;
+}
+
+/* LEN bytes at OFF (a block's start) of ID, into blocks that are allotted here; BUF has room to the end of a block */
+static int
+unpacked_put(struct apfs_wvol *v, uint64_t id, uint64_t off, uint8_t *buf, uint64_t len)
+{
+	uint32_t bs = v->w->bs;
+	uint64_t blocks = (len + bs - 1) / bs;
+	int err = 0;
+
+	memset(buf + len, 0, blocks * bs - len);
+	for (uint64_t b = 0; b < blocks && err == 0;) {
+		uint64_t p, run;
+
+		if ((err = apfs_fs_map(v, id, off / bs + b, blocks - b, true, &p, &run)) == 0) {
+			err = v->w->dev.write(v->w->dev.ctx, p * bs, buf + b * bs, run * bs);
+			b += run;
+		}
+	}
+	return err;
+}
+
+/* What an unpacking that went wrong has written, given back */
+static int
+unpacked_drop(struct apfs_wvol *v, uint64_t id)
+{
+	struct stream s;
+	struct ino i;
+	int err;
+
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return err;
+	}
+	if ((err = file_stream(v, &i, &s)) == 0 && (err = stream_shrink(v, &s, 0)) == 0) {
+		i.has_ds = false;
+		err = ino_store(v, &i);
+	}
+	ino_free(v, &i);
+	return err;
+}
+
+int
+apfs_fs_unpack(struct apfs_wvol *v, uint64_t id, bool *undone)
+{
+	uint8_t *a = NULL, *in = NULL, *out = NULL;
+	uint32_t alen = 0, type = 0, count = 0;
+	uint64_t size = 0, *tab = NULL, room = UNPACK_BUF;
+	struct ino i;
+	int err, e2;
+
+	*undone = true;
+	if ((err = packed_attr(v, id, &a, &alen, &type, &size)) != 0) {
+		return err;
+	}
+	op_begin(v);
+	switch (type) {
+	case APFS_DECMPFS_TYPE_ZLIB_ATTR:
+	case APFS_DECMPFS_TYPE_LZVN_ATTR:
+	case APFS_DECMPFS_TYPE_RAW_ATTR:
+	case APFS_DECMPFS_TYPE_LZFSE_ATTR:
+	case APFS_DECMPFS_TYPE_LZBITMAP_ATTR:
+		/* all of it after the header */
+		if (size > UNPACK_BUF) {
+			err = EINVAL;
+		} else if (size != 0) {
+			if ((out = apfs_alloc(room)) == NULL) {
+				err = ENOMEM;
+			} else if ((err = apfs_decmpfs_piece(type, a + PACKED_HEAD, alen - PACKED_HEAD, out, size)) == 0) {
+				err = unpacked_put(v, id, 0, out, size);
+			}
+		}
+		break;
+	case APFS_DECMPFS_TYPE_ZLIB_RSRC:
+	case APFS_DECMPFS_TYPE_LZVN_RSRC:
+	case APFS_DECMPFS_TYPE_RAW_RSRC:
+	case APFS_DECMPFS_TYPE_LZFSE_RSRC:
+	case APFS_DECMPFS_TYPE_LZBITMAP_RSRC:
+		if (size == 0 || size > UINT32_MAX) {
+			err = EINVAL;
+			break;
+		}
+		count = (uint32_t)((size + APFS_DECMPFS_BLOCK_SIZE - 1) / APFS_DECMPFS_BLOCK_SIZE);
+		tab = apfs_alloc(count * 2 * sizeof(*tab));
+		in = apfs_alloc(PACKED_PIECE_MAX);
+		out = apfs_alloc(room);
+		if (tab == NULL || in == NULL || out == NULL) {
+			err = ENOMEM;
+			break;
+		}
+		err = packed_table(v, id, type, count, tab);
+		for (uint32_t k = 0; k < count && err == 0; k++) {
+			uint64_t at = (uint64_t)k * APFS_DECMPFS_BLOCK_SIZE, held = at % UNPACK_BUF;
+			uint32_t want = (uint32_t)MIN((uint64_t)APFS_DECMPFS_BLOCK_SIZE, size - at);
+
+			if ((err = rsrc_exact(v, id, in, (uint32_t)tab[2 * k + 1], tab[2 * k])) == 0 &&
+			    (err = apfs_decmpfs_piece(type, in, (size_t)tab[2 * k + 1], out + held, want)) == 0 &&
+			    (held + want == UNPACK_BUF || k + 1 == count)) {
+				err = unpacked_put(v, id, at - held, out, held + want);
+			}
+		}
+		break;
+	default:
+		apfs_log("inode %llu: compressed by a method that is not known (%u)\n", (unsigned long long)id, type);
+		err = EINVAL;
+		break;
+	}
+	if (err != 0) {
+		*undone = (e2 = unpacked_drop(v, id)) == 0;
+	} else {
+		/* (its contents are what they were: the modification time stays) */
+		if ((err = xattr_remove(v, id, APFS_DECMPFS_XATTR_NAME)) == 0 &&
+		    ((err = xattr_remove(v, id, APFS_RSRC_FORK_XATTR_NAME)) == 0 || err == ENOATTR_APFS) &&
+		    (err = ino_load(v, id, &i)) == 0) {
+			i.ds.size = size;
+			i.ds.total_bytes_written += size;
+			i.has_ds = size != 0;
+			touch(v, &i, false);
+			if ((err = xattr_flags_sync(v, &i)) == 0) {
+				err = ino_store(v, &i);
+			}
+			ino_free(v, &i);
+		}
+		*undone = err == 0;
+	}
+	if (tab != NULL) {
+		apfs_free(tab, count * 2 * sizeof(*tab));
+	}
+	if (in != NULL) {
+		apfs_free(in, PACKED_PIECE_MAX);
+	}
+	if (out != NULL) {
+		apfs_free(out, room);
+	}
+	apfs_free(a, alen);
 	return op_end(v, err);
 }
 
