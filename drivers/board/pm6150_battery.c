@@ -875,7 +875,9 @@ poll_once(void)
 	if (current_valid) {
 		const int64_t full_uah = (int64_t)CAPACITY_MAH * 1000;
 		int ocv = (int)mv - ma * (ma > 0 ? RESISTANCE_CHARGE_MOHM : RESISTANCE_MOHM) / 1000;
-		unsigned raw = percent_at(ma > 0 ? sunfish_mv : sunfish_discharge_mv, ocv > 0 ? (unsigned)ocv : 0);
+		const unsigned short *curve = ma > 0 ? sunfish_mv : sunfish_discharge_mv;
+		/* (the limit read on the same curve as the cell: 59 and 61 %, a cell at its limit counted as 103) */
+		unsigned raw = percent_at(curve, ocv > 0 ? (unsigned)ocv : 0) * top / (limit_mv != 0 ? percent_at(curve, limit_mv) : 100);
 		int64_t ocv_uah = full_uah * raw / 100, dt;
 		uint64_t now;
 
@@ -918,7 +920,8 @@ poll_once(void)
 			}
 		}
 		if (full) {
-			charge_uah = MAX(charge_uah, full_uah * top / 100);
+			/* (at the limit it is just that: a first reading under the start's load had it at 115 %, and 100 shown for as long) */
+			charge_uah = limit_mv != 0 ? full_uah * top / 100 : MAX(charge_uah, full_uah);
 		}
 		charge_uah = charge_uah < 0 ? 0 : (charge_uah > full_uah ? full_uah : charge_uah);
 		count_ms = now;
