@@ -2996,6 +2996,7 @@ hakios_voice_calls(bool sound, uint32_t states)
 	if (!sound) {
 		voice_muted = false;            /* a mute ends with its call */
 	}
+	adsp_ring_self();                       /* (the sound's thread may be at rest) */
 }
 
 void hakios_voice_mute(bool muted);
@@ -3018,6 +3019,7 @@ sysctl_voice_check SYSCTL_HANDLER_ARGS
 			return EINVAL;
 		}
 		voice_check_wanted = value;     /* done by the sound's thread, which alone speaks to the DSP */
+		adsp_ring_self();
 	}
 	return error != 0 ? error : SYSCTL_OUT(req, &value, sizeof(value));
 }
@@ -3052,6 +3054,32 @@ static uint32_t tone_at, tone_handle, tone_sent;
 static int16_t ring[RING_FRAMES * 2];
 static volatile uint32_t ring_in, ring_out;     /* frames ever put in and taken out */
 static uint32_t ring_lost;
+/*
+ * The stream's rest. It plays all the time, silence too: 100 periods a second to refill, a core awake for each, and the
+ * DSP never idle. So with no sample from Darwin for sound_rest_ms, and nobody else at the DSP's sound, it is paused with
+ * its queue of silence as it is; samples (darwin_sink) or a wish for the microphone or a call make it run on, with the
+ * delay it always has. Both are sent without waiting for their answers, which get lost at times (mic_down): that
+ * periods come back is the proof, and without one in half a second the run is asked for again.
+ */
+static uint32_t sound_rest_ms = 5000;
+static volatile bool sound_resting;
+static struct { uint32_t rests, again; uint64_t ms; } sound_rests;
+
+static int
+sysctl_sound_rests SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[160];
+
+	(void)snprintf(line, sizeof(line), "%s; %u rests, %llu ms in all, run asked for again %u times; %u periods played, %u errors, %u underflows",
+	    sound_resting ? "at rest" : "runs", sound_rests.rests, sound_rests.ms, sound_rests.again, apr.written_done, apr.write_errors,
+	    apr.underflows);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sound_rest_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sound_rest_ms, 0,
+    "the DSP's sound stream pauses after this long without samples; 0: never");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sound_rests, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sound_rests, "A", "... and how that went");
 
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
@@ -3067,6 +3095,10 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	__asm__ volatile ("dmb ish" ::: "memory");
 	ring_in = in + n;
 	ring_lost += count - n;
+	__asm__ volatile ("dmb ish" ::: "memory");      /* (the thread: sound_resting first, then a look at ring_in) */
+	if (sound_resting) {
+		adsp_ring_self();
+	}
 	return n;
 }
 
@@ -3299,6 +3331,7 @@ mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused
 	mring_read = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
 	mring_primed = false;
 	mic_wanted = 1;
+	adsp_ring_self();
 	return 0;
 }
 
@@ -3735,6 +3768,7 @@ amps_ready(int volume, bool stereo)
 }
 
 static void macros_poll(void);
+static volatile uint32_t macros_wanted, macros_asked, macros_done;
 extern void hakios_jack_start(void);            /* sm7150_jack.c */
 
 static void
@@ -3831,7 +3865,7 @@ step_tone(bool darwin)
 		uint32_t silent_ms = 0, look_ms = 0, report_ms = 0, starts = 0, mic_idle_ms = 0, ears_ms = 0;
 		bool wrote = true, dead = !amp_ready, ears_refused = false;
 
-		uint32_t trial_ms = 0;
+		uint32_t trial_ms = 0, quiet_ms = 0, resumed_ms = 0, resumed_done = 0;
 
 		PE_parse_boot_argn("voice_call", &voice_call_on, sizeof(voice_call_on));
 		darwin_mode = true;
@@ -3855,12 +3889,36 @@ step_tone(bool darwin)
 			if (mic.running) {
 				sleep_ms(1);
 			} else {
-				adsp_ring_wait(10);
+				adsp_ring_wait(sound_resting ? 200 : 10);       /* (who wants something rings) */
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - waited_from, &waited_ns);
 			step = (uint32_t)MAX(1ull, MIN(waited_ns / NSEC_PER_MSEC, 1000ull));    /* the ms the counts below go by */
 			glink_poll();
 			qrtr_step();
+			const bool stream_needed = sound_rest_ms == 0 || ring_in != ring_out || mic_wanted != 0 || mic.running ||
+			    voice_wanted || voice.running || voice_check_wanted != 0 || trial_ms != 0 || headphones.routed ||
+			    macros_asked != macros_done;
+
+			if (sound_resting) {
+				sound_rests.ms += step;
+			}
+			if (sound_resting && stream_needed) {
+				if (apr_post(APR_SVC_ASM, STREAM_PORT, 0x71, ASM_RUN, run, sizeof(run))) {
+					sound_resting = false;
+					resumed_done = apr.written_done;
+					resumed_ms = 1;
+				}
+			} else if (resumed_ms != 0) {
+				if (apr.written_done != resumed_done) {
+					resumed_ms = 0;
+				} else if ((resumed_ms += step) >= 500) {
+					resumed_ms = 1;
+					if (sound_rests.again++ < 10) {
+						say("adsp: sound: no period back half a second after the rest: run asked for again\n");
+					}
+					(void)apr_post(APR_SVC_ASM, STREAM_PORT, 0x71, ASM_RUN, run, sizeof(run));
+				}
+			}
 			for (uint32_t p = 0; p < PERIODS && wrote; p++) {
 				if (apr.done_periods & (1u << p)) {
 					apr.done_periods &= ~(1u << p);
@@ -3966,6 +4024,18 @@ step_tone(bool darwin)
 					dead = true;
 					hakios_amp_stop();
 					say("adsp: sound: THE AMPLIFIER REPORTS AN ERROR: powered down for the rest of the run\n");
+				}
+			}
+			quiet_ms = stream_needed || amp_on || resumed_ms != 0 ? 0 : quiet_ms + step;
+			if (!sound_resting && quiet_ms != 0 && quiet_ms >= sound_rest_ms) {
+				quiet_ms = 0;
+				if (apr_post(APR_SVC_ASM, STREAM_PORT, 0x70, ASM_PAUSE, NULL, 0)) {
+					sound_resting = true;
+					sound_rests.rests++;
+					__asm__ volatile ("dmb ish" ::: "memory");
+					if (ring_in != ring_out) {
+						adsp_rung = 1;          /* (samples came just now: no wait) */
+					}
 				}
 			}
 			if ((report_ms += step) >= 30000) {
@@ -4172,7 +4242,6 @@ rx_clock(uint32_t id, bool enable)
  * The jack's driver (sm7150_jack.c) may touch LPASS's macros only while the DSP holds them on: the vote for block 3 and each
  * macro's two clocks. It asks for them from its own thread; the sound's thread, which alone speaks to the DSP, does it.
  */
-static volatile uint32_t macros_wanted, macros_asked, macros_done;
 static uint32_t macros_on, macros_handle;
 static bool macros_voted, macros_ok;
 
@@ -4303,6 +4372,7 @@ hakios_lpass_macros(uint32_t which)
 	macros_wanted = which;
 	__asm__ volatile ("dmb ish" ::: "memory");
 	ask = ++macros_asked;
+	adsp_ring_self();
 	for (int waited = 0; waited < 20000; waited += 5) {
 		sleep_ms(5);
 		if (macros_done == ask) {
