@@ -20,6 +20,8 @@
 #include <string.h>
 #include <syslog.h>
 
+extern void hakios_video_encoder_register(void);        /* components/video/video_encoder.c: the phone's hardware */
+
 __attribute__((constructor))
 static void
 hakios_videocodecd_init(void)
@@ -34,6 +36,7 @@ hakios_videocodecd_init(void)
 	if (name == NULL || strcmp(name, "videocodecd") != 0) {
 		return;
 	}
+	hakios_video_encoder_register();
 	codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
 	vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
 	create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;

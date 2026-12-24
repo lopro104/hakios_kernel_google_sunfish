@@ -90,8 +90,9 @@ $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/hakios-tweaktest.dyli
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhakios-console.dylib" "$RN/userland/console_log.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -framework ImageIO -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
-# Apple's software HEVC encoder registered in videocodecd, without which nothing can be written as HEIC (components/media/inject_videocodecd.c)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-videocodecd.dylib -framework CoreFoundation -o "$O/libhakios-videocodecd.dylib" "$RN/../components/media/inject_videocodecd.c"
+# videocodecd: Apple's software HEVC encoder, without which nothing can be written as HEIC (components/media/inject_videocodecd.c),
+# and the phone's video hardware as an H.264 and HEVC encoder (components/video/video_encoder.c; none without HakiosVideo)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-videocodecd.dylib -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/libhakios-videocodecd.dylib" "$RN/../components/media/inject_videocodecd.c" "$RN/../components/video/video_encoder.c"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth
 # (darwin/userland/inject_bluetool.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"
