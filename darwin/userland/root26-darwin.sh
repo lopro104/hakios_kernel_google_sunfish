@@ -146,6 +146,10 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+# libhakios-gles for the applications that have OpenGL ES alone (darwin/userland/gl_apps.c; started with the jobs below)
+$DYN -Wall -Wextra -o "$OBJ/hakios-glapps" "$RN/userland/gl_apps.c"
+pac_strip "$OBJ/hakios-glapps"
+"$LDID" -S "$OBJ/hakios-glapps"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -158,6 +162,7 @@ cp "$OBJ/var_store" "$T/bin/var_store"
 cp "$OBJ/net_test" "$T/bin/net_test"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
+cp "$OBJ/hakios-glapps" "$T/bin/hakios-glapps"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
@@ -661,7 +666,13 @@ echo "/hakios/lib/libhakios-gnss.dylib gpsd" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
 # CoreMotion where it runs -- the applications, SpringBoard and the posters (the wallpaper's tilt), locationd: no
 # sensor processor, so device motion on the application processor's fusion (src: components/location/inject_coremotion.c)
-echo "/hakios/lib/libhakios-motion.dylib @apps @installed SpringBoard PosterBoard CollectionsPoster locationd" >> $T/etc/inject.conf
+# Not where the shared cache itself says so (darwin/tools/motion26.py, once after pacstrip and fips26.py): an inserted library
+# costs its program dyld's launch data and its table of Swift conformances. The system image has to be made from that cache too.
+if python3 "$RN/tools/motion26.py" "$IOS/dyld-strip" check 2>/dev/null | grep -q 'cleared: 1$'; then
+	echo "root26-darwin.sh: CoreMotion's capabilities are right in $IOS/dyld-strip: libhakios-motion goes into no program"
+else
+	echo "/hakios/lib/libhakios-motion.dylib @apps @installed SpringBoard PosterBoard CollectionsPoster locationd" >> $T/etc/inject.conf
+fi
 # Weather and the programs of its bundle that link WeatherCore (and the two others that do): the state Weather
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)
@@ -834,7 +845,7 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; [ -z "$VAR_STORE_GUARD" ] || echo "/hakios/bin/var_store_guard &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &" && echo "/private/var/hakios/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/hakios-glapps &"; [ -z "$VAR_STORE_GUARD" ] || echo "/hakios/bin/var_store_guard &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &" && echo "/private/var/hakios/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
