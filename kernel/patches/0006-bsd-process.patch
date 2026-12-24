@@ -1809,6 +1809,22 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
  	if (blob->csb_entitlements != NULL) {
  		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
  		osobject_release(blob->csb_entitlements);
+diff --git a/bsd/net/ntstat.h b/bsd/net/ntstat.h
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,12 @@
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	/*
++	 * Of iOS 27 (NetworkStatistics' own description of this record, 24C101; not known here, left zero). Without it the
++	 * reader took the user, the connection's status and the interface's properties, and the domain that may follow the
++	 * record, from 16 bytes past their places.
++	 */
++	uuid_t          muuid;
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {
 diff --git a/bsd/sys/event_private.h b/bsd/sys/event_private.h
 --- a/bsd/sys/event_private.h
 +++ b/bsd/sys/event_private.h
