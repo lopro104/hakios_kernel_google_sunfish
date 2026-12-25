@@ -213,7 +213,7 @@ static LCK_MTX_DECLARE(mapped_lock, &mapped_group);
 static bool
 write_once(unsigned address, uint8_t value, uint32_t *said)
 {
-	static struct { unsigned channel; vm_offset_t at; } mapped[4];  /* (mapped once: the blocks written to are three) */
+	static struct { unsigned channel; vm_offset_t at; } mapped[6];  /* (mapped once: the blocks written to are four) */
 	unsigned slot = 0;
 	unsigned channel = channel_of(address >> 8);
 	vm_offset_t ch;
@@ -227,14 +227,14 @@ write_once(unsigned address, uint8_t value, uint32_t *said)
 		return false;
 	}
 	lck_mtx_lock(&mapped_lock);
-	while (slot < 4 && mapped[slot].at != 0 && mapped[slot].channel != channel) {
+	while (slot < 6 && mapped[slot].at != 0 && mapped[slot].channel != channel) {
 		slot++;
 	}
-	if (slot < 4 && mapped[slot].at == 0) {
+	if (slot < 6 && mapped[slot].at == 0) {
 		mapped[slot].channel = channel;
 		mapped[slot].at = ml_io_map(ARB_CHNLS_PA + 0x10000UL * channel, 0x1000);
 	}
-	ch = slot < 4 ? mapped[slot].at : 0;
+	ch = slot < 6 ? mapped[slot].at : 0;
 	lck_mtx_unlock(&mapped_lock);
 	if (ch == 0) {
 		return false;
@@ -268,11 +268,12 @@ write8(unsigned address, uint8_t value)
 
 /*
  * ---- the thermistors ----
- * One conversion of the PM6150's ADC5 (0x3100), as Linux's qcom-spmi-adc5.c does it: 0x42 to 0x46 (decimation 840 and
+ * One conversion of a PMIC's ADC5 (0x3100; the PM6150L's, slave 4: 0x43100), as Linux's qcom-spmi-adc5.c does it: 0x42 to 0x46 (decimation 840 and
  * ratiometric, one sample, the channel, 200 us for the input to settle, enabled), the request at 0x47, the end of it in
  * STATUS1, the code at 0x50. The code over the 1.875 V reference (full scale 0x70e4), then the table of the 100k thermistor
  * behind a 100k pull-up (qcom-vadc-common.c adcmap_100k_104ef_104fb_1875_vref). The channels are the phone's own device
- * tree's: bat_therm 0x4a, quiet_therm 0x50. sweet_spmi.c of ios-sunfish did the battery's on this phone.
+ * tree's: bat_therm 0x4a, quiet_therm 0x50; and on the PM6150L nvm_therm 0x55, which Google calls skin-therm on this phone and
+ * by which Android holds back the charging, the cores and the GPU. sweet_spmi.c of ios-sunfish did the battery's on this phone.
  */
 #define ADC5_STATUS1            0x3108u
 #define ADC5_DIG_PARAM          0x3142u
@@ -280,6 +281,7 @@ write8(unsigned address, uint8_t value)
 #define ADC5_DATA0              0x3150u
 #define ADC5_BAT_THERM          0x4au
 #define ADC5_QUIET_THERM        0x50u
+#define ADC5_SKIN_THERM         0x40055u        /* slave 4 << 16 | the channel */
 #define NO_TEMPERATURE          (-27300)
 
 static const struct { short mv, c; } ntc_100k[] = {
@@ -306,15 +308,35 @@ ntc_hundredths(unsigned code)
 	return ntc_100k[i - 1].c * 100 + 500 * (ntc_100k[i - 1].mv - mv) / (ntc_100k[i - 1].mv - ntc_100k[i].mv);
 }
 
-static int
-adc_temperature(uint8_t channel)
+/*
+ * The case's sensor is on GPIO10 of the PM6150L, which must not be driven as a GPIO (the device tree's nvm_therm_default,
+ * bias-high-impedance: pinctrl-spmi-gpio.c then clears the pin's EN_CTL). As the bootloader leaves it, it read 71.8 C at 32.
+ */
+#define SKIN_PIN_ENABLE         0x4c946u
+#define SKIN_BELIEVED           200             /* tenths above the warmest of the others: more is no temperature */
+
+static void
+skin_pin_free(void)
 {
+	uint8_t now;
+
+	if (read8(SKIN_PIN_ENABLE, &now) && (now & 0x80u)) {
+		hakios_say("pm6150_battery: the case's sensor: its pin was a GPIO (%#x), %s\n", now,
+		    write8(SKIN_PIN_ENABLE, (uint8_t)(now & ~0x80u)) ? "now free" : "and COULD NOT BE FREED");
+	}
+}
+
+static int
+adc_temperature(uint32_t which)
+{
+	const uint32_t slave = which & 0xf0000u;
+	const uint8_t channel = (uint8_t)which;
 	uint8_t reg[5], status = 0;
 	uint16_t code;
 	uint32_t said;
 
 	for (unsigned r = 0; r < 5; r++) {
-		if (!read8(ADC5_DIG_PARAM + r, &reg[r])) {
+		if (!read8(slave + ADC5_DIG_PARAM + r, &reg[r])) {
 			return NO_TEMPERATURE;
 		}
 	}
@@ -324,21 +346,21 @@ adc_temperature(uint8_t channel)
 	reg[3] = (uint8_t)((reg[3] & ~0x0fu) | 2u);
 	reg[4] = (uint8_t)(reg[4] | 0x80u);
 	for (unsigned r = 0; r < 5; r++) {
-		if (!write_once(ADC5_DIG_PARAM + r, reg[r], &said)) {
+		if (!write_once(slave + ADC5_DIG_PARAM + r, reg[r], &said)) {
 			return NO_TEMPERATURE;
 		}
 	}
-	if (!write_once(ADC5_CONV_REQ, 0x80u, &said)) {
+	if (!write_once(slave + ADC5_CONV_REQ, 0x80u, &said)) {
 		return NO_TEMPERATURE;
 	}
 	for (unsigned t = 0; t < 100 && (status & 3u) != 1u; t++) {
 		delay(100);
-		if (!read8(ADC5_STATUS1, &status)) {
+		if (!read8(slave + ADC5_STATUS1, &status)) {
 			return NO_TEMPERATURE;
 		}
 	}
 	/* (done, no request left, no fault) */
-	return (status & 0x83u) == 1u && read16(ADC5_DATA0, &code) ? ntc_hundredths(code) : NO_TEMPERATURE;
+	return (status & 0x83u) == 1u && read16(slave + ADC5_DATA0, &code) ? ntc_hundredths(code) : NO_TEMPERATURE;
 }
 
 extern void hakios_thermal_phone(int32_t tenths);
@@ -347,6 +369,9 @@ static int quiet_tenths = NO_TEMPERATURE / 10;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, quiet_therm_tenths, CTLFLAG_RD | CTLFLAG_LOCKED, &quiet_tenths, 0,
     "the phone's own temperature (quiet_therm), tenths of a degree; -2730: not known");
+static int skin_tenths = NO_TEMPERATURE / 10;
+SYSCTL_INT(_kern_hakios, OID_AUTO, skin_therm_tenths, CTLFLAG_RD | CTLFLAG_LOCKED, &skin_tenths, 0,
+    "the case's temperature (skin-therm), tenths of a degree; -2730: not known");
 
 /*
  * Which battery it is: the pack's own chip (an M24C08 at 0x50 on the amplifiers' I2C bus) has Google's part number at
@@ -386,7 +411,7 @@ type_look(void)
 
 /* the last one read, for up to a minute of failed readings; then not known */
 static int
-temperature_kept(uint8_t channel, int *kept, unsigned *missed)
+temperature_kept(uint32_t channel, int *kept, unsigned *missed)
 {
 	int now = adc_temperature(channel);
 
@@ -416,6 +441,60 @@ usb_suspend(bool on)
 		return true;
 	}
 	return write8(USBIN_CMD_IL, on ? (uint8_t)(now | USBIN_SUSPEND) : (uint8_t)(now & ~USBIN_SUSPEND));
+}
+
+/*
+ * ---- the charging current by the case's warmth ----
+ * As Android does it on this phone (thermal-engine-sunfish.conf's FCC-MONITOR, google,thermal-mitigation of the charger's device
+ * tree): one step down at each of these, back up a degree lower. The fast charge current (0x1061: 50 mA a step, Linux's
+ * qpnp-smb5.c) is only ever lowered from what the bootloader set. battery_warm=0: left alone.
+ */
+#define FAST_CHARGE_CURRENT     0x1061u
+static const struct { short tenths, ma; } warm_steps[] = { {390, 2500}, {405, 2000}, {430, 1500}, {440, 1000}, {460, 500} };
+#define WARM_STEPS              (sizeof(warm_steps) / sizeof(warm_steps[0]))
+static int charge_most_ma = -1;
+SYSCTL_INT(_kern_hakios, OID_AUTO, charge_most_ma, CTLFLAG_RD | CTLFLAG_LOCKED, &charge_most_ma, 0,
+    "the charging current allowed now (the case's warmth lowers it), mA; -1: not known");
+
+static void
+warm_keep(int tenths)
+{
+	static unsigned step;
+	static int full = -1;
+	static uint32_t on = 1;
+	uint8_t now, want;
+	bool ok = true;
+
+	if (on == 0 || !read8(FAST_CHARGE_CURRENT, &now)) {
+		return;
+	}
+	if (full < 0) {
+		PE_parse_boot_argn("battery_warm", &on, sizeof(on));
+		full = now;
+		hakios_say("pm6150_battery: charged with %d mA at most, less from %d.%d C of the case on\n", 50 * full,
+		    warm_steps[0].tenths / 10, warm_steps[0].tenths % 10);
+	}
+	if (on == 0 || tenths == NO_TEMPERATURE / 10) {
+		charge_most_ma = 50 * now;
+		return;
+	}
+	const unsigned was = step;
+
+	while (step < WARM_STEPS && tenths >= warm_steps[step].tenths) {
+		step++;
+	}
+	while (step > 0 && tenths <= warm_steps[step - 1].tenths - 10) {
+		step--;
+	}
+	want = step == 0 ? (uint8_t)full : (uint8_t)MIN(full, warm_steps[step - 1].ma / 50);
+	if (now != want) {
+		ok = write8(FAST_CHARGE_CURRENT, want);
+	}
+	charge_most_ma = 50 * (ok ? want : now);
+	if (step != was) {
+		hakios_say("pm6150_battery: the case %d.%d C: charged with %d mA at most%s\n", tenths / 10, tenths % 10, 50 * want,
+		    ok ? "" : ": COULD NOT BE SET");
+	}
 }
 
 /*
@@ -940,12 +1019,30 @@ poll_once(void)
 	b.voltage_uv = (int32_t)mv * 1000;
 	b.current_ua = ma * 1000;
 	{
-		static int battery = NO_TEMPERATURE, quiet = NO_TEMPERATURE;
-		static unsigned battery_missed, quiet_missed;
+		static int battery = NO_TEMPERATURE, quiet = NO_TEMPERATURE, skin = NO_TEMPERATURE;
+		static unsigned battery_missed, quiet_missed, skin_missed;
+		static bool no_skin;            /* (never answered: a phone without it, or no channel to it) */
 
 		b.temperature_hundredths = temperature_kept(ADC5_BAT_THERM, &battery, &battery_missed);
 		quiet_tenths = temperature_kept(ADC5_QUIET_THERM, &quiet, &quiet_missed) / 10;
-		hakios_thermal_phone(MAX(quiet_tenths, b.temperature_hundredths / 10));
+		static bool pin_free;
+
+		if (!pin_free) {
+			pin_free = true;
+			skin_pin_free();
+		}
+		if (!no_skin) {
+			skin_tenths = temperature_kept(ADC5_SKIN_THERM, &skin, &skin_missed) / 10;
+			no_skin = skin == NO_TEMPERATURE && skin_missed >= 3;
+			if (no_skin) {
+				hakios_say("pm6150_battery: the case's sensor does not answer: quiet_therm is taken for it\n");
+			}
+		}
+		const int others = MAX(quiet_tenths, b.temperature_hundredths / 10);
+		const int warmth = skin_tenths > others + SKIN_BELIEVED && others != NO_TEMPERATURE / 10 ? others : MAX(skin_tenths, others);
+
+		hakios_thermal_phone(warmth);
+		warm_keep(warmth);
 	}
 	b.present = 1;
 	b.external = external;
@@ -954,10 +1051,10 @@ poll_once(void)
 	b.design_uah = CAPACITY_MAH * 1000;
 	hakios_battery_report(&b);
 	if (polls % 6 == 1) {
-		hakios_say("pm6150_battery: about %u%%, %u mV, %d mA%s, port %s, charger state %u, %s, battery %d C, phone %d C (%u reads, %u failed)\n",
+		hakios_say("pm6150_battery: about %u%%, %u mV, %d mA%s, port %s, charger state %u, %s, battery %d C, phone %d C, case %d C (%u reads, %u failed)\n",
 		    percent, mv, ma, current_valid ? "" : " (no current reading)", external ? "in use" : "free", state,
 		    full ? "full" : charging ? "charging" : external ? "on the port, not charging" : "discharging",
-		    b.temperature_hundredths / 100, quiet_tenths / 10,
+		    b.temperature_hundredths / 100, quiet_tenths / 10, skin_tenths / 10,
 		    polls, failures);
 	}
 }
