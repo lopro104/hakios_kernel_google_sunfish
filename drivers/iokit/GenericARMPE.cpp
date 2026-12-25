@@ -508,7 +508,7 @@ GenericARMPE::setGMTTimeOfDay(long secs)
  */
 enum { kWakeCalendar, kWakeMaintenance, kWakeSleepService, kWakeKinds };
 static long gWakeUTC[kWakeKinds];       /* seconds since 1970; 0: none */
-static long gWakeRelative;              /* seconds after sleeping; 0: none */
+static long gWakeRelative;              /* seconds after sleeping, for the next sleep only; 0: none */
 static uint32_t gWakeOver[kWakeKinds];  /* those taken back because they were over: said with the next one asked for */
 static long gWakeGiven;                 /* the date the last sleep was given to end at */
 
@@ -609,6 +609,12 @@ scheduledWake(void)
 	if (gWakeRelative != 0 && (earliest == 0 || now + gWakeRelative < earliest)) {
 		earliest = now + gWakeRelative;
 	}
+	/*
+	 * Good for this one sleep, as the clock's alarm is on Apple's: powerd asks for "1 s after sleeping" when a date came due on the
+	 * way into the sleep, and never takes it back. Kept, it ended every later sleep after a second (2026-12-25: 74 in 6 minutes,
+	 * the same as on the 24th, 2 % of the battery a minute).
+	 */
+	gWakeRelative = 0;
 	if (earliest == 0) {
 		psci_sleep_wake_at = 0;
 		return;
