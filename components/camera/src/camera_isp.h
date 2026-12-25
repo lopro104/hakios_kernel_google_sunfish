@@ -111,6 +111,15 @@ void isp_awb(struct isp *isp, const struct isp_stats *s);
  */
 void isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);
+/*
+ * A smaller picture (or one of the same size) made of a finished one of the same shape and range, NV12 both: between
+ * the two nearest lines and pixels, so not to less than half (isp_scales_nv12(): whether the sizes are such). A
+ * tenth of the work of making it from the sensor's frame.
+ */
+bool isp_scales_nv12(uint32_t from_width, uint32_t from_height, uint32_t width, uint32_t height);
+void isp_scale_nv12(const uint8_t *from_y, size_t from_y_stride, const uint8_t *from_uv, size_t from_uv_stride, uint32_t from_width,
+    uint32_t from_height, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    uint32_t first_row, uint32_t end_row);
 void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row);
 /*

@@ -984,6 +984,7 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	CVPixelBufferRef from;          /* this frame's larger picture, finished: this one is made of it (or NULL) */
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	volatile uint64_t busy;         /* the pieces' time, summed (against the job's own: how many cores it had) */
 	volatile uint64_t cpu_ns;       /* ...and the processor time they had (the rest of `busy' was waiting for a core) */
@@ -1000,7 +1001,13 @@ render_piece(void *context, size_t i)
 
 	first &= ~1u;
 	end = i + 1 == j->pieces ? j->height : end & ~1u;
-	if (j->format == PF_BGRA) {
+	if (j->from != NULL) {
+		isp_scale_nv12(CVPixelBufferGetBaseAddressOfPlane(j->from, 0), CVPixelBufferGetBytesPerRowOfPlane(j->from, 0),
+		    CVPixelBufferGetBaseAddressOfPlane(j->from, 1), CVPixelBufferGetBytesPerRowOfPlane(j->from, 1),
+		    (uint32_t)CVPixelBufferGetWidth(j->from), (uint32_t)CVPixelBufferGetHeight(j->from),
+		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end);
+	} else if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
@@ -1200,10 +1207,14 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
-/* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
+/*
+ * True: a picture went to the output (no buffer free, or one of a shape this does not draw: false). FROM: a picture
+ * already made of this frame, or NULL -- a film's preview is the film's picture made smaller, not the sensor's
+ * frame gone through once more (the two took 34 and 21 ms a frame on the Pixel 4a, on five cores: 17 pictures a second)
+ */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos)
+    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos, CVPixelBufferRef from)
 {
 	CVPixelBufferRef pb = NULL;
 	uint32_t pf, width, height;
@@ -1254,7 +1265,17 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
+	if (from != NULL && (pf == PF_BGRA || CVPixelBufferGetPixelFormatType(from) != pf ||
+	    !isp_scales_nv12((uint32_t)CVPixelBufferGetWidth(from), (uint32_t)CVPixelBufferGetHeight(from), width, height) ||
+	    CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)) {
+		from = NULL;
+	}
+	if (from != NULL && !planes_drawable(from, pf, (uint32_t)CVPixelBufferGetWidth(from), (uint32_t)CVPixelBufferGetHeight(from))) {
+		CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+		from = NULL;
+	}
+
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA, from };
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
@@ -1275,6 +1296,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			    __atomic_load_n(&job.done, __ATOMIC_ACQUIRE), job.pieces);
 		}
 		usleep(200);
+	}
+	if (from != NULL) {
+		CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
 	}
 	if (!job.still) {
 		render_wall += mach_absolute_time() - began;
@@ -1374,7 +1398,7 @@ still_work(void *context)
 {
 	struct still_job *j = context;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
+	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY, NULL);
 	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
 	free(j->raw);
 	if (j->metadata != NULL) {
@@ -1889,6 +1913,7 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		uint64_t d_first = mach_absolute_time();
+		CVPixelBufferRef made = NULL;   /* this frame's first moving picture */
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
@@ -1910,7 +1935,7 @@ worker(void *context)
 				say("a photograph queued");
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
-				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE)) {
+				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE, NULL)) {
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
 				} else {
@@ -1924,8 +1949,12 @@ worker(void *context)
 				 * for good: Camera.app's shutter, and nothing in Photos, 11.12)
 				 */
 				pthread_mutex_unlock(&s->lock);
-				deliver(s, out, &isp, f, raw, metadata, &s->lock, QOS_CLASS_USER_INTERACTIVE);
+				bool given = deliver(s, out, &isp, f, raw, metadata, &s->lock, QOS_CLASS_USER_INTERACTIVE, made);
 				pthread_mutex_lock(&s->lock);
+				/* (kept by the output as its last: ours too until the frame's other pictures are made) */
+				CVPixelBufferRef last = given && made == NULL ? out->held[(out->held_next + HELD - 1) % HELD] : NULL;
+
+				made = last != NULL ? CVPixelBufferRetain(last) : made;
 			}
 			t_out[i] += mach_absolute_time() - d0;
 			n_out[i]++;
@@ -1936,6 +1965,7 @@ worker(void *context)
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
+		CVPixelBufferRelease(made);
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}

@@ -1004,6 +1004,89 @@ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, cons
 	}
 }
 
+bool
+isp_scales_nv12(uint32_t from_width, uint32_t from_height, uint32_t width, uint32_t height)
+{
+	/* (the same shape to within a line or a column, both even, no wider than the lines below) */
+	int64_t apart = (int64_t)from_width * height - (int64_t)from_height * width;
+
+	return width >= 2 && height >= 2 && width <= from_width && height <= from_height && from_width <= 2 * width &&
+	    from_height <= 2 * height && from_width <= 8192 && ((from_width | from_height | width | height) & 1) == 0 &&
+	    (apart < 0 ? -apart : apart) <= (int64_t)from_width;
+}
+
+/* where sample I of N lies among FROM samples: the first of the two it is between, and how far on it is (of 128) */
+static inline uint32_t
+between(uint32_t i, uint32_t n, uint32_t from, uint32_t *part)
+{
+	int64_t at = ((int64_t)(2 * i + 1) * from * 128 / n - 128) / 2;
+
+	at = at < 0 ? 0 : at > (int64_t)(from - 1) * 128 ? (int64_t)(from - 1) * 128 : at;
+	*part = (uint32_t)at & 127;
+	return (uint32_t)(at >> 7);
+}
+
+/* one line of a plane, its samples of BYTES bytes: two lines of the larger picture mixed, then its samples */
+static void
+scale_line(const uint8_t *restrict a, const uint8_t *restrict b, uint32_t part, uint32_t from, uint32_t bytes, const uint16_t *restrict at,
+    const uint8_t *restrict along, uint32_t width, uint8_t *restrict out)
+{
+	uint8_t mixed[8192 + 2];
+	uint32_t n = from * bytes;
+
+	for (uint32_t i = 0; i < n; i++) {
+		mixed[i] = (uint8_t)((a[i] * (128 - part) + b[i] * part + 64) >> 7);
+	}
+	for (uint32_t i = 0; i < bytes; i++) {
+		mixed[n + i] = mixed[n - bytes + i];    /* (the last one's right neighbour: itself) */
+	}
+	if (bytes == 1) {
+		for (uint32_t x = 0; x < width; x++) {
+			const uint8_t *m = mixed + at[x];
+
+			out[x] = (uint8_t)((m[0] * (128 - along[x]) + m[1] * along[x] + 64) >> 7);
+		}
+	} else {
+		for (uint32_t x = 0; x < width; x++) {
+			const uint8_t *m = mixed + 2 * (size_t)at[x];
+
+			out[2 * x] = (uint8_t)((m[0] * (128 - along[x]) + m[2] * along[x] + 64) >> 7);
+			out[2 * x + 1] = (uint8_t)((m[1] * (128 - along[x]) + m[3] * along[x] + 64) >> 7);
+		}
+	}
+}
+
+void
+isp_scale_nv12(const uint8_t *from_y, size_t from_y_stride, const uint8_t *from_uv, size_t from_uv_stride, uint32_t from_width,
+    uint32_t from_height, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    uint32_t first_row, uint32_t end_row)
+{
+	uint16_t at[8192];
+	uint8_t along[8192];
+
+	if (!isp_scales_nv12(from_width, from_height, width, height)) {
+		return;
+	}
+	/* the luma, then the chroma: half the samples each way, two bytes each */
+	for (uint32_t plane = 0; plane < 2; plane++) {
+		uint32_t w = width >> plane, h = height >> plane, fw = from_width >> plane, fh = from_height >> plane, part;
+		const uint8_t *from = plane == 0 ? from_y : from_uv;
+		size_t from_stride = plane == 0 ? from_y_stride : from_uv_stride;
+
+		for (uint32_t x = 0; x < w; x++) {
+			at[x] = (uint16_t)between(x, w, fw, &part);
+			along[x] = (uint8_t)part;
+		}
+		for (uint32_t row = first_row >> plane; row < end_row >> plane && row < h; row++) {
+			uint32_t line = between(row, h, fh, &part);
+			const uint8_t *a = from + line * from_stride;
+
+			scale_line(a, line + 1 < fh ? a + from_stride : a, part, fw, plane + 1, at, along, w,
+			    plane == 0 ? y + row * y_stride : uv + row * uv_stride);
+		}
+	}
+}
+
 void
 isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row)
