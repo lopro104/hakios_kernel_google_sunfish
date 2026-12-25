@@ -18,8 +18,9 @@
  * var_store does only when asked (var_store_keychain=1): then whoever reads the flash reads every
  * item, as good as in plaintext. The passcode-only class is refused on a device without a
  * passcode, as it is on Apple's.
- * Requests that would need real keys or bags otherwise (creating or loading bags, keys kept in the
- * key store) are refused, logged once.
+ * With a passcode there are also the keys of what an app keeps behind it (kAKSReferenceKey, refkey_core.h).
+ * Requests that would need real keys or bags otherwise (creating or loading bags, keys that sign) are
+ * refused, logged once.
  *
  * The protocol was worked out from the user-space side of Darwin 16.5 and 27.3: selectors, and the
  * DER-encoded answers ("SET of SEQUENCE { UTF8String key, INTEGER value }"). What the passcode needs of it
@@ -37,8 +38,10 @@
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/random.h>
 
 #include "MiniDrivers.h"
+#include "refkey_core.h"
 
 enum {
 	kAKSOpenCheck           = 0x00,
@@ -63,6 +66,7 @@ enum {
 	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
 	kAKSGeneration          = 0x28,
 	kAKSVerifyPassword      = 0x2a,         /* in: handle, ?, two packed things, their length, whether the first is a reference */
+	kAKSReferenceKey        = 0x2b,         /* in: handle; a request in DER; out: DER (refkey_core.h) */
 	kAKSAssertPromote       = 0x64,
 	kAKSAssertConsume       = 0x65,
 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
@@ -347,6 +351,7 @@ class AppleKeyStoreUserClient : public IOUserClient
 	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
 
 	static IOReturn answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length);
+	static IOReturn referenceKey(IOExternalMethodArguments * args);
 
 public:
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -436,6 +441,73 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	return result;
 }
 
+static bool
+referenceKeyMet(const uint8_t * id, struct der condition)
+{
+	return MiniCredentialMeets(id, condition.bytes, condition.length);
+}
+
+/* The keychain's keys with a condition. */
+IOReturn
+AppleKeyStoreUserClient::referenceKey(IOExternalMethodArguments * args)
+{
+	static const struct credential_crypto crypto = {
+		.hmac_sha256 = board_credential_hmac_sha256,
+		.aes256 = board_credential_aes256,
+	};
+	static uint32_t logged;
+	IOMemoryDescriptor * inMemory = args->structureInputDescriptor;
+	size_t length = inMemory != NULL ? inMemory->getLength() : args->structureInputSize;
+	uint8_t random[REFKEY_ID + CREDENTIAL_SEAL_NONCE];
+	struct refkey_host host = {};
+	struct der_out out = {};
+	uint32_t state[4];
+	uint8_t * bytes;
+	IOReturn result = kIOReturnSuccess;
+
+	if (length == 0 || length > REFKEY_REQUEST_MOST || (inMemory == NULL && args->structureInput == NULL)) {
+		return kIOReturnBadArgument;
+	}
+	/* the request, and behind it the answer, which is never longer than that */
+	bytes = (uint8_t *) IOMallocZeroData(length + REFKEY_REQUEST_MOST);
+	if (bytes == NULL) {
+		return kIOReturnNoMemory;
+	}
+	if (inMemory == NULL) {
+		memcpy(bytes, args->structureInput, length);
+	} else if ((result = inMemory->prepare()) == kIOReturnSuccess) {
+		if (inMemory->readBytes(0, bytes, length) != length) {
+			result = kIOReturnVMError;
+		}
+		inMemory->complete();
+	}
+	if (result == kIOReturnSuccess) {
+		read_random(random, sizeof(random));
+		board_passcode_state(state);
+		host.passcode = state[1] != 3;
+		host.locked = state[1] == 1;
+		host.met = referenceKeyMet;
+		host.random = random;
+		host.crypto = &crypto;
+		out.bytes = bytes + length;
+		out.at = REFKEY_REQUEST_MOST;
+		result = refkey_request(&host, bytes, length, &out);
+		if (result == REFKEY_OK) {
+			result = answer(args, out.bytes + out.at, REFKEY_REQUEST_MOST - out.at);
+		} else if (result != REFKEY_ASK && result != REFKEY_LOCKED && !(logged & (1U << (result & 0x1f)))) {
+			char procname[32] = "?";
+
+			logged |= 1U << (result & 0x1f);
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniAppleKeyStore: %s[%d] a key with a condition refused, 0x%x (%lu bytes)\n", procname, proc_selfpid(),
+			    result, length);
+		}
+	}
+	credential_wipe(bytes, length + REFKEY_REQUEST_MOST);   /* (a secret is in it) */
+	IOFreeData(bytes, length + REFKEY_REQUEST_MOST);
+	return result;
+}
+
 /* What is answered in another way with the boot-arg passcode=; false: not one of these. */
 bool
 AppleKeyStoreUserClient::passcodeMethod(uint32_t selector, IOExternalMethodArguments * args, IOReturn * result)
@@ -505,6 +577,10 @@ AppleKeyStoreUserClient::passcodeMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutput[0] = 0;
 		args->scalarOutputCount = 1;
 		*result = kIOReturnSuccess;
+		return true;
+
+	case kAKSReferenceKey:
+		*result = referenceKey(args);
 		return true;
 
 	case kAKSSecureElementSet:

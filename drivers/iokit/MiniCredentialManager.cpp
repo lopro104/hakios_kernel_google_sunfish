@@ -87,6 +87,20 @@ MiniCredentialPasscodeWasRight(const uint8_t * id)
 	}
 }
 
+bool
+MiniCredentialMeets(const uint8_t * id, const uint8_t * condition, size_t length)
+{
+	struct der der = { condition, length };
+	bool met = false;
+
+	if (gCredentialLock != NULL) {
+		IOLockLock(gCredentialLock);
+		met = credential_condition_met(&gCredentials, id, der, credentialMilliseconds());
+		IOLockUnlock(gCredentialLock);
+	}
+	return met;
+}
+
 /* ---- the service ---- */
 
 class AppleCredentialManager : public IOService

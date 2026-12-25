@@ -20,7 +20,7 @@ static int failures;
 
 static struct credential_store store;
 static uint64_t now = 1000000, owner = 1;
-static uint8_t out[128];
+static uint8_t out[256];
 static size_t got;
 
 static void
@@ -110,6 +110,17 @@ add(const uint8_t *id, uint32_t type, const char *text)
 	return give(CREDENTIAL_ADD, id, type, 0, text);
 }
 
+/* met or not, with a requirement iOS can read */
+static bool
+answered(void)
+{
+	uint32_t kind = credential_word(out + 4), more = kind == 3 ? 221 : 4;
+
+	CHECK((kind == 1 || kind == 3) && credential_word(out + 16) == more && got == 20 + more &&
+	    credential_word(out + 8) == (credential_word(out) ? 2u : 0u), "a requirement iOS cannot read");
+	return credential_word(out) != 0;
+}
+
 static bool
 met(const uint8_t *id, const char *policy)
 {
@@ -117,10 +128,67 @@ met(const uint8_t *id, const char *policy)
 
 	memcpy(in, id, 16);
 	strcpy((char *)in + 16, policy);
-	CHECK(send(CREDENTIAL_VERIFY, in, 16 + strlen(policy) + 1 + 9, 4096) == 0 && got == 24, "no answer to a policy");
-	CHECK(credential_word(out + 4) == 1 && credential_word(out + 16) == 4 &&
-	    credential_word(out + 8) == (credential_word(out) ? 2u : 0u), "a requirement iOS cannot read");
-	return credential_word(out) != 0;
+	CHECK(send(CREDENTIAL_VERIFY, in, 16 + strlen(policy) + 1 + 9, 4096) == 0, "no answer to a policy");
+	return answered();
+}
+
+/* a key's condition, as coreauthd asks for it: true, or { name: value } */
+static int32_t
+condition(const uint8_t *id, const void *der, size_t length, size_t room)
+{
+	uint8_t in[16 + 4 + 200 + 4 + 2 + 9] = { 0 };
+
+	memcpy(in, id, 16);
+	credential_put_word(in + 16, (uint32_t)length);
+	memcpy(in + 20, der, length);
+	credential_put_word(in + 20 + length, 2);
+	memcpy(in + 24 + length, "od", 2);
+	return send(CREDENTIAL_CONDITION, in, 16 + 4 + length + 4 + 2 + 9, room);
+}
+
+/* The conditions apps put on what they keep in the keychain. */
+static void
+conditions(void)
+{
+	static const uint8_t yes[] = { 1, 1, 0xff }, no[] = { 1, 1, 0 };
+	static const uint8_t owner_[] = "\x31\x22\x30\x20\x0c\x03" "cpo" "\x0c\x19" "DeviceOwnerAuthentication";
+	static const uint8_t code[] = "\x31\x0a\x30\x08\x0c\x03" "cup" "\x01\x01\xff";
+	static const uint8_t finger[] = "\x31\x0a\x30\x08\x0c\x04" "cbio" "\x31\x00";
+	static const uint8_t both[] = "\x31\x14\x30\x08\x0c\x04" "cbio" "\x31\x00" "\x30\x08\x0c\x03" "cup" "\x01\x01\xff";
+	/* one of, or both of, a finger and the passcode */
+	uint8_t some[] = "\x31\x2a\x30\x28\x0c\x04" "ckon" "\x31\x20" "\x30\x08\x0c\x04" "cbio" "\x31\x00"
+	    "\x30\x08\x0c\x03" "cup" "\x01\x01\xff" "\x30\x0a\x0c\x05" "pkofn" "\x02\x01\x01";
+	static const uint8_t strange[] = "\x31\x0a\x30\x08\x0c\x03" "cxx" "\x01\x01\xff";
+	uint8_t id[16], other[16], lie[sizeof(owner_)];
+
+#define ASK(id_, bytes) (condition(id_, bytes, sizeof(bytes) - 1, 4096) == 0 && answered())
+	create(id);
+	create(other);
+	CHECK(condition(id, yes, sizeof(yes), 4096) == 0 && answered(), "always, and not now");
+	CHECK(condition(id, no, sizeof(no), 4096) < 0, "never, and answered");
+	CHECK(!ASK(id, owner_) && credential_word(out + 4) == 1 && !ASK(id, code) && !ASK(id, some), "met with nothing");
+	CHECK(add(id, 2, "123456") == 0 && !ASK(id, owner_), "met by any passcode");
+	CHECK(credential_passcode_was_right(&store, id, now), "found right");
+	CHECK(ASK(id, owner_) && ASK(id, code) && ASK(id, some), "not met by the right one");
+	CHECK(!ASK(other, owner_) && !ASK(other, code), "met in another context");
+	CHECK(!ASK(id, finger) && credential_word(out + 4) == 3 && !ASK(id, both), "a passcode for a finger");
+	some[sizeof(some) - 2] = 2;
+	CHECK(!ASK(id, some) && credential_word(out + 4) == 3, "one of two is not both");
+	some[sizeof(some) - 2] = 0;
+	CHECK(condition(id, some, sizeof(some) - 1, 4096) < 0, "none of two asked for");
+	CHECK(condition(id, strange, sizeof(strange) - 1, 4096) < 0, "a condition nobody knows is answered");
+	CHECK(condition(id, owner_, sizeof(owner_) - 1, 23) < 0 && condition(id, finger, sizeof(finger) - 1, 240) < 0, "no room");
+	for (size_t cut = 0; cut < sizeof(owner_) - 1; cut++) {
+		CHECK(condition(id, owner_, cut, 4096) < 0, "cut to %zu", cut);
+	}
+	for (size_t at = 0; at < sizeof(owner_) - 1; at++) {
+		memcpy(lie, owner_, sizeof(owner_));
+		lie[at] ^= 0x81;
+		(void)condition(id, lie, sizeof(owner_) - 1, 4096);     /* (nothing read beyond its end) */
+	}
+	now += CREDENTIAL_GOOD_FOR + 1;
+	CHECK(!ASK(id, owner_), "met for ever");
+#undef ASK
 }
 
 /* The lengths the library insists on, to the byte. */
@@ -176,6 +244,7 @@ policy(void)
 	CHECK(met(id, "BiometricRatchetAuthentication") && !met(other, "BiometricRatchetAuthentication"), "Settings', to change one");
 	CHECK(!met(id, "DeviceOwnerAuthenticationWithBiometrics") && !met(id, "TouchIDOnly") && !met(id, "OwnerWithWatch") &&
 	    !met(id, "FaceID") && !met(id, ""), "a passcode for a finger");
+	CHECK(!met(id, "DeviceOwnerAuthenticationWithBiometrics") && credential_word(out + 4) == 3, "iOS is not told that it wants a finger");
 	CHECK(about(CREDENTIAL_CONTAINS, id, 1, 0, 4) == 0 && credential_word(out) == 1, "found right, and not there");
 	now += CREDENTIAL_GOOD_FOR;
 	CHECK(met(id, plain), "over too soon");
@@ -482,7 +551,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "lengths", lengths }, { "policy", policy }, { "purposes", purposes }, { "data", data }, { "gone", gone },
+		{ "lengths", lengths }, { "policy", policy }, { "conditions", conditions }, { "purposes", purposes }, { "data", data }, { "gone", gone },
 		{ "seal", seal }, { "sealed", sealed }, { "pools", pools }, { "ratchet", ratchet },
 	};
 

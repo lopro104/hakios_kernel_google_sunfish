@@ -389,10 +389,13 @@ F:	drivers/iokit/MiniAppleKeyStore.cpp
 F:	drivers/iokit/MiniCredentialManager.cpp
 F:	drivers/iokit/credential_core.h
 F:	drivers/iokit/credential_seal.h
+F:	drivers/iokit/der_core.h
 F:	drivers/iokit/MiniFairPlay.cpp
+F:	drivers/iokit/refkey_core.h
 T:	workbench/credential_test.c
 T:	workbench/minicrypto_test.c
 T:	workbench/passcode_test.c
+T:	workbench/refkey_test.c
 
 STORAGE
 F:	drivers/board/ufs.c

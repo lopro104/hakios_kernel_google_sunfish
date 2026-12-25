@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "credential_seal.h"
+#include "der_core.h"
 
 #define CREDENTIAL_MAGIC        0x53435244u     /* a command's first word */
 #define CREDENTIAL_HEADER       8               /* magic, command, two bytes, version */
@@ -57,6 +58,7 @@ enum {
 	CREDENTIAL_SHARE        = 0x13,         /* id: it is about to be handed to another program */
 	CREDENTIAL_PROBE        = 0x16,
 	CREDENTIAL_GET_VARIABLE = 0x19,         /* which; out: its bytes */
+	CREDENTIAL_CONDITION    = 0x20,         /* id, length, a key's condition, length, the operation, ...; out: as VERIFY */
 	CREDENTIAL_CREATE       = 0x24,         /* out 21: id, a byte, a number for the logs */
 	CREDENTIAL_OPEN         = 0x25,         /* id; out 9: known, a byte, the number */
 	CREDENTIAL_SET_DATA     = 0x28,         /* id, type, length, data, parameters */
@@ -64,6 +66,10 @@ enum {
 	CREDENTIAL_CONTROL      = 0x33,         /* no id, parameters, length, words: whose, what, ...; out: length, bytes */
 	CREDENTIAL_CREATE_KEPT  = 0x34,         /* as CREATE, a context iOS does not count as disposable */
 };
+
+/* how much more there is to a requirement of a kind (Apple's _Util_AllocRequirement) */
+#define CREDENTIAL_REQUIREMENT_PASSCODE 4
+#define CREDENTIAL_REQUIREMENT_BIOMETRY 221
 
 /* the variables known (coreauthd asks for them) */
 enum {
@@ -354,33 +360,156 @@ credential_says_none(struct credential_store *store, const uint8_t *id)
 	return context != NULL && context->none;
 }
 
+/* What it takes to meet something, the harder the higher. */
+enum credential_need {
+	CREDENTIAL_NEEDS_NOTHING,
+	CREDENTIAL_NEEDS_PASSCODE,
+	CREDENTIAL_NEEDS_BIOMETRY,              /* or another device: never met here */
+	CREDENTIAL_NEEDS_UNKNOWN,               /* not understood: never met, and said so */
+};
+
 /*
- * Whether a policy is one a passcode is enough for: not those that ask for a finger, a face or another device alone.
+ * What a policy asks for. A passcode is not enough for those that want a finger, a face or another device alone.
  * "BiometricRatchetAuthentication" is the owner's by any means as long as Stolen Device Protection is off, and it cannot be
  * on (credential_get_variable): Settings asks for it before a passcode is changed.
  */
-static inline bool
-credential_passcode_is_enough(const uint8_t *name, size_t length)
+static inline enum credential_need
+credential_policy_needs(const uint8_t *name, size_t length)
 {
 	static const char *const other[] = { "Biometr", "TouchID", "FaceID", "Watch", "Companion" };
 	static const char *const enough[] = { "Passcode", "BiometricRatchet" };
-	bool asks_other = false;
+	enum credential_need need = length > 0 ? CREDENTIAL_NEEDS_PASSCODE : CREDENTIAL_NEEDS_UNKNOWN;
 
 	for (size_t at = 0; at < length; at++) {
 		for (size_t i = 0; i < sizeof(enough) / sizeof(enough[0]); i++) {
 			size_t n = strlen(enough[i]);
 
 			if (length - at >= n && memcmp(name + at, enough[i], n) == 0) {
-				return true;
+				return CREDENTIAL_NEEDS_PASSCODE;
 			}
 		}
 		for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
 			size_t n = strlen(other[i]);
 
-			asks_other |= length - at >= n && memcmp(name + at, other[i], n) == 0;
+			if (length - at >= n && memcmp(name + at, other[i], n) == 0) {
+				need = CREDENTIAL_NEEDS_BIOMETRY;
+			}
 		}
 	}
-	return length > 0 && !asks_other;
+	return need;
+}
+
+static inline enum credential_need credential_condition_needs(struct der condition, bool inner);
+
+/* One of a condition's parts: "cpo" a policy's name, "cup" the passcode, "cbio" a finger or face, "ckon" some of several. */
+static inline enum credential_need
+credential_part_needs(struct der name, struct der value, bool inner)
+{
+	struct der inside;
+	bool yes;
+
+	if (der_is(name, "cpo") && der_only(value, DER_TEXT, &inside)) {
+		return credential_policy_needs(inside.bytes, inside.length);
+	}
+	if (der_is(name, "cup") && der_bool(value, &yes) && yes) {
+		return CREDENTIAL_NEEDS_PASSCODE;
+	}
+	if (der_is(name, "cbio") || der_is(name, "cwtch")) {
+		return CREDENTIAL_NEEDS_BIOMETRY;
+	}
+	if (der_is(name, "ckon") && !inner) {
+		struct der from, key, at, many;
+		bool broken = false;
+		uint32_t wanted, free_ = 0, passcode = 0;
+
+		if (!der_find(value, "pkofn", &many) || !der_number(many, &wanted) || wanted == 0 ||
+		    !der_only(value, DER_SET, &from)) {
+			return CREDENTIAL_NEEDS_UNKNOWN;
+		}
+		while (der_entry(&from, &key, &at, &broken)) {
+			if (!der_is(key, "pkofn")) {
+				enum credential_need need = credential_part_needs(key, at, true);
+
+				free_ += need == CREDENTIAL_NEEDS_NOTHING;
+				passcode += need == CREDENTIAL_NEEDS_PASSCODE;
+			}
+		}
+		return broken ? CREDENTIAL_NEEDS_UNKNOWN : free_ >= wanted ? CREDENTIAL_NEEDS_NOTHING :
+		       free_ + passcode >= wanted ? CREDENTIAL_NEEDS_PASSCODE : CREDENTIAL_NEEDS_BIOMETRY;
+	}
+	return CREDENTIAL_NEEDS_UNKNOWN;
+}
+
+/*
+ * What the condition on a key asks for, as an app gave it with a secret in the keychain (SecAccessControl): true, or a
+ * dictionary all of whose parts have to be met.
+ */
+static inline enum credential_need
+credential_condition_needs(struct der condition, bool inner)
+{
+	enum credential_need most = CREDENTIAL_NEEDS_NOTHING;
+	struct der from, name, value;
+	bool broken = false, yes;
+
+	if (der_bool(condition, &yes)) {
+		return yes ? CREDENTIAL_NEEDS_NOTHING : CREDENTIAL_NEEDS_UNKNOWN;
+	}
+	if (!der_only(condition, DER_SET, &from) || from.length == 0) {
+		return CREDENTIAL_NEEDS_UNKNOWN;
+	}
+	while (der_entry(&from, &name, &value, &broken)) {
+		enum credential_need need = credential_part_needs(name, value, inner);
+
+		most = need > most ? need : most;
+	}
+	return broken ? CREDENTIAL_NEEDS_UNKNOWN : most;
+}
+
+/* For the key store: is a condition met in the context an app's request came with (none: NULL)? */
+static inline bool
+credential_condition_met(struct credential_store *store, const uint8_t *id, struct der condition, uint64_t now)
+{
+	struct credential_context *context = id != NULL ? credential_find(store, id) : NULL;
+
+	if (context != NULL) {
+		credential_age(context, now);
+	}
+	switch (credential_condition_needs(condition, false)) {
+	case CREDENTIAL_NEEDS_NOTHING:
+		return true;
+	case CREDENTIAL_NEEDS_PASSCODE:
+		return context != NULL && context->right;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Met or not, and the requirement: its kind, whether that is there, a word, how much more there is to it, and that. The
+ * library insists on the length of each kind. With a finger as the kind LocalAuthentication looks for the sensor itself,
+ * and tells the app that there is none.
+ */
+static inline int32_t
+credential_answer(struct credential_store *store, struct credential_call *call, enum credential_need need, bool met)
+{
+	uint32_t kind = need == CREDENTIAL_NEEDS_BIOMETRY ? CREDENTIAL_TYPE_BIOMETRY : CREDENTIAL_TYPE_PASSCODE_RIGHT;
+	uint32_t more = kind == CREDENTIAL_TYPE_BIOMETRY ? CREDENTIAL_REQUIREMENT_BIOMETRY : CREDENTIAL_REQUIREMENT_PASSCODE;
+
+	if (call->out_room < 20 + more) {
+		return CREDENTIAL_UNSUPPORTED;
+	}
+	if (met) {
+		store->met++;
+	} else {
+		store->not_met++;
+	}
+	memset(call->out, 0, 20 + more);
+	credential_put_word(call->out, met);
+	credential_put_word(call->out + 4, kind);
+	credential_put_word(call->out + 8, met ? 2 : 0);
+	credential_put_word(call->out + 16, more);
+	call->out_length = 20 + more;
+	return CREDENTIAL_OK;
 }
 
 static inline struct credential_context *
@@ -748,7 +877,7 @@ credential_command(struct credential_store *store, struct credential_call *call)
 	struct credential_context *context;
 	uint32_t type;
 	size_t length;
-	bool met;
+	enum credential_need need;
 
 	call->out_length = 0;
 	credential_age_data(store, call->now);
@@ -792,6 +921,7 @@ credential_command(struct credential_store *store, struct credential_call *call)
 		return credential_control(call);
 	case CREDENTIAL_DELETE:
 	case CREDENTIAL_VERIFY:
+	case CREDENTIAL_CONDITION:
 	case CREDENTIAL_CONTAINS:
 	case CREDENTIAL_REMOVE_VALUE:
 	case CREDENTIAL_REMOVE_TYPE:
@@ -837,25 +967,29 @@ credential_command(struct credential_store *store, struct credential_call *call)
 		return CREDENTIAL_OK;
 	case CREDENTIAL_VERIFY:
 		/* (a policy with no context to meet it in is not met, which is an answer) */
-		if (call->out_room < 24) {
-			return CREDENTIAL_UNSUPPORTED;
-		}
 		for (length = 0; CREDENTIAL_ID + length < call->in_length && call->in[CREDENTIAL_ID + length] != 0; length++) {
 		}
-		met = context != NULL && CREDENTIAL_ID + length < call->in_length && context->right &&
-		    credential_passcode_is_enough(call->in + CREDENTIAL_ID, length);
-		if (met) {
-			store->met++;
-		} else {
-			store->not_met++;
+		need = credential_policy_needs(call->in + CREDENTIAL_ID, length);
+		return credential_answer(store, call, need, need == CREDENTIAL_NEEDS_PASSCODE && context != NULL && context->right &&
+		    CREDENTIAL_ID + length < call->in_length);
+	case CREDENTIAL_CONDITION: {
+		struct der condition;
+
+		if (call->in_length < CREDENTIAL_ID + 4) {
+			return CREDENTIAL_UNSUPPORTED;
 		}
-		memset(call->out, 0, 24);
-		credential_put_word(call->out, met);
-		credential_put_word(call->out + 4, CREDENTIAL_TYPE_PASSCODE_RIGHT);     /* what it asks for */
-		credential_put_word(call->out + 8, met ? 2 : 0);                        /* and whether that is there */
-		credential_put_word(call->out + 16, 4);         /* the length of what this kind says more (the library insists) */
-		call->out_length = 24;
-		return CREDENTIAL_OK;
+		condition.bytes = call->in + CREDENTIAL_ID + 4;
+		condition.length = credential_word(call->in + CREDENTIAL_ID);
+		if (condition.length > call->in_length - CREDENTIAL_ID - 4) {
+			return CREDENTIAL_UNSUPPORTED;
+		}
+		need = credential_condition_needs(condition, false);
+		if (need == CREDENTIAL_NEEDS_UNKNOWN) {
+			return CREDENTIAL_UNSUPPORTED;
+		}
+		return credential_answer(store, call, need, need == CREDENTIAL_NEEDS_NOTHING ||
+		    (need == CREDENTIAL_NEEDS_PASSCODE && context != NULL && context->right));
+	}
 	default:
 		break;
 	}

@@ -35,8 +35,8 @@ needs its feature in the board's `features`.
 | --- | --- | --- |
 | `iokit/Kernel/MiniIOMobileFramebuffer.cpp` | The display driver family: swaps, vsync, scaling to the panel, software dimming, the Metal plug-in gate (`metal=1`). | any; `fb_scan` timing is **data** (`display-scan`, `display { }` intf1) |
 | `iokit/Kernel/MiniIOSurface.cpp` | IOSurface. | any |
-| `iokit/Kernel/MiniAppleKeyStore.cpp` | AppleKeyStore: a device without a passcode; with `passcode=1` the screen's passcode is set, tried and asked for here (`bsd/dev/board/passcode.c` keeps it). | any |
-| `iokit/Kernel/MiniCredentialManager.cpp` | AppleCredentialManager, for LocalAuthentication (`credential_core.h`): the contexts a passcode is typed into, and whether a policy is met in one. With `passcode=1` only. | any |
+| `iokit/Kernel/MiniAppleKeyStore.cpp` | AppleKeyStore: a device without a passcode; with `passcode=1` the screen's passcode is set, tried and asked for here (`bsd/dev/board/passcode.c` keeps it), and apps can keep secrets in the keychain that only come out after it (`refkey_core.h`, which says what that protects from and what it does not). | any |
+| `iokit/Kernel/MiniCredentialManager.cpp` | AppleCredentialManager, for LocalAuthentication (`credential_core.h`): the contexts a passcode is typed into, and whether a policy, or the condition on a keychain item, is met in one; that there is no finger or face to ask for. With `passcode=1` only. | any |
 | `iokit/Kernel/MiniIONetworkStack.cpp`, `BoardWLAN.cpp` | The registry entries by which Darwin finds network interfaces. | any |
 | `iokit/Kernel/MiniIOReport.cpp` | IOReportHub: libIOReport's subscriptions to the drivers' reports (IOReporter), and their samples and deltas. The display reports the swaps it showed, the late ones and the ones given up, in the Field category. | any |
 | `iokit/Kernel/BoardBattery.cpp` | The battery as Darwin looks for it (IOPMPowerSource). Fed by `board/battery.c` or the audio DSP. Says how long the charge lasts too (below). | any |

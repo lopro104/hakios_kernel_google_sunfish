@@ -33,6 +33,8 @@ size_t MiniCredentialSecret(const uint8_t * id, bool isNew, uint8_t * secret, si
 /* what was typed into it is that there is to be no passcode */
 bool MiniCredentialSaysNone(const uint8_t * id);
 void MiniCredentialPasscodeWasRight(const uint8_t * id);
+/* is a key's condition (DER, as the keychain has it) met in this context (NULL: none)? */
+bool MiniCredentialMeets(const uint8_t * id, const uint8_t * condition, size_t length);
 
 /* bsd/dev/board/passcode.c (that folder's headers are not seen from here) */
 extern "C" {
