@@ -1,13 +1,18 @@
 /*
  * The Pixel 4a's USB port as a USB device: the SM7150's Synopsys DWC3 (3.20a, high speed; 0xa600000, Qualcomm's wrapper
- * at 0xa6f8800, its PHY left as the boot loaders set it up) with one function: a vendor interface (ff/fe/02) with a pair
+ * at 0xa6f8800, its PHY left as the boot loaders set it up) with two functions: a vendor interface (ff/fe/02) with a pair
  * of bulk endpoints, which is how a computer's usbmuxd talks to an iPhone (usbmux_core.h: connections to iOS's own
- * servers on this phone's loopback). The computer sees nothing on the cable until a program of ours has opened
+ * servers on this phone's loopback), and a camera (ptp_core.h). The computer sees nothing on the cable until a program of ours has opened
  * /dev/hakios-usb and said who the phone is (userland/src/usb/main.c; HAKIOS_USB_ATTACH: the IDs and strings of the
  * device descriptor), and the phone goes from the bus when it closes the file.
  *
  *   usb_device=1   a look, reading only: the power domain, the clocks, the controller's state as it was left
  *   usb_device=2   /dev/hakios-usb, and the device while somebody has it open
+ *
+ * Three configurations, numbered as an iPhone's: 1 the camera alone, 2 the same (an iPhone has its sound there, we have
+ * none), 3 the camera and, after it, the multiplexor. Apple's driver for Windows (AppleUsb.inf, AppleLowerFilter.sys)
+ * takes the configuration the phone names (vendor request 0x45: 3) once iTunes' service runs, 1 until then, and looks for
+ * the multiplexor on interface 1 only; with a single configuration it finds nothing. usbmuxd takes the last one that has it.
  *
  * kern.hakios.usb says how it stands. /dev/hakios-usb is root's, one at a time.
  *
@@ -93,6 +98,7 @@ static const struct { const char *name; uint32_t at; } clocks[] = {
 #define GSNPSID                 0xc120
 #define GUSB2PHYCFG             0xc200
 #define   SUSPHY                (1u << 6)
+#define GTXFIFOSIZ(n)           (0xc300 + 4 * (n))      /* where an IN endpoint's FIFO starts, and its words */
 #define GEVNTADRLO              0xc400
 #define GEVNTADRHI              0xc404
 #define GEVNTSIZ                0xc408
@@ -142,6 +148,9 @@ static const struct { const char *name; uint32_t at; } clocks[] = {
 #define M_TRB(ep)               (0x1000 + 0x40 * (ep))
 #define M_SETUP                 0x1200
 #define M_CONTROL               0x1400          /* 512 bytes */
+#define M_PTP_RX                0x2000
+#define PTP_RX_SIZE             0x1000u
+#define M_PTP_TX                0x3000          /* PTP_OUT_MAX */
 #define M_RX(i)                 (0x4000 + RX_SIZE * (i))
 #define RX_SIZE                 0x4000u
 #define RX_BUFFERS              4u
@@ -153,6 +162,11 @@ static const struct { const char *name; uint32_t at; } clocks[] = {
 
 #define EP_OUT                  2u              /* 0x01, bulk, from the computer */
 #define EP_IN                   3u              /* 0x81, bulk, to it */
+#define PTP_OUT                 4u              /* 0x02, the camera's: bulk */
+#define PTP_IN                  5u              /* 0x82 */
+#define PTP_EVENTS              7u              /* 0x83, interrupt: we have none to tell */
+#define ENDPOINTS               8u
+#define CONFIGURATIONS          3u
 
 static LCK_GRP_DECLARE(usb_group, "hakios-usb");
 static LCK_MTX_DECLARE(usb_lock, &usb_group);
@@ -162,12 +176,13 @@ static vm_offset_t dwc, scratch, memory;
 static uint64_t memory_pa;
 static struct hakios_usb_identity identity;
 static bool opened, attached;                   /* the file; and who the phone is said */
-static bool running, configured;
+static bool running, configured;                /* (configured: with the multiplexor) */
+static uint8_t chosen;                          /* the configuration, 0: none */
 static bool suspended;                          /* the computer sleeps, or has put the port to sleep */
 static enum { CONTROL_SETUP, CONTROL_DATA, CONTROL_WAIT2, CONTROL_WAIT3, CONTROL_STATUS } control;
 static uint32_t event_at;
-static uint8_t resource[4];                     /* of each endpoint's transfer under way */
-static bool busy[4];
+static uint8_t resource[ENDPOINTS];                     /* of each endpoint's transfer under way */
+static bool busy[ENDPOINTS];
 static struct { uint32_t length, taken; bool full; } rx[RX_BUFFERS];
 static unsigned rx_arming, rx_reading;          /* the next buffer to fill, the next to read */
 static uint32_t host_count;                     /* the computer came or went, counted */
@@ -418,6 +433,53 @@ mux_free(void *p, uint32_t n)
 }
 
 #include "usbmux_core.h"
+#include "ptp_core.h"
+
+/* ---- the camera: one command, then its data, if any, and the response, each a transfer ---- */
+
+static struct ptp ptp;
+static uint32_t ptp_data, ptp_answer, ptp_at;   /* still to be sent, and where the response is */
+static bool ptp_empty;                          /* an empty packet has to end the data */
+
+static void
+ptp_go(void)
+{
+	if (chosen == 0 || busy[PTP_IN] || busy[PTP_OUT]) {
+		return;
+	}
+	if (ptp_data != 0) {
+		ptp_empty = ptp_data % 512 == 0;
+		(void)transfer(PTP_IN, M_PTP_TX, ptp_data, TRB_NORMAL);
+		ptp_data = 0;
+	} else if (ptp_empty) {
+		ptp_empty = false;
+		(void)transfer(PTP_IN, M_CONTROL, 0, TRB_NORMAL);
+	} else if (ptp_answer != 0) {
+		(void)transfer(PTP_IN, M_PTP_TX + ptp_at, ptp_answer, TRB_NORMAL);
+		ptp_answer = 0;
+	} else {
+		(void)transfer(PTP_OUT, M_PTP_RX, PTP_RX_SIZE, TRB_NORMAL);
+	}
+}
+
+static void
+ptp_came(void)
+{
+	const uint32_t length = PTP_RX_SIZE - MIN(left_of(PTP_OUT), PTP_RX_SIZE);
+
+	hakios_cache_flush(memory + M_PTP_RX, memory + M_PTP_RX + PTP_RX_SIZE);
+	ptp_answer = ptp_take(&ptp, (const uint8_t *)(memory + M_PTP_RX), length, (uint8_t *)(memory + M_PTP_TX), &ptp_data);
+	ptp_at = ptp_data;
+	ptp_go();
+}
+
+static void
+ptp_reset(void)
+{
+	ptp = (struct ptp){ .maker = identity.maker, .name = identity.name, .serial = identity.serial };
+	ptp_data = ptp_answer = 0;
+	ptp_empty = false;
+}
 
 /* everything that can be done now, both ways */
 static void
@@ -456,12 +518,17 @@ control_setup(void)
 static void
 host_gone(void)
 {
-	if (configured) {
-		configured = false;
-		transfer_end(EP_OUT);
-		transfer_end(EP_IN);
+	const bool had = configured;
+
+	configured = false;
+	chosen = 0;
+	for (unsigned ep = EP_OUT; ep < ENDPOINTS; ep++) {
+		transfer_end(ep);
+	}
+	if (had) {
 		HakiosUSBHost(false);
 	}
+	ptp_reset();
 	bzero(rx, sizeof(rx));
 	bzero(slot_used, sizeof(slot_used));
 	rx_arming = rx_reading = 0;
@@ -476,38 +543,107 @@ endpoint(unsigned ep, uint32_t type, uint32_t packet, bool again)
 {
 	const uint32_t fifo = (ep & 1) ? ep >> 1 : 0;
 
-	/* (events: transfer complete; on the control endpoint also "not ready", which asks for the status stage) */
+	/*
+	 * (events: transfer complete; on the control endpoint also "not ready", which asks for the status stage. The interval
+	 * of an interrupt endpoint: 2^9 of 125 us, as its descriptor says)
+	 */
 	return command(ep, SETEPCONFIG, type << 1 | packet << 3 | fifo << 17 | (again ? 2u << 30 : 0),
-	           1u << 8 | (ep < 2 ? 1u << 10 : 0) | ep << 25, 0) &&
+	           1u << 8 | (ep < 2 ? 1u << 10 : 0) | (type == 3 ? 9u << 16 : 0) | ep << 25, 0) &&
 	       (again || command(ep, SETTRANSFRESOURCE, 1, 0, 0));
 }
 
 static bool
-configure(void)
+configure(uint8_t which)
 {
+	const bool with_mux = which == CONFIGURATIONS;
+	uint32_t enabled = 3;
+
 	host_gone();
-	if (!command(0, DEPSTARTCFG | 2u << 16, 0, 0, 0) || !endpoint(EP_OUT, 2, 512, false) || !endpoint(EP_IN, 2, 512, false)) {
+	wr(DALEPENA, enabled);
+	if (which == 0) {
+		return true;
+	}
+	if (!command(0, DEPSTARTCFG | 2u << 16, 0, 0, 0)) {
 		return false;
 	}
-	(void)command(EP_OUT, CLEARSTALL, 0, 0, 0);
-	(void)command(EP_IN, CLEARSTALL, 0, 0, 0);
-	wr(DALEPENA, rd(DALEPENA) | 1u << EP_OUT | 1u << EP_IN);
-	configured = true;
-	rx_arm();
-	HakiosUSBHost(true);
+	for (unsigned ep = with_mux ? EP_OUT : PTP_OUT; ep < ENDPOINTS; ep++) {
+		if (ep == 6) {
+			continue;
+		}
+		if (!(ep == PTP_EVENTS ? endpoint(ep, 3, 64, false) : endpoint(ep, 2, 512, false))) {
+			return false;
+		}
+		(void)command(ep, CLEARSTALL, 0, 0, 0);
+		enabled |= 1u << ep;
+	}
+	wr(DALEPENA, enabled);
+	chosen = which;
+	configured = with_mux;
+	ptp_go();
+	if (with_mux) {
+		rx_arm();
+		HakiosUSBHost(true);
+	}
 	return true;
+}
+
+/*
+ * The computer begins this endpoint's packets at DATA0 again (after CLEAR_FEATURE or SET_INTERFACE), and so must we: a
+ * packet under way is sent anew, a camera's answer is forgotten.
+ */
+static void
+endpoint_again(unsigned ep)
+{
+	if (chosen == 0 || ep < EP_OUT || ep >= ENDPOINTS || ep == 6 || (!configured && ep < PTP_OUT)) {
+		return;
+	}
+	transfer_end(ep);
+	(void)command(ep, CLEARSTALL, 0, 0, 0);
+	if (ep == PTP_IN) {
+		ptp_data = ptp_answer = 0;
+		ptp_empty = false;
+	}
+	rx_arm();
+	tx_go();
+	ptp_go();
+}
+
+static uint32_t
+configuration_descriptor(uint8_t which, uint8_t *out)
+{
+	static const uint8_t camera[] = {
+		9, 4, 0, 0, 3, 6, 1, 1, 4,
+		7, 5, 0x82, 2, 0x00, 0x02, 0,
+		7, 5, 0x02, 2, 0x00, 0x02, 0,
+		7, 5, 0x83, 3, 0x40, 0x00, 10,
+	}, multiplexor[] = {
+		9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 6,
+		7, 5, 0x81, 2, 0x00, 0x02, 0,
+		7, 5, 0x01, 2, 0x00, 0x02, 0,
+	};
+	const bool with_mux = which == CONFIGURATIONS;
+	const uint8_t length = (uint8_t)(9 + sizeof(camera) + (with_mux ? sizeof(multiplexor) : 0));
+	const uint8_t head[9] = { 9, 2, length, 0, with_mux ? 2 : 1, which, with_mux ? 5 : 4, 0x80, 250 };     /* 500 mA */
+
+	memcpy(out, head, sizeof(head));
+	memcpy(out + 9, camera, sizeof(camera));
+	if (with_mux) {
+		memcpy(out + 9 + sizeof(camera), multiplexor, sizeof(multiplexor));
+	}
+	return length;
 }
 
 static uint32_t
 string_descriptor(unsigned which, uint8_t *out)
 {
-	const char *text = which == 1 ? identity.maker : which == 2 ? identity.name : which == 3 ? identity.serial : "";
+	const char *text = which == 1 ? identity.maker : which == 2 ? identity.name : which == 3 ? identity.serial :
+	    which == 4 ? "PTP" : which == 5 ? "PTP + Apple Mobile Device" : which == 6 ? "Apple USB Multiplexor" : "";
 	uint32_t n = 2;
 
 	if (which == 0) {
 		out[n++] = 0x09;                /* US English */
 		out[n++] = 0x04;
-	} else if (which > 3) {
+	} else if (which > 6) {
 		return 0;
 	}
 	for (; *text != 0 && n < 2 + 2 * 63; text++) {
@@ -523,16 +659,10 @@ string_descriptor(unsigned which, uint8_t *out)
 static void
 request(void)
 {
-	static const uint8_t configuration[32] = {
-		9, 2, 32, 0, 1, 1, 0, 0x80, 250,                /* one interface, 500 mA from the bus */
-		9, 4, 0, 0, 2, 0xff, 0xfe, 0x02, 0,
-		7, 5, 0x81, 2, 0x00, 0x02, 0,
-		7, 5, 0x01, 2, 0x00, 0x02, 0,
-	};
 	const uint8_t *s = (const uint8_t *)(memory + M_SETUP);
 	uint8_t *data = (uint8_t *)(memory + M_CONTROL);
 	uint8_t type, what;
-	uint16_t value, length;
+	uint16_t value, index, length;
 	uint32_t n = 0;
 	bool ok = true;
 
@@ -540,40 +670,50 @@ request(void)
 	type = s[0];
 	what = s[1];
 	value = (uint16_t)(s[2] | s[3] << 8);
+	index = (uint16_t)(s[4] | s[5] << 8);
 	length = (uint16_t)(s[6] | s[7] << 8);
-	bzero(data, 64);
+	bzero(data, 128);
 	if ((type & 0x60) == 0x40 && (type & 0x80) && what == 0x45) {
-		/* usbmuxd: which set of configurations is this? 3:3:3:0 is the first, the one with the mux alone */
+		/* usbmuxd: which set of configurations is this? 3:3:3:0 is the first. Windows: which one is wanted? The first byte */
 		data[0] = data[1] = data[2] = 3;
 		n = 4;
+	} else if (type == 0xa1 && what == 0x67 && chosen != 0) {       /* the camera: how does it stand? 4 bytes, well */
+		n = ptp_16(data, ptp_16(data, 0, 4), 0x2001);
+	} else if (type == 0x21 && what == 0x66 && chosen != 0) {       /* ... begin anew */
+		ptp_reset();
+		endpoint_again(PTP_IN);
 	} else if ((type & 0x60) != 0) {
 		ok = false;
 	} else if (what == 6 && (value >> 8) == 1) {    /* GET_DESCRIPTOR */
 		const uint8_t device[18] = { 18, 1, 0x00, 0x02, 0, 0, 0, 64, (uint8_t)identity.vendor, (uint8_t)(identity.vendor >> 8),
 			                     (uint8_t)identity.product, (uint8_t)(identity.product >> 8), (uint8_t)identity.release,
-			                     (uint8_t)(identity.release >> 8), 1, 2, 3, 1 };
+			                     (uint8_t)(identity.release >> 8), 1, 2, 3, CONFIGURATIONS };
 
 		memcpy(data, device, n = sizeof(device));
 	} else if (what == 6 && (value >> 8) == 2) {
-		memcpy(data, configuration, n = sizeof(configuration));
+		ok = (value & 0xff) < CONFIGURATIONS;
+		n = ok ? configuration_descriptor((uint8_t)((value & 0xff) + 1), data) : 0;
 	} else if (what == 6 && (value >> 8) == 3) {
 		ok = (n = string_descriptor(value & 0xff, data)) != 0;
 	} else if (what == 5) {                         /* SET_ADDRESS (the controller waits for the status stage) */
 		wr(DCFG, (rd(DCFG) & ~(0x7fu << 3)) | (value & 0x7fu) << 3);
 	} else if (what == 9) {                         /* SET_CONFIGURATION */
-		if (value == 1) {
-			ok = configure();
-		} else {
-			host_gone();
-		}
+		ok = value <= CONFIGURATIONS && configure((uint8_t)value);
 	} else if (what == 8) {
-		data[0] = configured;
+		data[0] = chosen;
 		n = 1;
 	} else if (what == 0) {                         /* GET_STATUS */
 		n = 2;
 	} else if (what == 10) {                        /* GET_INTERFACE */
 		n = 1;
-	} else if (what != 1 && what != 3 && what != 11) {      /* (features and SET_INTERFACE: taken as they are) */
+	} else if (what == 1 && type == 2 && value == 0) {      /* CLEAR_FEATURE: an endpoint's halt */
+		endpoint_again((index & 0xfu) << 1 | (index >> 7 & 1));
+	} else if (what == 11) {                        /* SET_INTERFACE: each has one setting */
+		ok = value == 0 && index < (configured ? 2 : chosen != 0 ? 1 : 0);
+		for (unsigned ep = index == 0 ? PTP_OUT : EP_OUT; ok && ep < (index == 0 ? ENDPOINTS : PTP_OUT); ep++) {
+			endpoint_again(ep);
+		}
+	} else if (what != 1 && what != 3) {            /* (other features: taken as they are) */
 		ok = false;
 	}
 	if (!ok || (length != 0 && !(type & 0x80))) {   /* (no request of ours brings data) */
@@ -615,7 +755,7 @@ event(uint32_t e)
 		}
 		return;
 	}
-	if (ep > EP_IN) {
+	if (ep >= ENDPOINTS) {
 		return;
 	}
 	if (type == 1) {                        /* the transfer is done */
@@ -643,6 +783,10 @@ event(uint32_t e)
 				tx_count--;
 				tx_go();
 			}
+		} else if (ep == PTP_OUT && chosen != 0) {
+			ptp_came();
+		} else if (ep == PTP_IN && chosen != 0) {
+			ptp_go();
 		} else if (ep < 2 && control == CONTROL_SETUP) {
 			request();
 		} else if (ep < 2 && control == CONTROL_DATA) {
@@ -820,6 +964,7 @@ start(void)
 	hakios_cache_flush(memory, memory + M_RX(0));
 	bzero(busy, sizeof(busy));
 	configured = suspended = false;
+	chosen = 0;
 	event_at = 0;
 	wr(GUSB2PHYCFG, rd(GUSB2PHYCFG) & ~SUSPHY);
 	wr(GEVNTADRLO, (uint32_t)(memory_pa + M_EVENTS));
@@ -986,9 +1131,9 @@ usb_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int ar
 {
 	char text[600];
 
-	snprintf(text, sizeof(text), "%s; %s; %s, port %s, %s, %s, started %u times, hosts %u, %llu bytes in, %llu out", found[0] ? found :
+	snprintf(text, sizeof(text), "%s; %s; %s, port %s, %s, %s (%u), started %u times, hosts %u, %llu bytes in, %llu out", found[0] ? found :
 	    "off (boot-arg usb_device)", phy_was[0] ? phy_was : "PHY not looked at", opened ? "open" : "not open", hakios_pm6150_port_in_use() ? "in use" : "free",
-	    running ? "running" : "stopped", !configured ? "not configured" : suspended ? "configured by a computer that sleeps" : "configured by a computer", starts, host_count, bytes_in,
+	    running ? "running" : "stopped", chosen == 0 ? "not configured" : suspended ? "configured by a computer that sleeps" : "configured by a computer", chosen, starts, host_count, bytes_in,
 	    bytes_out);
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
@@ -1005,7 +1150,7 @@ extern void hakios_stay_awake_add(bool (*reason)(void));        /* battery.c */
 static bool
 usb_in_use(void)
 {
-	return usb_awake != 0 && configured && !suspended;
+	return usb_awake != 0 && chosen != 0 && !suspended;
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, usb_state, "A", "the USB port as a device");
@@ -1040,8 +1185,8 @@ usb_go(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		return;
 	}
 	scratch += QSCRATCH_HS_PHY_CTRL & 0x3fffu;
-	snprintf(found, sizeof(found), "DWC3 %#x, GCTL %#x, PHY %#x, DCFG %#x, DCTL %#x, DSTS %#x, session %#x", rd(GSNPSID), rd(GCTL),
-	    rd(GUSB2PHYCFG), rd(DCFG), rd(DCTL), rd(DSTS), *(volatile uint32_t *)scratch);
+	snprintf(found, sizeof(found), "DWC3 %#x, GCTL %#x, PHY %#x, DCFG %#x, DCTL %#x, DSTS %#x, session %#x, fifos %#x %#x %#x", rd(GSNPSID), rd(GCTL),
+	    rd(GUSB2PHYCFG), rd(DCFG), rd(DCTL), rd(DSTS), *(volatile uint32_t *)scratch, rd(GTXFIFOSIZ(1)), rd(GTXFIFOSIZ(2)), rd(GTXFIFOSIZ(3)));
 	say("usb: %s\n", found);
 	if (steps < 2) {
 		return;
