@@ -1434,6 +1434,98 @@ apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size)
 }
 
 int
+apfs_fs_punch(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len)
+{
+	uint32_t bs = v->w->bs;
+	struct stream s;
+	struct extents ex;
+	struct ino i;
+	uint64_t end, sparse = 0;
+	int err;
+
+	if (off % bs != 0 || len % bs != 0 || len > UINT64_MAX - off) {
+		return EINVAL;
+	}
+	op_begin(v);
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return op_end(v, err);
+	}
+	if ((err = file_stream(v, &i, &s)) != 0) {
+		goto out;
+	}
+	if (len == 0) {
+		goto out;
+	}
+	end = off + len;
+	if ((err = extents_read(v, s.id, &ex)) != 0) {
+		goto out;
+	}
+	for (uint32_t k = 0; k < ex.n; k++) {
+		const struct extent *e = &ex.e[k];
+		uint64_t first, last;
+
+		if (e->logical > UINT64_MAX - e->length) {
+			err = fail(v, EIO, "a file extent overflows");
+			break;
+		}
+		first = MAX(off, e->logical);
+		last = MIN(end, e->logical + e->length);
+		if (e->phys != 0 && last > first) {
+			if (last - first > UINT64_MAX - sparse) {
+				err = fail(v, EIO, "a punched range overflows");
+				break;
+			}
+			sparse += last - first;
+		}
+	}
+	if (err == 0 && i.sparse > UINT64_MAX - sparse) {
+		err = fail(v, EIO, "a file's sparse-byte count overflows");
+	}
+	for (uint32_t k = 0; k < ex.n && err == 0; k++) {
+		const struct extent *e = &ex.e[k];
+		uint64_t eend = e->logical + e->length;
+		uint64_t first = MAX(off, e->logical), last = MIN(end, eend);
+		uint64_t before, after, punched;
+
+		if (first >= last || e->phys == 0) {
+			continue;
+		}
+		before = (first - e->logical) / bs;
+		after = (eend - last) / bs;
+		punched = (last - first) / bs;
+		if ((err = ext_del(v, s.id, e->logical)) != 0) {
+			break;
+		}
+		if (before != 0 && (err = ext_put(v, s.id, e->logical, first - e->logical, e->phys)) != 0) {
+			break;
+		}
+		if ((err = ext_put(v, s.id, first, last - first, 0)) != 0) {
+			break;
+		}
+		if (after != 0 &&
+		    (err = ext_put(v, s.id, last, eend - last, e->phys + before + punched)) != 0) {
+			break;
+		}
+		if ((err = ref_del(v, e->phys)) != 0) {
+			break;
+		}
+		if ((before != 0 && (err = ref_put(v, e->phys, before, s.id)) != 0) ||
+		    (after != 0 && (err = ref_put(v, e->phys + before + punched, after, s.id)) != 0)) {
+			break;
+		}
+		err = apfs_w_free(v->w, e->phys + before, punched);
+	}
+	extents_free(&ex);
+	if (err == 0 && sparse != 0) {
+		i.sparse += sparse;
+		touch(v, &i, true);
+		err = ino_store(v, &i);
+	}
+out:
+	ino_free(v, &i);
+	return op_end(v, err);
+}
+
 int
 apfs_fs_grow(struct apfs_wvol *v, uint64_t id, uint64_t size)
 {

@@ -158,6 +158,9 @@ int apfs_fs_seek(struct apfs_wvol *v, uint64_t id, uint64_t off, bool hole, uint
 /* The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed) */
 int apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size);
 
+/* Deallocate whole blocks in [OFF, OFF + LEN); file length is unchanged */
+int apfs_fs_punch(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len);
+
 /* The length made SIZE when it is more, nothing else */
 int apfs_fs_grow(struct apfs_wvol *v, uint64_t id, uint64_t size);
 

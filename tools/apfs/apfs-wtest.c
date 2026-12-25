@@ -1206,6 +1206,37 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 				N2[nn] = (struct mname){ true, d, i, "" };
 				strcpy(N2[nn].name, name);
 				I2[d].children++;
+			} else if (what < 96) {                                 /* punch a hole */
+				int nm = n2_pick(APFS_DT_REG), i;
+				struct apfs_fs_inode before, after;
+				uint64_t blocks, off, len, removed = 0;
+
+				if (nm < 0 || I2[N2[nm].ino].size == 0) {
+					continue;
+				}
+				i = N2[nm].ino;
+				blocks = (I2[i].size + BS - 1) / BS;
+				off = (rnd() % blocks) * BS;
+				len = (1 + rnd() % 8) * BS;
+				CHECK(apfs_fs_stat(&v, I2[i].id, &before));
+				if (apfs_fs_punch(&v, I2[i].id, off + 1, BS) != EINVAL) {
+					fprintf(stderr, "op %d: unaligned punch was not rejected\n", op);
+					return 1;
+				}
+				for (uint64_t b = off / BS; b < (off + len) / BS && b * BS < before.alloced; b++) {
+					uint64_t p, run;
+
+					CHECK(apfs_fs_map(&v, I2[i].id, b, 1, false, &p, &run));
+					removed += p != 0;
+				}
+				CHECK(apfs_fs_punch(&v, I2[i].id, off, len));
+				memset(I2[i].data + off, 0, MIN(len, I2[i].size - off));
+				CHECK(apfs_fs_stat(&v, I2[i].id, &after));
+				if (after.size != before.size || after.alloced != before.alloced ||
+				    after.sparse != before.sparse + removed * BS) {
+					fprintf(stderr, "op %d: punch changed file accounting unexpectedly\n", op);
+					return 1;
+				}
 			} else if (what < 98) {                                 /* seek for data or a hole */
 				int nm = n2_pick(APFS_DT_REG), i;
 				uint64_t off, expected = 0, got = 0;
