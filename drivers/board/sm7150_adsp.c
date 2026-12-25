@@ -71,6 +71,7 @@
 #include <sys/ioccom.h>
 #include <kern/locks.h>
 #include "board.h"            /* hakios_board_has(): the Pixel 4a only */
+#include "one_reader.h"
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
@@ -3328,6 +3329,11 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	int error = reader_open("hakios-mic");
+
+	if (error != 0) {
+		return error;
+	}
 	mring_read = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
 	mring_primed = false;
 	mic_wanted = 1;
@@ -3339,6 +3345,7 @@ static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	mic_wanted = 0;
+	reader_close();
 	return 0;
 }
 

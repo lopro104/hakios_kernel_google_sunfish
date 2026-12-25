@@ -44,6 +44,7 @@
 #include <sys/errno.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/board/camera.h>
+#include "one_reader.h"
 
 /* ---- inlined imx363_regs.h (build copies only the .c into bsd/dev) ---- */
 /* Generated from sm7150-mainline drivers/media/i2c/imx363.c (binned 2016x1512, 642 Mbps/lane, 24 MHz, 4-lane). */
@@ -1873,12 +1874,13 @@ ring_thread(__unused void *parameter, __unused wait_result_t result)
 static int
 camdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
-    return 0;
+    return reader_open("hakios-camera");
 }
 
 static int
 camdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+    reader_close();
     return 0;
 }
 
@@ -1983,6 +1985,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 /*
  * HAKIOS_CAMERA_KEEP (camera_test's picture for the host): this phone's loader takes nothing back, so the picture goes
  * to /private/var/root/cam-keep-WxH-F.bin (F: 1 the frame's RAW10, 2 NV12, 3 BGRA; the bytes as given), for scp/ssh.
+ * For root only: it writes into root's directory with the kernel's rights.
  */
 static int
 camdev_keep(const struct hakios_camera_command *c, struct uio *uio)
@@ -1992,6 +1995,9 @@ camdev_keep(const struct hakios_camera_command *c, struct uio *uio)
     char path[96], line[160];
     int error;
 
+    if ((error = suser(kauth_cred_get(), NULL)) != 0) {
+        return error;
+    }
     if (c->bytes == 0 || c->d < 1 || c->d > 3 || c->a == 0 || c->b == 0 || (user_ssize_t)c->bytes > uio_resid(uio)) {
         return EINVAL;
     }
