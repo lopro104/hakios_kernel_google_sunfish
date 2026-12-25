@@ -910,6 +910,9 @@ IOMobileFramebuffer::publishModes(void)
 	setProperty("DisplayWidth", fWidth, 32);
 	setProperty("DisplayHeight", fHeight, 32);
 	setProperty("PixelClock", pixelClock, 64);
+	/* what the window server multiplies the brightness with, in 65536ths: read for every frame, and an error in the log
+	 * for every frame without it */
+	setProperty("Brightness_Scale", 0x10000, 32);
 	attributes->setObject("ProductAttributes", product);
 	setProperty("DisplayAttributes", attributes);
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &frameTicks);
