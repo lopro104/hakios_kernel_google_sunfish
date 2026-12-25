@@ -67,6 +67,8 @@ a comment beside it in the code. This page is the map.
 - Exec: arm64e binaries accepted on arm64 CPUs; libraries inserted into programs by name
   (`kern.exec_inject`, 4096 bytes); boot-arg `exec_swap=NAME:PATH` runs another file in a program's place.
 - Privileges an entitlement would grant are answered by the AMFI stand-in.
+- `csops(CS_OPS_ENTITLEMENTS_BLOB)` gives a program's entitlements from its signature (`kern_proc.c`): Apple's AMFI
+  makes an object of them that is not there here, and lockdownd took every caller for one without any.
 - Memory pressure thresholds counted from the memory there is, not from a window half taken by the RAM
   disk.
 - What Darwin 26 and 27 need that xnu-12377 lacks or does differently:
