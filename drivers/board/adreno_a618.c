@@ -3060,7 +3060,7 @@ uint64_t a618_gpu_address(uint64_t size);
 void a618_gpu_address_free(uint64_t address, uint64_t size);
 bool a618_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 void a618_gpu_mapped(void);
-void a618_gpu_unmap(uint64_t address, uint64_t size);
+bool a618_gpu_unmap(uint64_t address, uint64_t size);
 void a618_gpu_to_memory(void *start, uint64_t size);
 bool a618_gpu_done(uint32_t fence);
 uint32_t a618_gpu_last(void);
@@ -3180,7 +3180,8 @@ a618_gpu_mapped(void)
 	space_commit(&core_space);
 }
 
-void
+/* False: the SMMU did not say it had forgotten them, and the pages must stay the GPU's. */
+bool
 a618_gpu_unmap(uint64_t address, uint64_t size)
 {
 	uint32_t context = smmu_context(&core_space);
@@ -3189,10 +3190,21 @@ a618_gpu_unmap(uint64_t address, uint64_t size)
 		space_map(&core_space, address + offset, 0, 0);
 	}
 	space_commit(&core_space);
+	if (!gpu_kept) {
+		return true;            /* (the GPU given back: its SMMU's registers are not to be touched) */
+	}
 	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+	/* (the pages go back to the system once this returns: what the TLB held of them is gone first, 10 ms at most) */
 	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+		delay(10);
 	}
+	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
+		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and they "
+		    "stay its own\n", address, address + size);
+		return false;
+	}
+	return true;
 }
 
 /* Memory that the 3D core and a program both see: out of this processor's cache. */

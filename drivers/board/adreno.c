@@ -128,7 +128,7 @@ void a618_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned 
     uint32_t *refused);
 bool a618_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 void a618_gpu_mapped(void);
-void a618_gpu_unmap(uint64_t address, uint64_t size);
+bool a618_gpu_unmap(uint64_t address, uint64_t size);
 void a618_gpu_to_memory(void *start, uint64_t size);
 bool a618_gpu_done(uint32_t fence);
 uint32_t a618_gpu_last(void);
@@ -3717,8 +3717,7 @@ bool
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
 	if (gpu_is_a618()) {
-		a618_gpu_unmap(address, size);
-		return true;
+		return a618_gpu_unmap(address, size);
 	}
 	uint32_t context = smmu_context(&core_space);
 

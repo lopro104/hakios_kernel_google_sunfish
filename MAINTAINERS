@@ -186,6 +186,7 @@ F:	components/metal/
 F:	drivers/board/adreno_a618.c
 F:	drivers/board/cmdpanel.c
 F:	drivers/board/sm7150_venus.c
+F:	drivers/board/sm7150_venus_enc.h
 F:	drivers/iokit/BoardVideo.cpp
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
