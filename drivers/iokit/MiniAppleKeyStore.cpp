@@ -398,6 +398,21 @@ wrapMix(uint8_t * bytes, size_t length)
 	}
 }
 
+/*
+ * A key of a class for an open phone only, while it is locked: securityd tells the app that its item cannot be had now.
+ * Those for after the first unlock are not held back before it: Wi-Fi and calls work after a restart, then, and nothing
+ * is lost, as nothing here is encrypted with a passcode.
+ */
+static bool
+classShut(uint64_t class_)
+{
+	struct refkey_host host = {};
+
+	host.passcode = true;
+	host.locked = board_passcode_on() && board_passcode_keys_shut();
+	return refkey_class_allows(&host, (uint32_t) class_) == REFKEY_LOCKED;
+}
+
 /* A structure answer; a big buffer on the other side arrives as a memory descriptor. */
 IOReturn
 AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length)
@@ -485,7 +500,7 @@ AppleKeyStoreUserClient::referenceKey(IOExternalMethodArguments * args)
 		read_random(random, sizeof(random));
 		board_passcode_state(state);
 		host.passcode = state[1] != 3;
-		host.locked = state[1] == 1;
+		host.locked = board_passcode_keys_shut() != 0;
 		host.met = referenceKeyMet;
 		host.random = random;
 		host.crypto = &crypto;
@@ -685,6 +700,9 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		if (args->structureInput == NULL || length == 0 || length > 64 || args->scalarInputCount < 2) {
 			return kIOReturnBadArgument;
 		}
+		if (classShut(args->scalarInput[1])) {
+			return REFKEY_LOCKED;
+		}
 		/* (the class as the wrapped key keeps it: its low byte) */
 		if ((uint8_t)args->scalarInput[1] == kAKSClassPasscodeOnly) {
 			board_passcode_state(state);
@@ -718,6 +736,9 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		/* a key wrapped for one class is not given out to a caller that asks for it under another */
 		if (args->scalarInputCount >= 2 && wrapped[4] != (uint8_t)args->scalarInput[1]) {
 			return kIOReturnNotPermitted;
+		}
+		if (classShut(wrapped[4])) {
+			return REFKEY_LOCKED;
 		}
 		memcpy(key, wrapped + 8, length - 8);
 		wrapMix(key, length - 8);

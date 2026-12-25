@@ -110,6 +110,14 @@ told(void)
 	CHECK(passcode_flags(&p) == 4 && passcode_lock_state(&p) == 0, "open");
 	p.locked = true;
 	CHECK(passcode_flags(&p) == 5 && passcode_lock_state(&p) == 1, "locked");
+	/* the keychain's items for an open phone: out of reach at once after a start, a little later after a lock */
+	p.locked_at = 0;
+	CHECK(passcode_keys_shut(&p, 1), "open after a start");
+	p.locked_at = 500;
+	CHECK(!passcode_keys_shut(&p, 500) && !passcode_keys_shut(&p, 509) && passcode_keys_shut(&p, 510), "the seconds after a lock");
+	p.locked = false;
+	CHECK(!passcode_keys_shut(&p, 9999) && !passcode_keys_shut(&none, 9999), "shut while open");
+	p.locked = true;
 }
 
 /* The record: read back as it was written, locked, with no more to wait than a restart takes. */

@@ -41,6 +41,7 @@
 int board_passcode_on(void);
 void board_passcode_state(uint32_t state[4]);
 void board_passcode_lock(void);
+int board_passcode_keys_shut(void);
 int board_passcode_check(const void *passcode, uint32_t length, int unlock);
 int board_passcode_change(const void *old, uint32_t old_length, const void *passcode, uint32_t length, int later);
 int board_passcode_prepared(int keep);
@@ -250,11 +251,23 @@ board_passcode_lock(void)
 	changed = board_passcode_on() && passcode_now.known == PASSCODE_SET && !passcode_now.locked;
 	if (changed) {
 		passcode_now.locked = true;
+		passcode_now.locked_at = passcode_seconds();
 	}
 	lck_mtx_unlock(&passcode_lock);
 	if (changed) {
 		board_passcode_changed();
 	}
+}
+
+/* the keychain items for an open phone only are out of reach */
+int
+board_passcode_keys_shut(void)
+{
+	struct passcode copy = passcode_copy();
+	int shut = passcode_keys_shut(&copy, passcode_seconds());
+
+	memset_s(&copy, sizeof(copy), 0, sizeof(copy));
+	return shut;
 }
 
 /* passcode_try_lock held */

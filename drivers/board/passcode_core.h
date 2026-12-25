@@ -32,6 +32,7 @@
 #define PASSCODE_ROUNDS_LEAST   1000
 #define PASSCODE_ROUNDS_MOST    10000000
 #define PASSCODE_RECORD         160     /* bytes of the record */
+#define PASSCODE_KEYS_STAY    10       /* seconds */
 #define PASSCODE_WAIT_RESTART   60      /* seconds to wait after a restart, at most */
 #define PASSCODE_FAILURES_TOLD  9       /* iOS is told of no more: from ten on it takes the phone for one to be erased */
 
@@ -53,6 +54,7 @@ enum passcode_known {
 struct passcode {
 	enum passcode_known known;
 	bool locked;
+	uint64_t locked_at;             /* seconds; 0: since the phone started */
 	uint32_t rounds;
 	uint8_t salt[PASSCODE_SALT];
 	uint8_t key[PASSCODE_KEY];
@@ -84,6 +86,16 @@ static inline bool
 passcode_is_locked(const struct passcode *p)
 {
 	return p->known == PASSCODE_SET && p->locked;
+}
+
+/*
+ * Whether the keychain items that are only for an open phone are out of reach. As on Apple's phones a little after the
+ * screen was locked, so that an app can still put away what it was at.
+ */
+static inline bool
+passcode_keys_shut(const struct passcode *p, uint64_t now)
+{
+	return passcode_is_locked(p) && (p->locked_at == 0 || now - p->locked_at >= PASSCODE_KEYS_STAY);
 }
 
 static inline uint32_t

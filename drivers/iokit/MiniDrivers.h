@@ -42,6 +42,8 @@ int board_passcode_on(void);
 /* the flags iOS reads; the lock state: 0 open, 1 locked, 3 no passcode; the wrong tries; the seconds until one is taken */
 void board_passcode_state(uint32_t state[4]);
 void board_passcode_lock(void);
+/* what the keychain keeps for an open phone only is out of reach: some seconds after it was locked */
+int board_passcode_keys_shut(void);
 /* 0 right, EAUTH wrong, EBUSY to wait first, EINVAL too long */
 int board_passcode_check(const void * passcode, uint32_t length, int unlock);
 /* later: only prepared, for board_passcode_prepared(): 1 it is the passcode now, 0 nothing comes of it */
