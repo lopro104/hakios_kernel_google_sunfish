@@ -519,40 +519,6 @@ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, _
 {
 }
 
-/*
- * The encoders. A film's is the phone's video hardware (components/video/video_encoder.c, as in videocodecd: the capture
- * graph's sessions are this process's own). A photograph's: HEIC is HEVC, and VideoToolbox here has only the iPhone's.
- * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
- * registered here, as the codec registers its decoder.
- */
-extern void hakios_video_encoder_register(void);
-
-static void
-register_hevc_encoder(void)
-{
-	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
-	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
-	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
-	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
-	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
-	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
-	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
-
-	if (create == NULL || register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
-		say("hakios: cameracaptured: no software HEVC encoder to register\n");
-		return;
-	}
-	const void *keys[] = { *id_key, *name_key, *hardware_key };
-	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"), CFSTR("HEVC (VCPHEVC, software)"),
-		kCFBooleanFalse };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	int status = register_encoder('hvc1', info, create);
-
-	CFRelease(info);
-	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
-}
-
 static bool
 replace_class_method(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
 {
@@ -614,8 +580,6 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
-	hakios_video_encoder_register();
-	register_hevc_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 

@@ -356,6 +356,11 @@ if [ -f "$OBJ/HakiosVideo" ]; then
 		[ -f "$f" ] && cp "$f" "$T/videodecoders/"
 	done
 fi
+# ... and its encoders, the same way (the system's directory is empty: components/video/encoder_plugin.c)
+if [ -f "$OBJ/HakiosVideoEncoder" ]; then
+	mkdir -p "$T/videoencoders"
+	cp "$OBJ/HakiosVideoEncoder" "$T/videoencoders/ExampleIPB.videoencoder"
+fi
 # The audio server's plug-ins once the system image is the root (init binds this over its HAL directory): ours, as the
 # image links it, and Apple's Bluetooth one (BTAudioHALPlugin), which the image's pruning left out -- without it audio
 # cannot go to Bluetooth headphones or speakers (bt=2)
@@ -655,8 +660,9 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
-# videocodecd: an HEVC encoder, for every picture an app or the system writes as HEIC (src: components/media/inject_videocodecd.c)
-echo "/hakios/lib/libhakios-videocodecd.dylib videocodecd" >> $T/etc/inject.conf
+# Services that encode video or ask for an encoder, on a system image without /System/Library/VideoEncoders: films, HEIC,
+# the movie writer, screen recording (src: components/video/encoder_plugin.c)
+echo "/hakios/lib/libhakios-encoders.dylib cameracaptured videocodecd mediaplaybackd replayd" >> $T/etc/inject.conf
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of

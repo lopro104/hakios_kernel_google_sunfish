@@ -1,9 +1,8 @@
 /*
  * VideoToolbox's encoder for the phone's video hardware: H.264 and HEVC (8 bits, 4:2:0) by the kernel's HakiosVideo service
  * (drivers/iokit/BoardVideo.cpp, selectors 3 and 6 to 9; the SM7150's Venus: drivers/board/sm7150_venus_enc.h), for the
- * camera's films, screen recording and any app that writes a video. It is part of libhakios-videocodecd.dylib
- * (components/media/inject_videocodecd.c: videocodecd encodes for the others) and of libhakios-capture.dylib
- * (components/camera/src/inject_capture.c: cameracaptured encodes its own).
+ * camera's films, screen recording and any app that writes a video. It is part of ExampleIPB.videoencoder
+ * (encoder_plugin.c), which VideoToolbox loads in every process.
  *
  * VideoToolbox takes hardware encoders first, whatever their rating, and goes on to the next one when a session does not
  * start: a size the core does not take is declined there. What shows only later -- a profile the core has not (10 bits), or

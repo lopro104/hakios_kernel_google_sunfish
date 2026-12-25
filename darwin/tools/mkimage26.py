@@ -534,6 +534,7 @@ def main():
         shutil.rmtree(WORK)
     os.makedirs(WORK)
     for d in ('dev', IMAGE_ROOT, 'private/var', 'private/preboot', 'private/etc', 'private/tmp', 'System/Library',
+              'System/Library/VideoEncoders',       # (empty in iOS too: init binds our encoders over it)
               'sbin', 'usr/lib', CACHE_DIR):
         os.makedirs(os.path.join(WORK, d), exist_ok=True)
     if stage0_root() != IMAGE_ROOT:

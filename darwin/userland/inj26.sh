@@ -90,9 +90,11 @@ $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/hakios-tweaktest.dyli
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhakios-console.dylib" "$RN/userland/console_log.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -framework ImageIO -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
-# videocodecd: Apple's software HEVC encoder, without which nothing can be written as HEIC (components/media/inject_videocodecd.c),
-# and the phone's video hardware as an H.264 and HEVC encoder (components/video/video_encoder.c; none without HakiosVideo)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-videocodecd.dylib -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/libhakios-videocodecd.dylib" "$RN/../components/media/inject_videocodecd.c" "$RN/../components/video/video_encoder.c"
+# VideoToolbox's encoders, as the decoder above: the phone's video hardware and Apple's software HEVC encoder behind it
+# (components/video/encoder_plugin.c; /System/Library/VideoEncoders/ExampleIPB.videoencoder)
+$DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/HakiosVideoEncoder" "$RN/../components/video/encoder_plugin.c" "$RN/../components/video/video_encoder.c"
+# ... the same for a system image without that directory, inserted into the services that encode or ask for an encoder
+$DYN -dynamiclib -DINSERTED -install_name /hakios/lib/libhakios-encoders.dylib -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/libhakios-encoders.dylib" "$RN/../components/video/encoder_plugin.c" "$RN/../components/video/video_encoder.c"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth
 # (darwin/userland/inject_bluetool.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"
@@ -102,8 +104,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -lobjc -o "$O/libhakios-capture.dylib" \
-	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
-	"$RN/../components/video/video_encoder.c"
+	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # CoreBluetooth's synchronous requests answered at once while there is no Bluetooth (components/bluetooth/inject_nobt.c: chronod)
@@ -143,7 +144,7 @@ $DYN "${BUILD_DEFS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-location
 # (components/location/inject_coremotion.c; linked to CoreMotion so it is set up before this library's start)
 $DYN "${BUILD_DEFS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-motion.dylib -framework CoreMotion -o "$O/libhakios-motion.dylib" \
 	"$RN/../components/location/inject_coremotion.c"
-for f in "$O"/*.dylib "$O/HakiosAudio" "$O/HakiosVideo"; do
+for f in "$O"/*.dylib "$O/HakiosAudio" "$O/HakiosVideo" "$O/HakiosVideoEncoder"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"

@@ -2790,6 +2790,9 @@ system_image_video(void)
 		return;
 	}
 	check(bind_dir("/hakios/videodecoders", "/System/Library/VideoDecoders"), "our video decoder on VideoDecoders");
+	if (stat("/hakios/videoencoders/ExampleIPB.videoencoder", &st) == 0) {  /* components/video/encoder_plugin.c */
+		check(bind_dir("/hakios/videoencoders", "/System/Library/VideoEncoders"), "our video encoders on VideoEncoders");
+	}
 }
 
 /*
