@@ -32,7 +32,7 @@ applications without an icon that draw parts of the system's own interface in a 
 own -- the wallpaper, the keyboard, the now playing controls -- and are reached through a Mach
 service like a daemon), but strictly on demand: whatever starts them by
 itself (RunAtLoad, KeepAlive) is taken out, so that launchd runs one only when a program asks
-for one of its Mach services. That is how an application finds the daemons it needs without
+for one of its Mach services or, from Darwin 26 on, one of its LaunchEvents comes. That is how an application finds the daemons it needs without
 all 490 of them being started at boot. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
@@ -234,7 +234,8 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
 # restriction check of linkd failed -- "Couldn't communicate with a helper application" --, no homed and no
 # caraccessoryd, whose App Intents linkd could not register, no ReportCrash, and the rest of those 16 jobs.)
 DARWIN_VERSION = re.match(r'(?:darwin|ios)(\d+)', os.path.basename(os.environ.get('DARWIN_FW', os.environ.get('IOS', '')).rstrip('/')))
-if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
+KEEP_EVENTS = bool(DARWIN_VERSION) and int(DARWIN_VERSION.group(1)) >= 26
+if KEEP_EVENTS:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
     # osanalyticshelper, out for 39 crashes in four minutes, is back: they were its activities' criteria, which --rest
@@ -415,7 +416,12 @@ if rest:
         # xpc_activity_copy_criteria() is NULL, and a daemon that reads it dies of libxpc's "API misuse"
         # trap: osanalyticshelper (+[OSASubmissionScheduler _getCurrentCadence...]) at every crash report,
         # 2026-12-10 -- the "39 crashes in four minutes" that had it denied. 130 Apple jobs carry criteria.
-        activities = (job.get('LaunchEvents') or {}).get('com.apple.xpc.activity')
+        # Darwin 26 and later: every event stays, not the activities alone. A daemon that is not running hears of its
+        # alarm, its notification, its piece of hardware through launchd or not at all: with the events gone, 200 jobs
+        # of iOS 27 never did (ptpd, which the USB interface's coming starts; reminders, Bluetooth, background tasks).
+        events = job.get('LaunchEvents') or {}
+        if not KEEP_EVENTS:
+            events = {name: events[name] for name in ('com.apple.xpc.activity',) if events.get(name)}
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave'):
             job.pop(key, None)
@@ -425,8 +431,8 @@ if rest:
         nodes = job.get('_LimitLoadToDeviceTree', [])
         if {'baseband', 'wlan', 'filesystems:e-apfs'} & set([nodes] if isinstance(nodes, str) else nodes):
             job.pop('_LimitLoadToDeviceTree')
-        if activities:
-            job['LaunchEvents'] = {'com.apple.xpc.activity': activities}
+        if events:
+            job['LaunchEvents'] = events
         job['StandardErrorPath'] = '/dev/console'
         job['StandardOutPath'] = '/dev/console'
         # One experiment at a time, carried to every job because the thing being measured is what

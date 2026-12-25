@@ -474,8 +474,9 @@ with open(src, 'rb') as f:
     cache = plistlib.load(f)
 have = {job.get('Label') for job in cache['LaunchDaemons'].values()}
 added = []
-# (and each cached job's XPC activity criteria as $J has them now: the image's cache was made when mkjobs.py --rest
-# still stripped them, and a check-in activity without criteria is a libxpc trap in its daemon; the same for Apple's
+# (and each cached job's events as $J has them now, its XPC activities' criteria among them: the image's cache was made
+# when mkjobs.py --rest still stripped them, and a check-in activity without criteria is a libxpc trap in its daemon, a
+# daemon without its events one that never hears of its alarm or its hardware; the same for Apple's
 # rule for a job that is there for a piece of hardware, _LimitLoadToDeviceTree)
 by_label = {job.get('Label'): job for job in cache['LaunchDaemons'].values()}
 criteria = 0
@@ -486,10 +487,9 @@ for name in sorted(os.listdir(jobs)):
     with open(os.path.join(jobs, name), 'rb') as f:
         job = plistlib.load(f)
     label = job.get('Label')
-    activities = (job.get('LaunchEvents') or {}).get('com.apple.xpc.activity')
-    if label in by_label and activities and \
-            (by_label[label].get('LaunchEvents') or {}).get('com.apple.xpc.activity') != activities:
-        by_label[label].setdefault('LaunchEvents', {})['com.apple.xpc.activity'] = activities
+    events = job.get('LaunchEvents') or {}
+    if label in by_label and any((by_label[label].get('LaunchEvents') or {}).get(name) != events[name] for name in events):
+        by_label[label].setdefault('LaunchEvents', {}).update(events)
         criteria += 1
     if label in by_label and '_LimitLoadToDeviceTree' in job:
         by_label[label]['_LimitLoadToDeviceTree'] = job['_LimitLoadToDeviceTree']
@@ -501,7 +501,7 @@ for name in sorted(os.listdir(jobs)):
 with open(out, 'wb') as f:
     plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
 print('  job cache:', len(cache['LaunchDaemons']), 'jobs;', len(added), 'from $J:', ' '.join(l[10:] for l in added))
-print('  job cache:', criteria, 'jobs given their XPC activity criteria')
+print('  job cache:', criteria, 'jobs given their events')
 print('  job cache: only with their hardware:', ' '.join(ruled) or 'none')
 PY
 # BlueTool: Apple's drives Apple's and Broadcom's chips and never answers bluetoothd's "boot" here ("BlueTool timed out
