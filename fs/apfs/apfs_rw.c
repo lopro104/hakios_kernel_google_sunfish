@@ -10,8 +10,8 @@
  * mount's one lock (rm_lock), and reads go through the same trees, so what has been done is what is seen. A commit
  * writes the transaction and makes it live with one block (the container superblock); a crash, a panic or the
  * power going takes the volume back to the last commit, whole. Commits come from a thread of the mount's once
- * the transaction has had changes for APFS_RW_COMMIT_AGE_MS, from fsync(2), F_FULLFSYNC and F_BARRIERFSYNC
- * (sqlite's and cfprefsd's way of saying "keep this", after every change they make), from sync(2), from the end of
+ * the transaction has had changes for APFS_RW_COMMIT_AGE_MS, from F_FULLFSYNC and F_BARRIERFSYNC (sqlite's way of
+ * saying "keep this"; a plain fsync(2) only writes the file's pages, apfs_rw_fsync), from sync(2), from the end of
  * a run (loader_return, apfs_rw_sync_all) and at unmount; and sooner when the transaction grows past what the free
  * queues or memory should hold. The flash's write cache is flushed before the superblock is written and after.
  *
@@ -141,6 +141,7 @@ struct apfs_rwmount {
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
+	uint64_t             rm_fullsyncs, rm_barriers; /* F_FULLFSYNC, F_BARRIERFSYNC (rm_fsyncs: fsync(2)) */
 	/* where the time goes (microseconds, counts): kern.apfs_rw */
 	uint64_t             rm_t_dread, rm_n_dread, rm_t_dwrite, rm_n_dwrite, rm_t_flush, rm_n_flush;
 	uint64_t             rm_b_dwrite, rm_b_data;    /* bytes: the volume's own blocks (commits), files' data */
@@ -600,7 +601,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 }
 
 /*
- * The commit fsync(2), F_FULLFSYNC and F_BARRIERFSYNC ask for. They come several times a second (sqlite, cfprefsd),
+ * The commit F_FULLFSYNC and F_BARRIERFSYNC ask for. They come several times a second (sqlite, cfprefsd),
  * so the committer's own commit -- a transaction a second old, every file's pages pushed first -- hardly ever came:
  * pages written through mmap reached the device only when memory ran short. So every file's pages here as well once
  * a second has gone by since they last were, and the files write(2) gave data at every one.
@@ -2089,25 +2090,46 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 	return cluster_pageout(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size, filesize, ap->a_flags);
 }
 
+/* kern.apfs_rw_fsync_commits=1: every fsync(2) commits, to compare */
+static int apfs_rw_fsync_commits = 0;
+SYSCTL_INT(_kern, OID_AUTO, apfs_rw_fsync_commits, CTLFLAG_RW | CTLFLAG_LOCKED, &apfs_rw_fsync_commits, 0, "");
+
 static int
 apfs_rw_fsync(struct vnop_fsync_args *ap)
 {
 	vnode_t vp = ap->a_vp;
 	struct apfs_rwmount *rm = NODE(vp)->n_mount;
+	int error = 0;
 
 	if (vnode_isreg(vp)) {
 		(void)cluster_push(vp, IO_SYNC);
 	}
+	/* (vclean asks every vnode it recycles: its pages are on the device now, nothing more for it) */
+	if (ap->a_waitfor != MNT_WAIT || vnode_isrecycled(vp) || NODE(vp)->n_gone) {
+		return 0;
+	}
 	/*
-	 * fsync(2): the transaction committed. Not when the vnode is on its way out -- vclean asks every vnode it
-	 * recycles, and a commit for each was a commit for every file removed: its pages are on the device now, its
-	 * metadata goes with the next commit.
+	 * fsync(2): this file's pages, a mapping's included, and no commit: its metadata goes with the committer's next,
+	 * at most APFS_RW_COMMIT_AGE_MS away. So does apfs.kext (iOS 27.3.1, apfs_fsync_internal_ext: nothing in it
+	 * reaches the flush of a transaction, which handle_fullfsync asks for after it), and fsync(2)'s manual page says
+	 * that F_FULLFSYNC is the call for more. A commit is 23 writes, 116 KB and two flushes, however small the change.
 	 */
-	if (ap->a_waitfor == MNT_WAIT && !vnode_isrecycled(vp) && !NODE(vp)->n_gone) {
-		rm->rm_fsyncs++;
+	rm->rm_fsyncs++;
+	if (apfs_rw_fsync_commits != 0) {
 		return rw_commit_fsync(rm);
 	}
-	return 0;
+	if (vnode_isreg(vp)) {
+		struct apfs_rwnode *node = NODE(vp);
+		bool touched;
+
+		lck_spin_lock(&rm->rm_map_spin);
+		touched = node->n_touched || node->n_mapped_rw;
+		lck_spin_unlock(&rm->rm_map_spin);
+		if (touched && ubc_getsize(vp) != 0) {
+			error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+		}
+	}
+	return rm->rm_broken ? EIO : error;
 }
 
 /* (PROT_WRITE is what a mapping may ever be allowed, mprotect(2) later included; a private one comes without) */
@@ -2335,7 +2357,11 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		if (vnode_isreg(ap->a_vp)) {
 			(void)cluster_push(ap->a_vp, IO_SYNC);
 		}
-		rm->rm_fsyncs++;
+		if (ap->a_command == F_FULLFSYNC) {
+			rm->rm_fullsyncs++;
+		} else {
+			rm->rm_barriers++;
+		}
 		return rw_commit_fsync(rm);
 	case RAMFSIOC_GET_DOCID:
 	case RAMFSIOC_GET_GENCOUNT:
@@ -3162,12 +3188,13 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	lck_mtx_lock(&apfs_rw_list_lock);
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
 		used += (size_t)snprintf(buf + used, 8192 - used,
-		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu purged, "
+		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu full, %llu barriers, %llu purged, "
 		    "%llu blocks held (%llu dirty)%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
 		    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.block_count,
 		    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
 		    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_ops,
-		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
+		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_fullsyncs,
+		    (unsigned long long)rm->rm_barriers, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
 		    (unsigned long long)rm->rm_w.ndirty, rm->rm_broken ? ", BROKEN at " : "",
 		    rm->rm_broken ? rm->rm_broken_why : "", rm->rm_dirty ? ", changes not committed yet" : "");
 		used += (size_t)snprintf(buf + used, 8192 - used,
