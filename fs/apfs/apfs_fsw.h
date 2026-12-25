@@ -152,6 +152,9 @@ int apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, siz
 int apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool alloc, uint64_t *pblk,
     uint64_t *run);
 
+/* The next hole or data byte from OFF, or ENXIO past the file's end (the end itself is a hole) */
+int apfs_fs_seek(struct apfs_wvol *v, uint64_t id, uint64_t off, bool hole, uint64_t *out);
+
 /* The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed) */
 int apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size);
 

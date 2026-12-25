@@ -1301,6 +1301,79 @@ apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool
 	return op_end(v, err);
 }
 
+int
+apfs_fs_seek(struct apfs_wvol *v, uint64_t id, uint64_t off, bool hole, uint64_t *out)
+{
+	struct ino i;
+	struct stream s;
+	struct extents ex;
+	uint64_t size;
+	int err;
+
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return err;
+	}
+	if ((err = file_stream(v, &i, &s)) != 0) {
+		ino_free(v, &i);
+		return err;
+	}
+	size = s.ds->size;
+	if (off > size) {
+		ino_free(v, &i);
+		return ENXIO;
+	}
+	if (off == size) {
+		ino_free(v, &i);
+		if (hole) {
+			*out = size;
+			return 0;
+		}
+		return ENXIO;
+	}
+	if ((err = extents_read(v, s.id, &ex)) != 0) {
+		ino_free(v, &i);
+		return err;
+	}
+	ino_free(v, &i);
+	for (uint32_t k = 0; k < ex.n; k++) {
+		const struct extent *e = &ex.e[k];
+		uint64_t end;
+
+		if (e->logical > UINT64_MAX - e->length) {
+			extents_free(&ex);
+			return fail(v, EIO, "a file extent overflows");
+		}
+		end = e->logical + e->length;
+
+		if (end <= off) {
+			continue;
+		}
+		if (e->logical > off) {
+			if (hole) {
+				*out = off;
+				extents_free(&ex);
+				return 0;
+			}
+			off = e->logical;
+		}
+		if ((e->phys == 0) == hole) {
+			*out = off;
+			extents_free(&ex);
+			return 0;
+		}
+		off = MIN(end, size);
+		if (off == size) {
+			break;
+		}
+	}
+	extents_free(&ex);
+	if (hole) {
+		*out = off;
+		return 0;
+	}
+	return ENXIO;
+}
+
 static int
 resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_always)
 {
@@ -1360,6 +1433,7 @@ apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size)
 	return resize(v, id, size, true, false);
 }
 
+int
 int
 apfs_fs_grow(struct apfs_wvol *v, uint64_t id, uint64_t size)
 {
