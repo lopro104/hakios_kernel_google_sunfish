@@ -448,9 +448,25 @@ for job in com.apple.PerfPowerServices; do
 	case " ${ALLOW-} " in *" ${job#com.apple.} "*) continue ;; esac      # (ALLOW="PerfPowerServices", boot-arg exec_deny=none: to try it)
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# BlueTool: Apple's drives Apple's and Broadcom's chips and never answers bluetoothd's "boot" here ("BlueTool timed out
+# running boot script!", the stack never started); the kernel has started the controller already (bt=2), and
+# /hakios/bin/hakios-bluetool says so. At load and kept alive: bluetoothd asks early.
+python3 - "$J/com.apple.BlueTool.plist" <<'PY'
+import os, plistlib, sys
+if os.path.exists(sys.argv[1]):
+    with open(sys.argv[1], 'rb') as f:
+        job = plistlib.load(f)
+    for key in ('Program', 'POSIXSpawnType', 'EnablePressuredExit', 'ThrottleInterval'):
+        job.pop(key, None)
+    job.update(ProgramArguments=['/hakios/bin/hakios-bluetool'], ProcessType='Interactive', RunAtLoad=True,
+               KeepAlive={'SuccessfulExit': False})
+    with open(sys.argv[1], 'wb') as f:
+        plistlib.dump(job, f)
+    print('  BlueTool: /hakios/bin/hakios-bluetool')
+PY
 # The job cache: launchd takes its jobs from the cache launchd_cache_loader hands it, not from the LaunchDaemons
 # directory (a union mount over that changed nothing), so /jobcache here is the installed image's System/Library/xpc
-# ($IMAGE_TREE, which made it) with EVERY job of $J that its launchd.plist lacks added; init's
+# ($IMAGE_TREE, which made it) with EVERY job of $J as it is now, those its launchd.plist lacks added; init's
 # system_image_jobcache binds it over the system's. The image's cache was made once; each job allowed since (locationd,
 # lockdownd, ReportCrash and 15 more, 2026-12-10) was only in $J -- no job to launchd -- until named here by hand.
 # EXTRA_JOBS=LABELS limits the additions to those labels. (Not by launchd_unsecure_cache=PATH: with a path the loader
@@ -472,53 +488,33 @@ import os, plistlib, sys
 src, jobs, out, only = sys.argv[1], sys.argv[2], sys.argv[3], set(sys.argv[4:])
 with open(src, 'rb') as f:
     cache = plistlib.load(f)
-have = {job.get('Label') for job in cache['LaunchDaemons'].values()}
-added = []
-# (and each cached job's events as $J has them now, its XPC activities' criteria among them: the image's cache was made
-# when mkjobs.py --rest still stripped them, and a check-in activity without criteria is a libxpc trap in its daemon, a
-# daemon without its events one that never hears of its alarm or its hardware; the same for Apple's
-# rule for a job that is there for a piece of hardware, _LimitLoadToDeviceTree)
-by_label = {job.get('Label'): job for job in cache['LaunchDaemons'].values()}
-criteria = 0
-ruled = []
+jobs_of = cache['LaunchDaemons']
+added, changed = [], []
+place = {job.get('Label'): path for path, job in jobs_of.items()}
+# (by file, as two may share a label; by label for an app's own job, which is under the app's path. The image's cache is as old as the system image, and each job in it once kept what it
+# had then: the events, criteria and hardware rules mkjobs.py has let through since were copied one key at a time, and the
+# start rules of 25 December, KeepAlive among them, were in $J and never reached launchd)
 for name in sorted(os.listdir(jobs)):
     if not name.endswith('.plist'):
         continue
     with open(os.path.join(jobs, name), 'rb') as f:
         job = plistlib.load(f)
-    label = job.get('Label')
-    events = job.get('LaunchEvents') or {}
-    if label in by_label and any((by_label[label].get('LaunchEvents') or {}).get(name) != events[name] for name in events):
-        by_label[label].setdefault('LaunchEvents', {}).update(events)
-        criteria += 1
-    if label in by_label and '_LimitLoadToDeviceTree' in job:
-        by_label[label]['_LimitLoadToDeviceTree'] = job['_LimitLoadToDeviceTree']
-        ruled.append(label)
-    if label in have or (only and label not in only) or label in ('demo', 'varsave') or not label.startswith('com.apple.'):
+    label, path = job.get('Label'), '/System/Library/LaunchDaemons/' + name
+    if path not in jobs_of:
+        path = place.get(label, path)
+    if path in jobs_of:
+        if jobs_of[path] != job:
+            jobs_of[path] = job
+            changed.append(label)
         continue
-    cache['LaunchDaemons']['/System/Library/LaunchDaemons/' + name] = job
+    if (only and label not in only) or label in ('demo', 'varsave') or not label.startswith('com.apple.'):
+        continue
+    jobs_of[path] = job
     added.append(label)
 with open(out, 'wb') as f:
     plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
 print('  job cache:', len(cache['LaunchDaemons']), 'jobs;', len(added), 'from $J:', ' '.join(l[10:] for l in added))
-print('  job cache:', criteria, 'jobs given their events')
-print('  job cache: only with their hardware:', ' '.join(ruled) or 'none')
-PY
-# BlueTool: Apple's drives Apple's and Broadcom's chips and never answers bluetoothd's "boot" here ("BlueTool timed out
-# running boot script!", the stack never started); the kernel has started the controller already (bt=2), and
-# /hakios/bin/hakios-bluetool says so. At load and kept alive: bluetoothd asks early.
-python3 - "$J/com.apple.BlueTool.plist" <<'PY'
-import os, plistlib, sys
-if os.path.exists(sys.argv[1]):
-    with open(sys.argv[1], 'rb') as f:
-        job = plistlib.load(f)
-    for key in ('Program', 'POSIXSpawnType', 'EnablePressuredExit', 'ThrottleInterval'):
-        job.pop(key, None)
-    job.update(ProgramArguments=['/hakios/bin/hakios-bluetool'], ProcessType='Interactive', RunAtLoad=True,
-               KeepAlive={'SuccessfulExit': False})
-    with open(sys.argv[1], 'wb') as f:
-        plistlib.dump(job, f)
-    print('  BlueTool: /hakios/bin/hakios-bluetool')
+print('  job cache:', len(changed), 'jobs as they are now, not as the system image has them')
 PY
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
