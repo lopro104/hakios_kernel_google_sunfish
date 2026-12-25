@@ -235,6 +235,10 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
 # caraccessoryd, whose App Intents linkd could not register, no ReportCrash, and the rest of those 16 jobs.)
 DARWIN_VERSION = re.match(r'(?:darwin|ios)(\d+)', os.path.basename(os.environ.get('DARWIN_FW', os.environ.get('IOS', '')).rstrip('/')))
 KEEP_EVENTS = bool(DARWIN_VERSION) and int(DARWIN_VERSION.group(1)) >= 26
+# ... but not driverkitd's (an application installed or removed): it gives the kernel the personalities of Apple's driver
+# extensions, and the whole phone stands still within a second and resets (Pixel 4a, 2026-12-25, twice; started by hand).
+# Not understood yet; until then it runs, as before, only for whoever asks for its Mach services.
+NO_EVENTS = ('com.apple.driverkitd',)
 if KEEP_EVENTS:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
@@ -420,7 +424,7 @@ if rest:
         # alarm, its notification, its piece of hardware through launchd or not at all: with the events gone, 200 jobs
         # of iOS 27 never did (ptpd, which the USB interface's coming starts; reminders, Bluetooth, background tasks).
         events = job.get('LaunchEvents') or {}
-        if not KEEP_EVENTS:
+        if not KEEP_EVENTS or label in NO_EVENTS:
             events = {name: events[name] for name in ('com.apple.xpc.activity',) if events.get(name)}
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave'):
