@@ -15,7 +15,8 @@
  *     A board that names each group's own sensors (thermal { cpu-sensors }) has each group follow the hottest of those,
  *     not of the whole SoC: the memory's or the modem's sensor then slows no core, unless any sensor is at th_critical;
  *     And by the phone's own warmth, what a hand feels (hakios_thermal_phone(), from the driver that reads the PMIC's
- *     thermistors): a group is held back one row every ten looks from its phone-trip, given back 3 C lower;
+ *     thermistors): a group is held back one row every ten looks from its phone-trip, given back 3 C lower; down to
+ *     phone-floor-mhz, if the board has one, until the phone is 3 C warmer than that;
  *   - the panel's light: hakios_backlight_set_cap(), from full when nothing is held back down to 60%
  *     when everything is (an AMOLED at full white is heat as well), as an iPhone dims when hot.
  *
@@ -100,6 +101,7 @@ static struct th_policy in_force = { 700, 620, 950 };
 #define TH_THRESHOLD_MOST       1250
 static vm_offset_t tsens[TH_CONTROLLERS], epss[TH_DOMAINS];
 static uint32_t top_row[TH_DOMAINS], floor_row[TH_DOMAINS], row_now[TH_DOMAINS];
+static uint32_t phone_row[TH_DOMAINS];          /* the lowest row by the phone's warmth alone, until 3 C above its trip; 0: the floor */
 static bool governed[TH_DOMAINS];               /* the load governor's (cpufreq.c): row_now is its ceiling */
 static unsigned groups;                         /* how many groups of cores the board has */
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
@@ -219,6 +221,10 @@ read_table(unsigned d)
 		}
 		top_khz = khz;
 		last = row;
+		if (phone_row[d] == 0 && this_board->thermal.phone_floor_mhz[d] != 0 &&
+		    khz >= this_board->thermal.phone_floor_mhz[d] * 1000) {
+			phone_row[d] = row;
+		}
 		if (floor_row[d] == UINT32_MAX && khz >= this_board->thermal.floor_mhz[d] * 1000) {
 			floor_row[d] = row;
 		}
@@ -344,7 +350,11 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 					const struct th_policy by_phone = { phone_trip[d], phone_trip[d] - 30,
 						TH_THRESHOLD_MOST };
 
-					s = th_next_step(phone_step[d], most, phone_warmth, &by_phone);
+					/* (a little too warm: slower, but not to the floor; that is for a phone that gets warmer still) */
+					const uint32_t deepest = phone_warmth < phone_trip[d] + 30 && phone_row[d] != 0 &&
+					    phone_row[d] < top_row[d] ? top_row[d] - phone_row[d] : most;
+
+					s = th_next_step(phone_step[d], deepest, phone_warmth, &by_phone);
 					if (s != phone_step[d]) {
 						char degrees[16];
 

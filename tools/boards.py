@@ -132,7 +132,7 @@ BOARD_SCHEMA = {
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
                   'byte_order': (('msb-first', 'lsb-first'), False), 'als_gain': (int, False)},
     'thermal': {'floor_mhz': ([int], False), 'cpu_sensors': ([int], False), 'trip': (int, False), 'clear': (int, False),
-                'phone_trip': ([int], False)},
+                'phone_trip': ([int], False), 'phone_floor_mhz': ([int], False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, False),
                'f0_calibration': (int, False)},
@@ -929,6 +929,8 @@ def load(problems=None):
             if 'phone_trip' in thermal and (len(thermal['phone_trip']) != len(groups) or
                                             not all(300 <= t <= 700 for t in thermal['phone_trip'])):
                 problems.add(f'{rel} [thermal]', f'phone_trip: one for each of the {len(groups)} groups of cores, 300 to 700 tenths of a degree')
+            if 'phone_floor_mhz' in thermal and ('phone_trip' not in thermal or len(thermal['phone_floor_mhz']) != len(groups)):
+                problems.add(f'{rel} [thermal]', f'phone_floor_mhz: with phone_trip, one for each of the {len(groups)} groups of cores')
             if not 0 <= thermal.get('clear', 620) < thermal.get('trip', 700) < 950:
                 problems.add(f'{rel} [thermal]', 'clear < trip < 950, in tenths of a degree (620 and 700 when not given)')
             if 'thermal' not in soc:
@@ -1253,6 +1255,7 @@ def table_text(socs, boards):
                 f'\t\t\t.cpu_sensors = {{ {", ".join(f"{v:#x}" for v in thermal.get("cpu_sensors", [])) or "0"} }},',
                 f'\t\t\t.trip = {thermal.get("trip", 0)}, .clear = {thermal.get("clear", 0)},',
                 f'\t\t\t.phone_trip = {{ {", ".join(str(v) for v in thermal.get("phone_trip", [])) or "0"} }},',
+                f'\t\t\t.phone_floor_mhz = {{ {", ".join(str(v) for v in thermal.get("phone_floor_mhz", [])) or "0"} }},',
                 '\t\t},',
             ]
         out.append('\t},')

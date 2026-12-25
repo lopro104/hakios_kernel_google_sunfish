@@ -438,6 +438,7 @@ struct hakios_board {
 		uint32_t cpu_sensors[HAKIOS_CPU_GROUPS];
 		int32_t trip, clear;                    /* (optional) tenths of a degree; 0: thermal.c's defaults */
 		int32_t phone_trip[HAKIOS_CPU_GROUPS];  /* (optional) held back from, by the phone's own warmth; 0: not */
+		uint32_t phone_floor_mhz[HAKIOS_CPU_GROUPS];  /* (optional) by that no slower than this until 3 C above phone_trip */
 	} thermal;
 };
 
