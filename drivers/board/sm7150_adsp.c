@@ -4314,6 +4314,8 @@ headphones_up(void)
 	return headphones.routed;
 }
 
+static uint32_t macros_votes_said;
+
 static void
 macros_poll(void)
 {
@@ -4340,7 +4342,9 @@ macros_poll(void)
 		macros_voted = apr_call(APR_SVC_AFE, 0, AFE_HW_VOTE, &vote, sizeof(vote)) && apr.last_opcode == 0x000100F5u;
 		macros_handle = apr.last_words[0];
 		macros_ok = macros_voted;
-		say("adsp: AFE: the vote for LPASS's macros (block 3): %s\n", macros_voted ? "a handle" : "REFUSED");
+		if (macros_votes_said < 2 || !macros_voted) {   /* (every jack_doze ms: said twice, then only when it fails) */
+			say("adsp: AFE: the vote for LPASS's macros (block 3): %s\n", macros_voted ? "a handle" : "REFUSED");
+		}
 	}
 	for (uint32_t i = 0; i < 4; i++) {
 		bool on = (macros_on & 1u << i) != 0, want = (wanted & 1u << (i / 2)) != 0;
@@ -4359,7 +4363,12 @@ macros_poll(void)
 	if (wanted == 0 && macros_voted) {
 		uint32_t devote[2] = { 3, macros_handle };
 
-		(void)afe_do("the vote for LPASS's macros given back", 0, AFE_HW_DEVOTE, devote, sizeof(devote));
+		if (macros_votes_said < 2) {
+			macros_votes_said++;
+			(void)afe_do("the vote for LPASS's macros given back", 0, AFE_HW_DEVOTE, devote, sizeof(devote));
+		} else if (!apr_call(APR_SVC_AFE, 0, AFE_HW_DEVOTE, devote, sizeof(devote)) || apr.last_words[1] != 0) {
+			say("adsp: AFE: the vote for LPASS's macros NOT given back (%#x, status %#x)\n", apr.last_opcode, apr.last_words[1]);
+		}
 		macros_voted = false;
 	}
 	__asm__ volatile ("dmb ish" ::: "memory");

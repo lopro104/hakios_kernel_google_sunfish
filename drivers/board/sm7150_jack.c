@@ -24,6 +24,7 @@
  *   3   the RX macro's registers read and the RX bus up, the codec's second device looked for; all undone. No sound.
  *   4   as 2, and while a plug is in, the sound goes to it instead of the speaker: first two seconds of a tone, left then right, then
  *       Darwin's. kern.hakios.jack_volume is the headphones' digital volume in dB (-14; Android's is -10).
+ *   6   the bus's clock stopped with the plug's interrupt armed, four times for up to 3 s: doze_check()
  *   5   the automatic one again, after jack_check=0 (for Darwin the two are a plug pulled and put back)
  * What a run found: kern.hakios.jack_log.
  *
@@ -771,6 +772,256 @@ sound_look(void)
 	    rd(rx_bus.swr + SWR_INT_STATUS));
 }
 
+/*
+ * ---- the bus asleep ----
+ * Android's sleep of the bus (swr-mstr-ctrl.c, swrm_runtime_suspend() and _resume(), tx_macro_swrm_clock()): the codec is told that its
+ * clock stops, then the macro's clocks are off, and the DSP's vote for them may be given back. The codec watches the plug by itself
+ * and, on an interrupt of its own that is not masked, pulls a data line up: SPI 500 ("swr_wake_irq"), as long as the clock is off.
+ */
+#define WAKE_INTID      532u            /* SPI 500, level */
+#define SCP_INT_CLEAR_1 0x40
+#define SCP_INT_MASK_1  0x41            /* a device's own (bit 2: the codec's interrupts) */
+#define SCP_CONTROL     0x44
+#define INTR_MASK_0     0x346b          /* 1: masked; then _1 and _2 */
+#define INTR_STATUS_0   0x346e
+#define INTR_CLEAR_0    0x3471
+#define MECH_TYPE       0x20            /* of MBHC_MECH: calls for a plug going in; clear: for one coming out */
+#define INTR_PLUG       0x10
+#define DOZE_LEAST_MS   20
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+
+static volatile bool woken;
+static bool voted;                      /* the DSP keeps the macros' clocks for us: without it nothing of LPASS's may be touched */
+
+static void
+wake_interrupt(__unused void *context, uint32_t intid)
+{
+	gic_v3_spi_mask(intid);         /* (it stays up until the clock runs again) */
+	woken = true;
+	thread_wakeup((event_t)&woken);
+}
+
+static void
+pins_drive(const struct pin *pins, uint32_t count, uint32_t ma)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		vm_offset_t at = lpi + 0x1000ul * pins[i].gpio;
+
+		wr(at, (rd(at) & ~PIN_MASK) | PIN_CFG(BUS_HOLD, pins[i].function, ma));
+	}
+}
+
+/* the plug's interrupt only, and none waiting */
+static bool
+wake_arm(void)
+{
+	if (!codec_bits(INTR_MASK_0, 0xff, (uint8_t)~INTR_PLUG) || !codec_bits(INTR_MASK_0 + 1, 0xff, 0xff) ||
+	    !codec_bits(INTR_MASK_0 + 2, 0x0f, 0x0f)) {
+		return false;
+	}
+	for (uint16_t n = 0; n < 3; n++) {
+		bus_write(&tx_bus, INTR_CLEAR_0 + n, 0xff);
+		bus_write(&tx_bus, INTR_CLEAR_0 + n, 0);
+	}
+	bus_write(&tx_bus, SCP_INT_CLEAR_1, 4);
+	bus_write(&tx_bus, SCP_INT_CLEAR_1, 0);
+	bus_write(&tx_bus, SCP_INT_MASK_1, 4);
+	return true;
+}
+
+static uint32_t lost_count;
+
+/*
+ * The clocks were away and the bus's master lost what it was set to (seen once in seven sleeps, asked for again 3 ms after they were
+ * given back): it is set up anew. The codec was not reset: its registers are as they were, and are looked over.
+ */
+static bool
+bus_again(uint32_t status)
+{
+	const uint32_t slaves = rd(tx_bus.swr + SWR_SLAVES);
+	const bool was_lax = lax;
+	bool up;
+
+	bus_down(&tx_bus);
+	wait_us(1000);
+	up = bus_up(&tx_bus) && bus_find(&tx_bus) && codec_sets(codec_init, sizeof(codec_init) / sizeof(codec_init[0])) &&
+	    codec_sets(mbhc_init, sizeof(mbhc_init) / sizeof(mbhc_init[0]));
+	lax = was_lax;
+	if (lost_count++ < 5 || !up) {
+		say("the bus had not come back (status %#x, slaves %#x): set up anew: %s", status, slaves, up ? "it runs" : "IT DOES NOT RUN");
+	}
+	broken |= !up;
+	return up;
+}
+
+/* the clock stopped until the codec calls or `ms' are over; true if it runs again (`*called': by the codec) */
+static bool
+doze(uint32_t ms, bool give_back, bool *called)
+{
+	struct bus *b = &tx_bus;
+	static bool attached;
+	uint32_t status = 0;
+	uint64_t off, away;
+
+	*called = false;
+	if (broken) {
+		return false;
+	}
+	wr(b->swr + SWR_WR_CMD, SCP_CONTROL | 0xfu << 16 | 0xfu << 20 | 2u << 24);      /* to every device: the clock stops */
+	delay(200);
+	wr(b->macro + 8, rd(b->macro + 8) & ~1u);
+	pins_drive(tx_pins, COUNT(tx_pins), 2);
+	wr(b->macro + 4, rd(b->macro + 4) & ~1u);
+	wr(b->macro, rd(b->macro) & ~1u);
+	if (give_back) {
+		voted = false;
+		(void)hakios_lpass_macros(0);
+	}
+	off = mach_absolute_time();
+	woken = false;
+	if (!attached) {
+		attached = gic_v3_spi_attach(WAKE_INTID, false, wake_interrupt, NULL) == KERN_SUCCESS;
+		if (!attached) {
+			say("the wake interrupt could not be attached");
+		}
+	} else {
+		gic_v3_spi_unmask(WAKE_INTID);
+	}
+	assert_wait_timeout((event_t)&woken, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (woken || jack_stop) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	gic_v3_spi_mask(WAKE_INTID);
+	*called = woken;
+	if (give_back) {
+		/* (called at once: the clocks are let go all the way first) */
+		absolutetime_to_nanoseconds(mach_absolute_time() - off, &away);
+		if (away < DOZE_LEAST_MS * NSEC_PER_MSEC) {
+			wait_us(DOZE_LEAST_MS * 1000);
+		}
+		voted = hakios_lpass_macros(1);
+		if (!voted) {
+			say("the clocks were not given again: nothing more is touched");
+			b->up = false;
+			broken = true;
+			return false;
+		}
+	}
+	wr(b->macro + 0x90, 1);
+	wr(b->macro, rd(b->macro) | 1);
+	wr(b->macro + 4, rd(b->macro + 4) | 1);
+	wr(b->macro + 8, rd(b->macro + 8) | 1);
+	pins_drive(tx_pins, COUNT(tx_pins), 8);
+	wr(b->swr + SWR_BUS_CTRL, 2);
+	delay(150);
+	for (int i = 0; i < 20 && !((status = rd(b->swr + SWR_STATUS)) & 1); i++) {
+		wait_us(500);
+	}
+	return (status & 1) != 0 || bus_again(status);
+}
+
+/*
+ * Level 6, with nothing plugged in: nothing may wake it while the detector is asked for a plug going in (MECH_TYPE set), and asked for
+ * one coming out it has to call.
+ */
+static void
+doze_check(void)
+{
+	uint8_t status = 0;
+
+	if (!codec_sets(mbhc_init, COUNT(mbhc_init))) {
+		say("the plug detector could not be set up");
+		return;
+	}
+	lax = true;                     /* (a register that keeps some bits to itself is said, and no reason to stop) */
+	(void)codec_bits(MBHC_MECH, MECH_TYPE, MECH_TYPE);
+	wait_us(600000);
+	(void)wake_arm();
+	(void)codec_bits(MBHC_MECH, MECH_TYPE, 0);
+	for (int i = 0; i < 10 && !broken; i++) {
+		wait_us(100000);
+		(void)bus_read(&tx_bus, INTR_STATUS_0, &status);
+		if (status != 0) {
+			say("with the clock running: INTR_STATUS_0 %#x after %d ms, the master's %#x, slaves %#x", status, (i + 1) * 100,
+			    rd(tx_bus.swr + SWR_INT_STATUS), rd(tx_bus.swr + SWR_SLAVES));
+			break;
+		}
+	}
+	if (status == 0) {
+		say("with the clock running: the codec raised nothing in a second");
+	}
+	for (uint32_t round = 0; round < 4 && !broken && !jack_stop; round++) {
+		const bool give_back = round >= 2, out = round & 1;
+		uint8_t after = 0, plug = 0, id = 0;
+		uint64_t start, took;
+		bool called;
+
+		(void)codec_bits(MBHC_MECH, MECH_TYPE, MECH_TYPE);
+		wait_us(600000);
+		if (!wake_arm()) {
+			break;
+		}
+		if (out) {
+			(void)codec_bits(MBHC_MECH, MECH_TYPE, 0);
+		}
+		start = mach_absolute_time();
+		(void)doze(3000, give_back, &called);
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &took);
+		if (!broken) {
+			(void)bus_read(&tx_bus, 0x3401, &id);
+			(void)bus_read(&tx_bus, INTR_STATUS_0, &after);
+			(void)bus_read(&tx_bus, MBHC_RESULT, &plug);
+		}
+		say("round %u (%s, asked for a plug %s): %s after %llu ms; INTR_STATUS_0 %#x; ID0 %#x, plug %#x", round,
+		    give_back ? "the clocks given back" : "the clocks kept", out ? "coming out" : "going in",
+		    called ? "THE CODEC CALLED" : "no call", took / NSEC_PER_MSEC, after, id, plug);
+	}
+}
+
+/*
+ * With the jack empty the bus sleeps and the codec calls for a plug: nothing of LPASS's is held for it. jack_doze=MS (10000): how long
+ * at most until the detector is looked at anyway; 0: looked at every 100 ms, as with a plug in.
+ */
+static uint32_t doze_ms = 10000;
+static uint32_t doze_count, doze_calls;
+static uint32_t calls_for_nothing;
+#define FOR_NOTHING_MOST 10
+
+/* the jack was seen empty: how long the bus slept, 0 when it may not */
+static uint32_t
+mbhc_doze(void)
+{
+	uint64_t start = mach_absolute_time(), took;
+	bool called, runs;
+
+	if (doze_ms == 0 || calls_for_nothing >= FOR_NOTHING_MOST ||
+	    !codec_bits(MBHC_MECH, MECH_TYPE, MECH_TYPE) || !wake_arm()) {
+		return 0;
+	}
+	/* (a plug that went in since it was looked at: the detector calls for what is, not for the change) */
+	runs = doze(MIN(MAX(doze_ms, 1000), 3600000), true, &called);
+	doze_count++;
+	doze_calls += called ? 1 : 0;
+	if (!runs) {
+		return 0;               /* (broken: jack_thread() begins again, without) */
+	}
+	if (called) {
+		uint8_t now = 0;
+
+		calls_for_nothing = bus_read(&tx_bus, MBHC_RESULT, &now) && (now & 0x10) != 0 ? calls_for_nothing + 1 : 0;
+		if (calls_for_nothing == FOR_NOTHING_MOST) {
+			say("the codec called %u times with the jack empty: looked at every 100 ms from now on", FOR_NOTHING_MOST);
+		}
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &took);
+	return (uint32_t)(took / NSEC_PER_MSEC);
+}
+
 static void
 mbhc_watch(uint32_t level)
 {
@@ -822,6 +1073,14 @@ mbhc_watch(uint32_t level)
 			looked = 0;
 			sound_look();
 		}
+		if (automatic && (now & 0x10) != 0 && !sound_on) {
+			uint32_t slept = mbhc_doze();
+
+			if (slept != 0) {
+				ms += slept;
+				continue;
+			}
+		}
 		wait_us(100000);
 	}
 	hakios_audio_set_jack(0);
@@ -838,17 +1097,21 @@ static void
 jack_thread(void *parameter, __unused wait_result_t result)
 {
 	uint32_t level = (uint32_t)(uintptr_t)parameter;
+	bool slept = doze_ms != 0;      /* (a run without sleep that fails is not begun again) */
 	static const struct { uint16_t reg; const char *name; } ids[] = {
 		{ 0x3401, "CHIP_ID0" }, { 0x3402, "CHIP_ID1" }, { 0x3403, "CHIP_ID2" }, { 0x3404, "CHIP_ID3" }, { 0x34b0, "EFUSE_REG_0" },
 	};
 
-	broken = lax = false;
 	jack_stop = false;
+	calls_for_nothing = 0;
+again:
+	broken = lax = false;
 	say("run %u: the DSP is asked for the macros' clocks", level);
 	if (!hakios_lpass_macros(level == 3 ? 3 : 1)) {
 		say("the clocks were not given: nothing is touched");
 		goto over;
 	}
+	voted = true;
 	wait_us(10000);
 	if (lpi == 0) {
 		lpi = ml_io_map(LPI_PINS_PA, 0x20000);
@@ -875,19 +1138,27 @@ jack_thread(void *parameter, __unused wait_result_t result)
 	if (level >= 2 && !codec_sets(codec_init, sizeof(codec_init) / sizeof(codec_init[0]))) {
 		goto back;
 	}
-	if (level == 2 || level >= 4) {
+	if (level == 6) {
+		doze_check();
+	} else if (level == 2 || level >= 4) {
 		mbhc_watch(level);
 	} else if (level == 3 && bus_up(&rx_bus)) {
 		(void)bus_find(&rx_bus);
 	}
 back:
 	bus_down(&rx_bus);
-	if (lpi != 0) {
+	if (lpi != 0 && voted) {
 		pins_back();
 	}
 	bus_down(&tx_bus);
 	(void)hakios_lpass_macros(0);
 	say("run %u is over%s", level, broken ? ": STOPPED AT AN ERROR" : "");
+	if (level == 5 && broken && slept && !jack_stop) {
+		slept = false;
+		doze_ms = 0;
+		say("once more, the bus kept awake");
+		goto again;
+	}
 over:
 	__atomic_store_n(&jack_running, 0, __ATOMIC_RELEASE);
 	thread_terminate(current_thread());
@@ -912,6 +1183,7 @@ hakios_jack_start(void)
 	thread_t thread;
 
 	PE_parse_boot_argn("jack", &on, sizeof(on));
+	PE_parse_boot_argn("jack_doze", &doze_ms, sizeof(doze_ms));
 	if (on == 0 || __atomic_exchange_n(&jack_running, 1, __ATOMIC_ACQUIRE) != 0) {
 		return;
 	}
@@ -936,11 +1208,12 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
 		return ENODEV;          /* (the Pixel 4a's parts, as in sm7150_adsp.c) */
 	}
-	if (value > 5) {
+	if (value > 6) {
 		return EINVAL;
 	}
 	if (value == 0) {
 		jack_stop = true;
+		thread_wakeup((event_t)&woken);
 		return 0;
 	}
 	if (__atomic_exchange_n(&jack_running, 1, __ATOMIC_ACQUIRE) != 0) {
@@ -956,10 +1229,14 @@ sysctl_jack_check SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, jack_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_jack_check, "I",
-    "the headphone jack by hand: 0 what runs is ended, 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus, 4 the sound too");
+    "the headphone jack by hand: 0 what runs is ended, 1 the codec's ID, 2 its plug detector watched, 3 a look at the headphones' bus, 4 the sound too, 6 the bus asleep until the codec calls");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack_volume, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_volume, 0, "jack_check=4: the headphones' volume, -84 to 0 dB (Android's: -10)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack_slope, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_slope, 0, "percent of Darwin's steps under the loudest that the headphones take (0 to 100)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack_volume_now, CTLFLAG_RD | CTLFLAG_LOCKED, &volume_now, 0, "the headphones' digital volume now, dB");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_doze, CTLFLAG_RW | CTLFLAG_LOCKED, &doze_ms, 0, "the jack empty: ms the bus sleeps at most until the codec calls; 0 awake");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_dozes, CTLFLAG_RD | CTLFLAG_LOCKED, &doze_count, 0, "how often the bus slept");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &doze_calls, 0, "how often the codec called");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_lost, CTLFLAG_RD | CTLFLAG_LOCKED, &lost_count, 0, "how often the bus had to be set up anew after that");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, jack_secs, CTLFLAG_RW | CTLFLAG_LOCKED, &jack_secs, 0, "jack_check=2: how long the detector is watched");
 SYSCTL_INT(_kern_hakios, OID_AUTO, jack, CTLFLAG_RD | CTLFLAG_LOCKED, &jack_state, 0, "-1 not watched, 0 empty, 1 headphones, 2 a headset");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, jack_log, CTLFLAG_RD | CTLFLAG_LOCKED, jack_log, 0, "what the last jack_check found");
