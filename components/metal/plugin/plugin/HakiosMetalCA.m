@@ -2056,10 +2056,12 @@ HM_REFUSES_OUT_LOUD
 @interface HakiosMetalComputePipelineState : _MTLComputePipelineState {
 	HakiosMetalDevice *_device;
 	hakios_metal_kernel *_kernel;
+	BOOL _pastTheEdge;                       /* QuartzCore's rgb_to_420f (see -hakiosDispatch:) */
 	NSString *_label;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device kernel:(hakios_metal_kernel *)kernel descriptor:(id)descriptor;
 - (hakios_metal_kernel *)hakiosKernel;
+- (BOOL)hakiosPastTheEdge;
 @end
 
 /* A render pipeline state: a vertex and a fragment function compiled and linked by hakios-metal for one colour
@@ -7094,6 +7096,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	_device = [device retain];
 	_kernel = kernel;
+	_pastTheEdge = strcmp(hakios_metal_kernel_name(kernel), "rgb_to_420f") == 0;
 	_label = [[descriptor label] copy];
 	return self;
 }
@@ -7109,6 +7112,7 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (hakios_metal_kernel *)hakiosKernel { return _kernel; }
+- (BOOL)hakiosPastTheEdge { return _pastTheEdge; }
 
 /* the three numbers the base class answers with nothing: they come from whoever compiled the kernel */
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return hakios_metal_kernel_max_threads(_kernel); }
@@ -10581,7 +10585,7 @@ hm_use(NSMutableArray **kept, const id *resources, NSUInteger count)
 	uint64_t offsets[HM_MAX_BUFFERS];
 	hakios_metal_texture *textures[HM_MAX_TEXTURES];
 	hakios_metal_sampler *samplers[HM_MAX_SAMPLERS];
-	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
+	unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 	const unsigned n[3] = { (unsigned)grid.width, (unsigned)grid.height, (unsigned)grid.depth };
 
@@ -10604,6 +10608,18 @@ hm_use(NSMutableArray **kept, const id *resources, NSUInteger count)
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
 		samplers[i] = _samplers[i] != nil ? [_samplers[i] hakiosSampler] : NULL;
+	}
+	/*
+	 * rgb_to_420f, a screen recording's (or a mirrored display's) picture made YCbCr: a thread for each 2x2 pixels writes
+	 * the chroma at its place and the luma at twice it, and nothing else. QuartzCore asks for (width + 15) / 8 groups of
+	 * 16 threads each way, sixteen times the picture: 30 ms of the A618 a frame, 27 of them for writes past the edges,
+	 * which go nowhere (an iPhone's scaler does this, not its GPU). The groups wholly past the chroma's edges are left out.
+	 */
+	if ([_pipeline hakiosPastTheEdge] && args == nil && n[0] == 0 && t[0] != 0 && t[1] != 0 && _highestTexture > 3 && textures[3] != NULL) {
+		const unsigned w = (hakios_metal_texture_width(textures[3]) + t[0] - 1) / t[0], h = (hakios_metal_texture_height(textures[3]) + t[1] - 1) / t[1];
+
+		g[0] = g[0] > w ? w : g[0];
+		g[1] = g[1] > h ? h : g[1];
 	}
 	/* hakios-metal judges the bindings against the kernel's own declaration (a missing buffer, texture or sampler, an
 	 * offset that is not a multiple of 4, a size the metadata contradicts, a texture whose format is not the kernel's
