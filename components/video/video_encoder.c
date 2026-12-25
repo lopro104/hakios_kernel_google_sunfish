@@ -1067,27 +1067,19 @@ create_instance(FourCharCode codec, CFAllocatorRef allocator, VTVideoEncoderRef 
 	return status;
 }
 
-/* registers the encoder in this process, when the phone has the hardware */
-__attribute__((visibility("hidden"))) void
-hakios_video_encoder_register(void)
+static void
+register_encoders(void)
 {
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
 	void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_NOW | RTLD_GLOBAL);
 	void *hevc = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
-	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosVideo"));
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
 	CFStringRef *p;
 	OSStatus status[2];
 
-	sysctlbyname("kern.bootargs", args, &size, NULL, 0);
-	verbose = strstr(args, "hakios_venc=2") != NULL || getenv("HAKIOS_VENC_VERBOSE") != NULL;
-	if (service == MACH_PORT_NULL || vt == NULL || cm == NULL || strstr(args, "hakios_venc=0") != NULL) {
-		syslog(LOG_NOTICE, "hakios-video: no hardware encoder registered (%s)", service == MACH_PORT_NULL ? "no HakiosVideo service" :
-		    "hakios_venc=0");
+	if (vt == NULL || cm == NULL) {
+		syslog(LOG_ERR, "hakios-video: no VideoToolbox or CoreMedia: no hardware encoder registered");
 		return;
 	}
-	IOObjectRelease(service);
 	get_class_id = dlsym(vt, "VTVideoEncoderGetClassID");
 	set_attributes = dlsym(vt, "VTEncoderSessionSetPixelBufferAttributes");
 	emit = dlsym(vt, "VTEncoderSessionEmitEncodedFrame");
@@ -1135,4 +1127,60 @@ hakios_video_encoder_register(void)
 		CFRelease(d);
 	}
 	syslog(LOG_NOTICE, "hakios-video: the hardware's encoders registered (H.264 %d, HEVC %d)", (int)status[0], (int)status[1]);
+}
+
+/* the service is there: at once, or when the kernel has brought the core up */
+static void
+service_is_up(__unused void *context, io_iterator_t services)
+{
+	static dispatch_once_t once;
+	io_service_t service;
+	bool any = false;
+
+	while ((service = IOIteratorNext(services)) != MACH_PORT_NULL) {
+		IOObjectRelease(service);
+		any = true;
+	}
+	if (any) {
+		dispatch_once(&once, ^{
+			register_encoders();
+		});
+	}
+}
+
+/*
+ * Registers the encoder in this process, when the phone has the hardware. The kernel brings the core up about a minute
+ * after its start (sm7150_venus.c, venus_delay), long after cameracaptured's: looking once left that one with Apple's
+ * software encoder until it started again (36 s for a film's first picture, 12-25). VideoToolbox looks its encoders up
+ * for each session, so a later registration serves every session made after it.
+ */
+__attribute__((visibility("hidden"))) void
+hakios_video_encoder_register(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	IONotificationPortRef port;
+	io_iterator_t services = MACH_PORT_NULL;
+	kern_return_t kr;
+
+	sysctlbyname("kern.bootargs", args, &size, NULL, 0);
+	verbose = strstr(args, "hakios_venc=2") != NULL || getenv("HAKIOS_VENC_VERBOSE") != NULL;
+	if (strstr(args, "hakios_venc=0") != NULL) {
+		syslog(LOG_NOTICE, "hakios-video: no hardware encoder registered (hakios_venc=0)");
+		return;
+	}
+	port = IONotificationPortCreate(kIOMainPortDefault);
+	if (port == NULL) {
+		syslog(LOG_ERR, "hakios-video: no notification port: no hardware encoder registered");
+		return;
+	}
+	IONotificationPortSetDispatchQueue(port, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, IOServiceMatching("HakiosVideo"), service_is_up, NULL,
+	    &services);
+	if (kr != KERN_SUCCESS) {
+		syslog(LOG_ERR, "hakios-video: the HakiosVideo service cannot be waited for (%#x): no hardware encoder registered", kr);
+		IONotificationPortDestroy(port);
+		return;
+	}
+	service_is_up(NULL, services);  /* the ones there already; this also arms the notification */
 }
