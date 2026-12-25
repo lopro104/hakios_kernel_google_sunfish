@@ -73,7 +73,11 @@ extern "C" void hakios_voice_mute(bool muted) __attribute__((weak));
 // NAS frames left the SIM and registration state stale until the SIM was reinserted. A dropped frame is a lost answer: keep room.
 #define BB_QUEUE 1024u
 #define BB_READS 8u                      // asynchronous reads waiting for a frame, per channel
-#define BB_TX 64u                        // QMI messages waiting for the Wi-Fi thread
+// QMI messages waiting for the Wi-Fi thread. CommCenter asks some 500 things within a second of its start and after each reset. With 64
+// the queue overflowed, the lost requests made CommCenter reset the baseband (ATCS_TIMEOUT), which asked them all again: once in,
+// a start went round so every 25 s for 12 minutes and more (2026-12-25: 986 lost, 29 resets).
+#define BB_TX 1024u
+#define BB_TX_BATCH 64u                  // taken at once: more than one flow-controlled service can hold (QRTR_TX_FLOW_HIGH)
 #define BB_SYNC_READ_SECONDS 30u
 
 // Which SAHARA images the device end asks for. SBL1 (Qualcomm image id 0x15) is the first image a boot loader requests; the rest of
@@ -362,7 +366,7 @@ static void bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const
   uint8_t *copy = len ? static_cast<uint8_t *>(IOMallocData(len)) : nullptr;
   if (!copy || bb_tx_count == BB_TX) {
     if (copy) IOFreeData(copy, len);
-    bb_tx_dropped++;
+    if (bb_tx_dropped++ < 8u) printf("COACHZ baseband: a request for the modem is lost (%s, %u waiting)\n", copy ? "queue full" : "no memory", bb_tx_count);
     return;
   }
   memcpy(copy, data, len);
@@ -1987,7 +1991,7 @@ extern "C" void coachz_baseband_poll(void)
 {
   if (!bb_lock || !bb_send) return;
   BB_AT();
-  bb_tx batch[16];
+  static bb_tx batch[BB_TX_BATCH], keep[BB_TX_BATCH];   // (this function runs on one thread only)
   uint32_t n = 0, released[16], r = 0, port;
   IOLockLock(bb_lock);
   BB_AT();
@@ -1999,7 +2003,7 @@ extern "C" void coachz_baseband_poll(void)
   BB_AT();
   bb_ims_step();
   BB_AT();
-  while (bb_tx_count && n < 16) {
+  while (bb_tx_count && n < BB_TX_BATCH) {
     batch[n++] = bb_txq[bb_tx_head];
     bb_tx_head = (bb_tx_head + 1) % BB_TX;
     bb_tx_count--;
@@ -2013,7 +2017,6 @@ extern "C" void coachz_baseband_poll(void)
   // CommCenter's request unanswered (ATCS_TIMEOUT) and ABM reset the baseband. bb_send: 1 sent, 0 the transport is busy
   // (nothing more this time), -1 that destination is flow-controlled (QRTR RESUME_TX pending): its later messages wait
   // too, in order, and the others go.
-  bb_tx keep[16];
   uint32_t kept = 0, held_node[16], held_port[16], held = 0;
   bool busy = false;
   for (uint32_t i = 0; i < n; i++) {
