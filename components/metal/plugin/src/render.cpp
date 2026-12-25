@@ -172,8 +172,8 @@ bool checkStage(const Stage& s, std::string* why) {
     if (k.instrlen == 0 || uint64_t(k.numWords) * 4 < uint64_t(k.instrlen) * 128) {
         return refuse(why, name() + ": " + n(k.numWords) + " words do not hold its instrlen of " + n(k.instrlen) + " units");
     }
-    if (k.numSamp > 31) {
-        return refuse(why, name() + ": numSamp " + n(k.numSamp) + " does not fit SP_xS_CONFIG.NSAMP's 5 bits (31 at most)");
+    if (k.numSamp > 255) {
+        return refuse(why, name() + ": numSamp " + n(k.numSamp) + " does not fit SP_xS_CONFIG.NTEX's 8 bits (255 at most)");
     }
     // A `constant` buffer is a range ir3 pushes or an ldc through a UBO descriptor (uboDescriptors); a `device` one an
     // SSBO through the 3D pipeline's IBO table (gfxIbos), its slots the Metal buffer indices; images there are not served
@@ -189,7 +189,7 @@ bool checkStage(const Stage& s, std::string* why) {
             return refuse(why, name() + " stores through texture " + n(i) + " as an image: images in a draw (the 3D IBO table) are not served");
         }
     }
-    if (k.numTextureSlots > kMaxDrawTextureSlots || (k.samplerMask >> kMaxDrawTextureSlots) != 0) {
+    if (k.numTextureSlots > kMaxDrawTextureSlots || (uint64_t(k.samplerMask) >> kMaxDrawTextureSlots) != 0) {
         return refuse(why, name() + " names texture or sampler indices past " + n(kMaxDrawTextureSlots - 1) + ": the tables hold " + n(kMaxDrawTextureSlots));
     }
     for (uint32_t i = k.numTextureSlots; i < kMaxTextureSlots; i++) {
@@ -594,17 +594,32 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
 // slot without a sampler zeros, dummy_sampler) -- compute's rule (compute.cpp), the table in the pass's kTableFsAt.
 // Every prefetch's slots must name a loaded texture and a bound sampler: the prefetch reads them before the FS's
 // first instruction, and a slot past the count would be a stale descriptor.
-constexpr uint32_t kFsTexConstAt = kTableFsAt;                       // kMaxDrawTextureSlots * 64 = 1024 bytes, 64-aligned
-constexpr uint32_t kFsTexSampAt = kTableFsAt + kMaxDrawTextureSlots * 64;  // kMaxDrawTextureSlots * 16 = 256 bytes
-// The VS's, the same group into SB6_VS_TEX by CP_LOAD_STATE6_GEOM with SP_VS_TEX_* (fd6_texture.cc's VS_TEX): past the
-// FS's, as the VS's own part of the table is the 3D IBO table's (kGfxIboAt) and full with it.
-constexpr uint32_t kVsTexConstAt = kFsTexSampAt + kMaxDrawTextureSlots * 16;
-constexpr uint32_t kVsTexSampAt = kVsTexConstAt + kMaxDrawTextureSlots * 64;
-static_assert(kVsTexConstAt % 64 == 0 && kVsTexSampAt + kMaxDrawTextureSlots * 16 <= kTableFsAt + 4096, "the two stages' tables fit the FS's part of the pass's table");
-// ...and past them the copies of the constant ranges bound where the command processor cannot load from (PushedRange::copy)
-constexpr uint32_t kConstCopyAt = kVsTexSampAt + kMaxDrawTextureSlots * 16;
+//
+// The VS's, the same group into SB6_VS_TEX by CP_LOAD_STATE6_GEOM with SP_VS_TEX_* (fd6_texture.cc's VS_TEX), lie past
+// the FS's, and past them the copies of the constant ranges bound where the command processor cannot load from
+// (PushedRange::copy). A stage has room for 16 textures, and for 32 when it uses more: Metal lets a stage have 31
+// textures, and every draw paying for them would take a table half as large again. Two stages past 16 leave no room for
+// copies in the FS's part, so then everything moves down to where the IBO table of the draw ends.
+struct TextureTables {
+    uint32_t fsConst, fsSamp, vsConst, vsSamp, copy;   // offsets into the pass's table
+};
 constexpr uint32_t kConstCopyEnd = kTableFsAt + 4096;
-static_assert(kConstCopyAt % 16 == 0 && kConstCopyAt < kConstCopyEnd, "room for the constant copies, 16-aligned");
+constexpr uint32_t kNarrowTextureSlots = 16;
+uint32_t tableSlotsOf(const Kernel& k) {
+    return k.numTextureSlots > kNarrowTextureSlots || (uint64_t(k.samplerMask) >> kNarrowTextureSlots) != 0 ? kMaxDrawTextureSlots : kNarrowTextureSlots;
+}
+constexpr TextureTables textureTables(uint32_t vsSlots, uint32_t fsSlots, uint32_t numIbos) {
+    TextureTables t{};
+    t.fsConst = vsSlots + fsSlots <= kNarrowTextureSlots + kMaxDrawTextureSlots ? kTableFsAt : kTableVsAt + numIbos * 64;
+    t.fsSamp = t.fsConst + fsSlots * 64;
+    t.vsConst = t.fsSamp + fsSlots * 16;
+    t.vsSamp = t.vsConst + vsSlots * 64;
+    t.copy = t.vsSamp + vsSlots * 16;
+    return t;
+}
+static_assert(kNarrowTextureSlots * 16 % 64 == 0 && kTableFsAt % 64 == 0 && kTableVsAt % 64 == 0, "the VS's descriptors are 64-aligned");
+static_assert(textureTables(kNarrowTextureSlots, kMaxDrawTextureSlots, 0).copy < kConstCopyEnd, "one wide stage fits the FS's part");
+static_assert(textureTables(kMaxDrawTextureSlots, kMaxDrawTextureSlots, 0).copy + 31 * 64 <= kConstCopyEnd, "two wide stages fit beside a stage's 31 buffers");
 
 // Each range to be copied a place in the table's copy room, in order; one that does not fit is read here instead (its
 // buffer's pages are this processor's to read, slowly). False with *why when that buffer is mapped nowhere.
@@ -741,7 +756,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         if (kt.isNull || ((b.nullMask >> t) & 1) != 0) {
             // The null texture's slot, bound by the draw (CommandQueue::nullTexture), and sampled in whatever dimension
             // and class the shader asked for it in -- fixed_frag_lph_cph asks as 2D and as 3D through the one slot, and
-            // the table has no 17th for a second descriptor. One 2D 1x1 descriptor serves both: on the phone a 3D sample
+            // the table has no other slot for a second descriptor. One 2D 1x1 descriptor serves both: on the phone a 3D sample
             // through it reads its one texel as the 2D sample does (probe 9s), so whatever is in that texel is what both read.
             TexConst d = tex->sampledDescriptor();
             memcpy(out->texWords[t], d.dword, sizeof d.dword);
@@ -1374,13 +1389,19 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!staticsCached && (!checkStage(vs, why) || !checkStage(fs, why))) {
         return false;
     }
+    const uint32_t numIbos = std::max(vs.k.numSsbos, fs.k.numSsbos);   // (GfxIbos::count is never more)
+    const TextureTables tables = textureTables(tableSlotsOf(vs.k), tableSlotsOf(fs.k), numIbos);
+    if (tables.copy > kConstCopyEnd) {
+        return refuse(why, "the stages' " + n(vs.k.numTextureSlots) + " and " + n(fs.k.numTextureSlots) + " textures and " + n(numIbos) +
+                               " device buffers do not fit a draw's table together");
+    }
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     std::vector<PushedRange> vsRanges, fsRanges;
     if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
         return false;
     }
     {
-        uint32_t copyAt = kConstCopyAt;
+        uint32_t copyAt = tables.copy;
         if (!placeCopies(&vsRanges, &copyAt, vs, why) || !placeCopies(&fsRanges, &copyAt, fs, why)) return false;
     }
     if (vs.k.constlen + fs.k.constlen > kMaxConstPipeline) {
@@ -1660,12 +1681,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     auto slots = [](const StageTextures& t) { return std::min<uint32_t>(std::max(t.numTex, t.numSamp), kMaxDrawTextureSlots); };
     const uint32_t fsSlots = slots(fsTex), vsSlots = slots(vsTex);
     if (fsSlots != 0) {
-        memcpy(tableCpu + kFsTexConstAt, fsTex.texWords, size_t(fsSlots) * sizeof fsTex.texWords[0]);
-        memcpy(tableCpu + kFsTexSampAt, fsTex.sampWords, size_t(fsSlots) * sizeof fsTex.sampWords[0]);
+        memcpy(tableCpu + tables.fsConst, fsTex.texWords, size_t(fsSlots) * sizeof fsTex.texWords[0]);
+        memcpy(tableCpu + tables.fsSamp, fsTex.sampWords, size_t(fsSlots) * sizeof fsTex.sampWords[0]);
     }
     if (vsSlots != 0) {
-        memcpy(tableCpu + kVsTexConstAt, vsTex.texWords, size_t(vsSlots) * sizeof vsTex.texWords[0]);
-        memcpy(tableCpu + kVsTexSampAt, vsTex.sampWords, size_t(vsSlots) * sizeof vsTex.sampWords[0]);
+        memcpy(tableCpu + tables.vsConst, vsTex.texWords, size_t(vsSlots) * sizeof vsTex.texWords[0]);
+        memcpy(tableCpu + tables.vsSamp, vsTex.sampWords, size_t(vsSlots) * sizeof vsTex.sampWords[0]);
     }
     MrtWords mrts[kMaxColorOutputs] = {};
     uint32_t srgbMask = 0;
@@ -1831,7 +1852,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(sProgramConfig, REG_A6XX_HLSQ_INVALIDATE_CMD,
             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
-        reg(sProgramConfig, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numSsbos));
+        reg(sProgramConfig, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, samplerCountOf(vs.k), vs.k.numSsbos));
         reg(sProgramConfig, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
         reg(sProgramConfig, REG_A6XX_SP_HS_CONFIG, 0);
         reg(sProgramConfig, REG_A6XX_HLSQ_HS_CNTL, 0);
@@ -1839,7 +1860,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(sProgramConfig, REG_A6XX_HLSQ_DS_CNTL, 0);
         reg(sProgramConfig, REG_A6XX_SP_GS_CONFIG, 0);
         reg(sProgramConfig, REG_A6XX_HLSQ_GS_CNTL, 0);
-        reg(sProgramConfig, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numSsbos));
+        reg(sProgramConfig, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, samplerCountOf(fs.k), fs.k.numSsbos));
         reg(sProgramConfig, REG_A6XX_HLSQ_FS_CNTL, hlsqFsCntl(fs.k.constlen));
         // the 3D IBO table's count (fd6's nibo(fs); here the larger of the two stages', the table being one), and the table
         // itself: CP_LOAD_STATE6 (the plain opcode) of ST6_SHADER into SB6_IBO, as both witnesses load it (tu_pipeline.cc:
@@ -1926,14 +1947,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // SP_FS_CONFIG's NTEX and NSAMP (step 9) stay ir3's num_samp, as compute leaves SP_CS_CONFIG's.
     if (o.fsTextures) {
         if (fsTex.numTex != 0) {
-            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_FS_TEX, fsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kFsTexSampAt)),
-                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kFsTexSampAt) >> 32))};
+            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_FS_TEX, fsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + tables.fsSamp)),
+                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + tables.fsSamp) >> 32))};
             stream.packet(CP_LOAD_STATE6_FRAG, w, 3);
-            reg64(stream, REG_A6XX_SP_FS_TEX_SAMP, table + kFsTexSampAt);
-            uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, SB6_FS_TEX, fsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kFsTexConstAt)),
-                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kFsTexConstAt) >> 32))};
+            reg64(stream, REG_A6XX_SP_FS_TEX_SAMP, table + tables.fsSamp);
+            uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, SB6_FS_TEX, fsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + tables.fsConst)),
+                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + tables.fsConst) >> 32))};
             stream.packet(CP_LOAD_STATE6_FRAG, t, 3);
-            reg64(stream, REG_A6XX_SP_FS_TEX_CONST, table + kFsTexConstAt);
+            reg64(stream, REG_A6XX_SP_FS_TEX_CONST, table + tables.fsConst);
         }
         reg(stream, REG_A6XX_SP_FS_TEX_COUNT, fsTex.numTex);
     }
@@ -1941,14 +1962,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // written 0 without textures, so that no earlier owner's stays
     if (o.vsTextures) {
         if (vsTex.numTex != 0) {
-            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_VS_TEX, vsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kVsTexSampAt)),
-                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kVsTexSampAt) >> 32))};
+            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_VS_TEX, vsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + tables.vsSamp)),
+                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + tables.vsSamp) >> 32))};
             stream.packet(CP_LOAD_STATE6_GEOM, w, 3);
-            reg64(stream, REG_A6XX_SP_VS_TEX_SAMP, table + kVsTexSampAt);
-            uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, SB6_VS_TEX, vsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + kVsTexConstAt)),
-                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + kVsTexConstAt) >> 32))};
+            reg64(stream, REG_A6XX_SP_VS_TEX_SAMP, table + tables.vsSamp);
+            uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, SB6_VS_TEX, vsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + tables.vsConst)),
+                             CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + tables.vsConst) >> 32))};
             stream.packet(CP_LOAD_STATE6_GEOM, t, 3);
-            reg64(stream, REG_A6XX_SP_VS_TEX_CONST, table + kVsTexConstAt);
+            reg64(stream, REG_A6XX_SP_VS_TEX_CONST, table + tables.vsConst);
         }
         reg(stream, REG_A6XX_SP_VS_TEX_COUNT, vsTex.numTex);
     }

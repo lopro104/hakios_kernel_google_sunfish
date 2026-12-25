@@ -1192,11 +1192,9 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     // highest sampler named, which costs nothing when, as in every kernel so far, the texture count already covers it.
     uint32_t numSamp = uint32_t(v->num_samp);
     if (k.samplerMask != 0 && highestSampler + 1 > numSamp) numSamp = highestSampler + 1;
-    // (a kernel's NTEX is 8 bits and its NSAMP counts the samplers past 31 textures and images: compute.cpp; a draw
-    // stage's xS_CONFIG keeps NSAMP = numSamp, and render.cpp refuses one past 31)
-    if (numSamp > (v->type == MESA_SHADER_COMPUTE ? 255u : 31u)) {
-        return refuse(why, std::string(t.name()) + " counts " + std::to_string(numSamp) + " textures and images: " +
-                               (v->type == MESA_SHADER_COMPUTE ? "NTEX holds 255" : "NSAMP holds 31"));
+    // (NTEX is 8 bits; NSAMP's 5 are samplerCountOf's affair)
+    if (numSamp > 255) {
+        return refuse(why, std::string(t.name()) + " counts " + std::to_string(numSamp) + " textures and images: NTEX holds 255");
     }
     out.name = t.nir->info.name ? t.nir->info.name : "kernel";
     for (unsigned i = 0; i < t.info.num_resources; i++) {

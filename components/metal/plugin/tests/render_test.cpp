@@ -334,8 +334,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             CHECK_EQ(e.reg(a6xx::REG_A6XX_SP_FS_INSTRLEN), 128u);
         }
         p = handProgram();
-        p.fs.k.numSamp = 32;
-        refused(r, p, pass, d, "hand_fs: numSamp 32 does not fit SP_xS_CONFIG.NSAMP's 5 bits (31 at most)");
+        p.fs.k.numSamp = 256;
+        refused(r, p, pass, d, "hand_fs: numSamp 256 does not fit SP_xS_CONFIG.NTEX's 8 bits (255 at most)");
         p = handProgram();
         p.vs.k.numSsbos = 1;   // a device buffer left unbound: the 3D IBO table's null descriptor there, drawn (as a
         p.vs.k.numIbos = 1;    // read the draw never makes is left unbound on an Apple GPU: VFX's prev_next)
@@ -407,8 +407,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.fs.k.textures[2].kind = kTexImage;
         refused(r, p, pass, d, "hand_fs stores through texture 2 as an image: images in a draw (the 3D IBO table) are not served");
         p = handProgram();
-        p.fs.k.samplerMask = 1u << 16;
-        refused(r, p, pass, d, "hand_fs names texture or sampler indices past 15: the tables hold 16");
+        p.fs.k.numTextureSlots = 33;
+        refused(r, p, pass, d, "hand_fs names texture or sampler indices past 31: the tables hold 32");
         p = handProgram();
         p.fs.k.driverParamsOffsetVec4 = 0;
         refused(r, p, pass, d, "hand_fs reads driver params at vec4 0: only a vertex stage's are served");
@@ -695,6 +695,66 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
 }
 
 // --- the words, against the literals worked out by hand (a6xx-draw.md; tests/a6xx_test.cpp) ---------------------------------
+
+// 31 textures a stage, Metal's limit: in one stage, in the other, in both at once beside 31 device buffers. Each stage's
+// descriptors lie in the draw's table apart from the other's and from the buffers', each its own texture's.
+TEST(a_draw_takes_31_textures_a_stage) {
+    for (int which = 1; which <= 3; which++) {
+        for (uint32_t buffers : {0u, 31u}) {
+            Rig r;
+            auto t = target(r);
+            RenderPass pass;
+            pass.color0 = t.get();
+            const Draw d = wholeDraw();
+            Program p = handProgram();
+            std::vector<decltype(target(r))> made;
+            Bindings vb, fb;
+            std::string why;
+            auto fill = [&](Kernel& k, Bindings& b) {
+                k.numTextureSlots = 31;
+                k.numSamp = 31 + 4;   // (as ir3 counts a stage with images on top: past NSAMP's 5 bits)
+                k.samplerMask = 1u << 2;
+                for (uint32_t i = 0; i < 31; i++) {
+                    k.textures[i].kind = kTexSampled;
+                    k.textures[i].dim = kTexDim2D;
+                    k.textures[i].element = kElemFloat;
+                    made.push_back(target(r));
+                    b.textures.push_back(made.back().get());
+                }
+            };
+            if (which & 1) fill(p.fs.k, fb);
+            if (which & 2) fill(p.vs.k, vb);
+            auto some = newBuffer(*r.gpu, 256, &why);
+            CHECK(some != nullptr);
+            p.vs.k.numSsbos = buffers;
+            vb.buffers.assign(buffers, Binding{some.get(), 0});
+            {
+                Encoded e(r, p, pass, d, render::Options{}, vb, fb);
+                CHECK(e.ok);
+                if (!e.ok) std::printf("       %s\n", e.error.c_str());
+                if (e.ok && (which & 1)) CHECK_EQ(e.reg(a6xx::REG_A6XX_SP_FS_CONFIG) >> 17 & 31, 3u);
+                for (int s = 1; e.ok && s <= 2; s++) {
+                    if ((which & s) == 0) continue;
+                    const uint32_t at = e.reg(s == 1 ? a6xx::REG_A6XX_SP_FS_TEX_CONST : a6xx::REG_A6XX_SP_VS_TEX_CONST) - uint32_t(e.table->gpuAddress());
+                    CHECK(at >= render::kTableVsAt + 64 * buffers && at + 31 * 64 <= render::kTableBytes);
+                    for (uint32_t i = 0; at + 31 * 64 <= render::kTableBytes && i < 31; i++) {
+                        const a6xx::TexConst want = (s == 1 ? fb : vb).textures[i]->sampledDescriptor();
+                        CHECK(memcmp(static_cast<const uint8_t*>(e.table->contents()) + at + 64 * i, want.dword, 64) == 0);
+                    }
+                }
+            }
+            auto cb = r.queue->commandBuffer();
+            CHECK(cb->draw(p, pass, d, vb, fb));
+            cb->commit();
+            cb->waitUntilCompleted();
+            const auto& st = r.fake->stats();
+            if (st.faults != 0) std::printf("       fake: %s\n", st.lastFault.c_str());
+            CHECK_EQ(st.faults, 0u);
+            CHECK_EQ(st.lastDraw.fsTextureCount, which & 1 ? 31u : 0u);
+            CHECK_EQ(st.lastDraw.vsTextureCount, which & 2 ? 31u : 0u);
+        }
+    }
+}
 
 TEST(render_encodes_the_first_triangles_registers) {
     Rig r;

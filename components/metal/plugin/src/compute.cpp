@@ -496,18 +496,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
     {
-        // NTEX ir3's num_samp, as Gallium writes it; NSAMP the same while it fits its 5 bits, which is every kernel with
-        // 16 textures or fewer. Past them (ir3 counts each image at its Metal index on top of the textures:
-        // vfx_hybrid_composite's 20 textures and images at 17 and 18 come to 39) NSAMP counts what it names, the sampler
-        // states: the highest the kernel samples with, plus one
-        uint32_t nsamp = k.numSamp;
-        if (nsamp > 31) {
-            nsamp = 1;
-            for (uint32_t i = 0; i < 32; i++)
-                if (k.samplerMask >> i & 1) nsamp = i + 1;
-            nsamp = std::min(nsamp, 31u);
-        }
-        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
+        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, samplerCountOf(k)), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,

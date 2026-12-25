@@ -832,7 +832,7 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         }
         uint32_t ntex = fieldOf(config, A6XX_SP_CS_CONFIG_NTEX__MASK, A6XX_SP_CS_CONFIG_NTEX__SHIFT);
         uint32_t nsamp = fieldOf(config, A6XX_SP_CS_CONFIG_NSAMP__MASK, A6XX_SP_CS_CONFIG_NSAMP__SHIFT);
-        if (ntex < texCount || ntex != nsamp) {
+        if (ntex < texCount || (ntex <= 31 ? ntex != nsamp : nsamp < cs_.sampUnits)) {
             // ir3's num_samp counts the images too, so NTEX may exceed the table (Gallium's stream for every shader with
             // an image); less than the table, or NTEX and NSAMP apart, is a stream nobody emits
             fault(text("SP_CS_CONFIG names %llu textures and %llu samplers; SP_CS_TEX_COUNT says %llu (NTEX must cover it and equal NSAMP)", ntex, nsamp, texCount));
@@ -1734,7 +1734,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         const uint32_t config = reg(configReg);
         const uint32_t ntex = fieldOf(config, A6XX_SP_FS_CONFIG_NTEX__MASK, A6XX_SP_FS_CONFIG_NTEX__SHIFT);
         const uint32_t nsamp = fieldOf(config, A6XX_SP_FS_CONFIG_NSAMP__MASK, A6XX_SP_FS_CONFIG_NSAMP__SHIFT);
-        if (ntex < *count || ntex != nsamp) {
+        // (NSAMP is 5 bits: with NTEX past them it counts the sampler states)
+        if (ntex < *count || (ntex <= 31 ? ntex != nsamp : nsamp < xs.sampUnits)) {
             fault("SP_" + U + text("_CONFIG names %llu textures and %llu samplers; ", ntex, nsamp) + "SP_" + U +
                   text("_TEX_COUNT says %llu (NTEX must cover it and equal NSAMP)", *count));
             return false;

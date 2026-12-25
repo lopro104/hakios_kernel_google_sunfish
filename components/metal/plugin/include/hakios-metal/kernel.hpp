@@ -56,11 +56,11 @@ constexpr uint32_t kNoConstRegid = 0xff;
 constexpr uint32_t kMaxUboRanges = 32;
 constexpr uint32_t kMaxBufs = 4;
 constexpr uint32_t kMaxTextureSlots = 32;
-// a draw's stages keep 16 (render.cpp lays both stages' texture and sampler tables into 4 KiB of the pass's table); a
-// kernel has 32: SP_CS_TEX_COUNT is 8 bits and 16 is Gallium's own choice for GL, not the GPU's, and ir3 reaches an
-// index past 15 through a register instead of folding it (ir3_cp.c). VFX's vfx_hybrid_composite reads 18 textures
-// at indices to 19 and stores two images at 17 and 18.
-constexpr uint32_t kMaxDrawTextureSlots = 16;
+// SP_xS_TEX_COUNT is 8 bits and 16 is Gallium's own choice for GL, not the GPU's, and ir3 reaches an index past 15
+// through a register instead of folding it (ir3_cp.c). VFX's vfx_hybrid_composite reads 18 textures at indices to 19 and
+// stores two images at 17 and 18; Unreal's deferred lighting has fragment stages of more than 16. A draw lays both
+// stages' tables into its own (render.cpp: TextureTables).
+constexpr uint32_t kMaxDrawTextureSlots = kMaxTextureSlots;
 
 // What one Metal texture index is to a kernel, as its instructions use it (see Kernel::textures).
 enum KernelTextureKind : uint8_t {
@@ -177,5 +177,18 @@ struct Kernel {
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
 };
+
+// SP_xS_CONFIG's NSAMP: ir3's num_samp, NTEX's own value, as Gallium writes it, while it fits the field's 5 bits, which is
+// every shader of 16 textures or fewer. Past them (ir3 counts each image at its Metal index on top of the textures:
+// vfx_hybrid_composite's 20 textures and images at 17 and 18 come to 39) it counts what it names, the sampler states: the
+// highest the shader samples with, plus one.
+inline uint32_t samplerCountOf(const Kernel& k) {
+    if (k.numSamp <= 31) return k.numSamp;
+    uint32_t count = 1;
+    for (uint32_t i = 0; i < 31; i++) {
+        if (k.samplerMask >> i & 1) count = i + 1;
+    }
+    return count;
+}
 
 } // namespace hakios::metal
