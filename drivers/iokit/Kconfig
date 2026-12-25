@@ -25,7 +25,12 @@ config IOKIT_BLUETOOTH
 config IOKIT_KEYSTORE
 	def_bool y
 	help
-	  AppleKeyStore for a device without a passcode (MiniAppleKeyStore.cpp).
+	  AppleKeyStore, with the screen's passcode when the kernel is started with passcode=1 (MiniAppleKeyStore.cpp).
+
+config IOKIT_CREDENTIALS
+	def_bool y
+	help
+	  AppleCredentialManager, for LocalAuthentication; there with passcode=1 only (MiniCredentialManager.cpp).
 
 config IOKIT_MEDIA
 	def_bool QCOM_UFS

@@ -591,6 +591,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (plat->uart != 0) {
 		dt_prop_u32(&w, "serial-device", UART_PHANDLE);    /* the console: the UART below (pe_serial.c) */
 	}
+	/* no memory that forgets for certain (as on the newer iPhones): keybagd keeps its bags in plain files then */
+	dt_prop_u32(&w, "no-effaceable-storage", 1);
 	dt_end(&w);
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */

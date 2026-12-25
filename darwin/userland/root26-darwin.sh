@@ -597,6 +597,14 @@ with open(sys.argv[1], 'wb') as f:
     plistlib.dump(manifest, f, fmt=plistlib.FMT_BINARY)
 PY
 printf 'd\t700\t0\t0\t/private/var/keybags\nf\t600\t0\t0\t/private/var/keybags/persona.kb\t/var/keybags/persona.kb\n' >> $T/etc/var.skel
+# The system's keybag, which an iPhone gets when it is set up: with none keybagd sets a passcode and then says it failed,
+# having no bag to write anew. What is in it is the key store's to know (MiniAppleKeyStore.cpp, kAKSSaveBag): nothing.
+python3 - "$T/var/keybags/systembag.kb" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump({'KeyBagKeys': b'HKbag1\0\0'}, f, fmt=plistlib.FMT_BINARY)
+PY
+printf 'f\t600\t0\t0\t/private/var/keybags/systembag.kb\t/var/keybags/systembag.kb\n' >> $T/etc/var.skel
 # The user-management skeleton UniXNU's iPadOS 27 Data volume has (UniXNU/scripts/prepare-offline-data.py: empty
 # directories, so that usermanagerd makes its own users and personas): what a restore leaves and var.skel lacks.
 # Only directories, nothing in them; a kept data volume (var_hfs) has them made once.
