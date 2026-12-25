@@ -702,7 +702,8 @@ start_session(void *object, VTVideoEncoderSession session, CMVideoDimensions siz
 {
 	struct encoder *e = derived_storage(object);
 
-	if (size.width < 128 || size.height < 128 || size.width > 4096 || size.height > 2304 || (size.width & 1) != 0 ||
+	if (size.width < 128 || size.height < 128 || size.width > 4096 || size.height > 4096 ||
+	    (size.width + 15) / 16 * ((size.height + 15) / 16) > 36864 || (size.width & 1) != 0 ||
 	    (size.height & 1) != 0) {
 		return ERR_COULD_NOT_FIND;      /* (the software's) */
 	}

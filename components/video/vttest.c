@@ -1,5 +1,5 @@
 /*
- * hakios-vttest [CLIP]: decode an H.264 Annex B clip (or an HEVC one, named *.h265) (one slice a frame) through VideoToolbox, as an application
+ * hakios-vttest [CLIP]: decode an H.264 Annex B clip (or an HEVC one, named *.h265) through VideoToolbox, as an application
  * would, and say which decoder did it (hardware or not) and every frame's luma CRC32 -- the same numbers
  * drivers/board/sm7150_venus.c's step 6 says for the clip decoded by the kernel, and ffmpeg for it on the computer.
  * CLIP: /hakios/share/venus-test.h264 when not given.
@@ -179,7 +179,7 @@ run(const char *path)
 	}
 	VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hardware);
 	printf("vttest: %s: a session with %s decoder\n", path, hardware == kCFBooleanTrue ? "a HARDWARE" : "the software");
-	/* access units: each slice with the non-slice units before it, as 4-byte length-prefixed units */
+	/* access units: a picture's slices with the non-slice units before them, as 4-byte length-prefixed units */
 	at = 0;
 	{
 		int nal_count = 0, slices = 0;
@@ -192,19 +192,15 @@ run(const char *path)
 		quiet = slices > 12;
 		(void)nal_count;
 	}
+	bool has_slice = false;
 	frames = 0;
 	last_pts = -1;
 	out_of_order = 0;
 	uint64_t began = mach_absolute_time();
 	for (;;) {
 		len = next_nal(clip, (size_t)st.st_size, &at, &nal);
-		if (len != 0 && kind_of(nal) <= SLICE) {
-			sample[fill] = (uint8_t)(len >> 24), sample[fill + 1] = (uint8_t)(len >> 16);
-			sample[fill + 2] = (uint8_t)(len >> 8), sample[fill + 3] = (uint8_t)len;
-			memcpy(sample + fill + 4, nal, len);
-			fill += 4 + len;
-		}
-		if ((len == 0 || kind_of(nal) == SLICE) && fill != 0) {
+		/* (the picture is whole when what follows is not another of its slices: a picture's first says so in its first bit) */
+		if (fill != 0 && (len == 0 || (has_slice && (kind_of(nal) != SLICE || (nal[hevc ? 2 : 1] & 0x80) != 0)))) {
 			CMBlockBufferRef block = NULL;
 			CMSampleBufferRef buffer = NULL;
 			CMSampleTimingInfo timing = { CMTimeMake(1, 30), CMTimeMake(sent, 30), kCMTimeInvalid };
@@ -229,10 +225,18 @@ run(const char *path)
 				CFRelease(block);
 			}
 			fill = 0;
+			has_slice = false;
 			sent++;
 		}
 		if (len == 0) {
 			break;
+		}
+		if (kind_of(nal) <= SLICE) {
+			sample[fill] = (uint8_t)(len >> 24), sample[fill + 1] = (uint8_t)(len >> 16);
+			sample[fill + 2] = (uint8_t)(len >> 8), sample[fill + 3] = (uint8_t)len;
+			memcpy(sample + fill + 4, nal, len);
+			fill += 4 + len;
+			has_slice |= kind_of(nal) == SLICE;
 		}
 	}
 	VTDecompressionSessionFinishDelayedFrames(session);

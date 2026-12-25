@@ -907,7 +907,8 @@ q_read(unsigned i)
 	}
 	size = q_ring(i)[r];
 	n = size / 4;
-	if (n == 0 || n > sizeof(pkt) / 4) {
+	/* (a size and a type at least, and no more than the firmware has finished writing) */
+	if (n < 2 || n > sizeof(pkt) / 4 || n > (wi + QWORDS - r) % QWORDS) {
 		h[QH_READ / 4] = wi;
 		return -1;
 	}
@@ -1211,6 +1212,7 @@ static struct {
 	bool zc;
 	uint32_t codec;         /* HFI_CODEC_*; 0: H.264 */
 	uint32_t opb_size, opb_want, slot_bytes, nslots, slots, tail_iova;
+	int out_mark;                   /* mems[] before the outputs: what is after goes when they are made anew */
 	uint32_t lent_sid[32], lent_slot[32];
 	vm_offset_t lent_va[32];
 	uint32_t empty[64];
@@ -1274,14 +1276,22 @@ balloc(uint32_t size)
 	return iova;
 }
 
+/* the buffers made after the first `mark' of them */
 static void
-bfree_all(void)
+bfree_to(int mark)
 {
-	while (nmems > 0) {
+	while (nmems > mark) {
 		nmems--;
+		iova_next = mems[nmems].iova;
 		hakios_sm7150_smmu_space_unmap(space, mems[nmems].iova, mems[nmems].size);
 		kmem_free(kernel_map, mems[nmems].va, mems[nmems].size);
 	}
+}
+
+static void
+bfree_all(void)
+{
+	bfree_to(0);
 	iova_next = BUF_IOVA;
 }
 
@@ -1653,6 +1663,7 @@ alloc_outputs(uint32_t count)
 		return false;
 	}
 	dc.ndpb = 0;
+	dc.out_mark = nmems;
 	for (uint32_t i = 0; i < nd; i++) {
 		uint32_t at = balloc(ro[1]);
 
@@ -1681,6 +1692,60 @@ alloc_outputs(uint32_t count)
 	return true;
 }
 
+/*
+ * After the flush, before the outputs are made anew: the old ones given back, or a session of 1920x1080 has no room for both (the core
+ * asks for new ones in nearly every HEVC clip: its pictures are aligned to more than was guessed). As davinci's free_outputs()
+ * (enesuzun2002, hakios-xnu-tools). One that is still the core's: all are kept.
+ */
+static void
+free_outputs(void)
+{
+	/* (pictures not taken yet are in outputs that go now: dropped, so that no take finds another's) */
+	for (int i = 0; i < dc.nready; i++) {
+		struct vb *b = find_vb(dc.opb, dc.nopb, dc.ready[i].iova);
+
+		if (b != NULL) {
+			b->fw = false;
+		}
+	}
+	dc.nready = 0;
+	for (int i = 0; i < dc.ndpb + dc.nopb; i++) {
+		if (i < dc.ndpb ? dc.dpb[i].fw : dc.opb[i - dc.ndpb].fw) {
+			say("venus: %s buffer %d still the core's after the flush: the old outputs kept\n", i < dc.ndpb ? "reference" : "output",
+			    i < dc.ndpb ? i : i - dc.ndpb);
+			return;
+		}
+	}
+	while (dc.zc && dc.nopb > 0) {
+		lent_drop(dc.nopb - 1, true);
+	}
+	hakios_sm7150_smmu_space_sync(space);
+	bfree_to(dc.out_mark);
+	dc.ndpb = dc.nopb = 0;
+	dc.tail_iova = 0;               /* (made after them: gone too) */
+}
+
+/* the core's own buffers that are too small for the new picture, made anew (start_streaming(): msm_comm_set_scratch_buffers()) */
+static bool
+internal_grow(void)
+{
+	for (int i = 0; i < dc.nintl; i++) {
+		const uint32_t *r = req_of(dc.intl_type[i]);
+		uint32_t size = r != NULL ? r[1] : 0, at;
+
+		if (size <= dc.intl[i].size) {
+			continue;
+		}
+		say("venus: internal buffer of type %u: %u bytes, now %u\n", dc.intl_type[i], dc.intl[i].size, size);
+		if (!buf_cmd(dc.intl_type[i], dc.intl[i].iova, dc.intl[i].size, true) || !q_wait(M_RELBUF_DONE, 1000) ||
+		    (at = balloc(size)) == 0 || !buf_cmd(dc.intl_type[i], at, size, false)) {
+			return false;
+		}
+		dc.intl[i] = (struct vb){ at, size, true };
+	}
+	return true;
+}
+
 static bool
 reconfig(void)
 {
@@ -1704,12 +1769,18 @@ reconfig(void)
 		dc.h = dc.rh;
 		nv12_layout();
 	}
-	if (!set_prop(P_FRAME_SIZE, B_OUTPUT2, dc.w, dc.h, 3) || !get_bufreq() || !alloc_outputs(MAX(dc.rcount, 8u))) {
+	free_outputs();
+	if (!set_prop(P_FRAME_SIZE, B_OUTPUT2, dc.w, dc.h, 3) || !get_bufreq() || !internal_grow() ||
+	    !alloc_outputs(MAX(dc.rcount, 8u))) {
+		return false;
+	}
+	/* (first the word, then the buffers, as msm_comm_session_continue(): the other way round the core takes no more input) */
+	if (!sess_cmd(S_CONTINUE)) {
 		return false;
 	}
 	dc.hold = false;
 	ftb_all();
-	return sess_cmd(S_CONTINUE);
+	return true;
 }
 
 static bool
@@ -1815,6 +1886,13 @@ etb_tagged(struct vb *b, uint32_t len, uint64_t tag, bool eos)
 	return q_write(e);
 }
 
+/* 4096x2304 in 16x16 blocks, either way up (Android: 4096x2160): a recording of this phone's screen is 1080x2340 */
+static bool
+picture_fits(uint32_t width, uint32_t height)
+{
+	return width <= 4096 && height <= 4096 && ((width + 15) / 16) * ((height + 15) / 16) <= 36864;
+}
+
 static bool svc_up, svc_dead;           /* the service is there; the core broke (started anew at the next open) */
 
 static void
@@ -1826,14 +1904,15 @@ dec_close(void)
 
 	dc.stopping = true;
 	if (dc.started) {
-		ok &= q_write(flush) && q_wait(M_FLUSH_DONE, 1000);
-		ok &= sess_cmd(S_STOP) && q_wait(M_STOP_DONE, 1000);
-		ok &= sess_cmd(S_REL_RES) && q_wait(M_RELRES_DONE, 1000);
+		ok = q_write(flush) && q_wait(M_FLUSH_DONE, 1000);
+		ok = ok && sess_cmd(S_STOP) && q_wait(M_STOP_DONE, 1000);
+		ok = ok && sess_cmd(S_REL_RES) && q_wait(M_RELRES_DONE, 1000);
 	}
 	for (int i = dc.nintl; i-- > 0;) {
-		ok &= buf_cmd(dc.intl_type[i], dc.intl[i].iova, dc.intl[i].size, true) && q_wait(M_RELBUF_DONE, 1000);
+		ok = ok && buf_cmd(dc.intl_type[i], dc.intl[i].iova, dc.intl[i].size, true) && q_wait(M_RELBUF_DONE, 1000);
 	}
-	ok &= q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+	/* (one unanswered step is enough: nothing more is waited for, the core is started anew at the next open) */
+	ok = ok && q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
 	on_packet = NULL;
 	(void)q_wait(0, 50);
 	say("venus: the session closed %s\n", ok ? "cleanly" : "with something unanswered");
@@ -2029,7 +2108,7 @@ session_open(uint32_t width, uint32_t height, int zc, int hevc)
 	if (dc.started || dc.service) {
 		return EBUSY;
 	}
-	if (width < 32 || height < 32 || width > 4096 || height > 2304) {
+	if (width < 32 || height < 32 || !picture_fits(width, height)) {
 		return EINVAL;
 	}
 	if (!core_up()) {

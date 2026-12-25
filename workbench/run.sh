@@ -133,6 +133,7 @@ cut(r'^static void\nsweet_glink_rx_peek\(.*?^\}$')
 cut(r'^#define GLINK_ASLEEP_MOST .*?^glink_wants_the_system\(void\)\n\{.*?^\}$')
 CUT
 run glink_asleep_test -I"$WORK" "$HERE/glink_asleep_test.c"
+run hevc_size_test "$HERE/hevc_size_test.c"
 run bb_ims_test -I"$HERE/../drivers/iokit" "$HERE/bb_ims_test.c"
 run bb_voice_test -I"$HERE/../drivers/iokit" "$HERE/bb_voice_test.c"
 # the audio DSP driver's reader of a call's tuning, cut out of it

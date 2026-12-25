@@ -242,7 +242,7 @@ hakios_venus_enc_open(uint32_t width, uint32_t height, int hevc, uint64_t list, 
 	uint32_t *l;
 	int error;
 
-	if (width < 128 || height < 128 || width > 4096 || height > 2304 || (width & 1) != 0 || (height & 1) != 0 ||
+	if (width < 128 || height < 128 || !picture_fits(width, height) || (width & 1) != 0 || (height & 1) != 0 ||
 	    words > ENC_LIST_WORDS) {
 		return EINVAL;
 	}

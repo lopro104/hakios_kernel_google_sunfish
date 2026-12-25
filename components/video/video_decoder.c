@@ -41,6 +41,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "hevc_size.h"
+
 typedef struct OpaqueVTVideoDecoder *VTVideoDecoderRef;
 typedef struct OpaqueVTVideoDecoderSession *VTVideoDecoderSession;
 typedef struct OpaqueVTVideoDecoderFrame *VTVideoDecoderFrame;
@@ -107,7 +109,7 @@ struct decoder {
 	VTVideoDecoderSession session;
 	CMVideoFormatDescriptionRef format;
 	io_connect_t kernel;
-	int32_t width, height;
+	int32_t width, height;          /* of the coded pictures: at least what is shown */
 	uint32_t frames;
 	bool open, restart, told_emit, hevc;
 	uint8_t *params;                /* the parameter sets, Annex B */
@@ -325,6 +327,17 @@ take_format(struct decoder *d, CMVideoFormatDescriptionRef format)
 		/* H.264's profiles of more bits or chroma: High 10, High 4:2:2, High 4:4:4, CAVLC 4:4:4 */
 		if (!d->hevc && (set[0] & 0x1f) == 7 && (set[1] == 110 || set[1] == 122 || set[1] == 244 || set[1] == 44)) {
 			return false;
+		}
+		/* (the session is opened for the coded size, as the core counts: opened for the shown one it asks for other buffers at the
+		 * first picture and decodes nothing more -- every HEVC recording of 1920x1080 this phone's own encoder makes) */
+		if (d->hevc && (set[0] >> 1 & 0x3f) == 33) {
+			uint32_t w, h;
+
+			if (hevc_coded_size(set, len, &w, &h) && w >= (uint32_t)d->width && w - (uint32_t)d->width < 64 &&
+			    h >= (uint32_t)d->height && h - (uint32_t)d->height < 64) {
+				d->width = (int32_t)w;
+				d->height = (int32_t)h;
+			}
 		}
 		more = realloc(d->params, d->params_len + 4 + len);
 		if (more == NULL) {
