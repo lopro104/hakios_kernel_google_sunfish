@@ -1036,6 +1036,9 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 1;
 		return 0;
+	case DKIOCISSOLIDSTATE:         /* flash: without it the kernel's read-ahead and I/O throttling are a hard disk's */
+		*(uint32_t *)data = 1;
+		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
 		*(uint64_t *)data = ufs_buffer_size / ufs_var_bsize;
@@ -1294,6 +1297,9 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		return 0;
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 0;  /* the block device, which is what a filesystem would ask */
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
 		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*(uint64_t *)data = ufs_buffer_size / ufs_bsize[part];

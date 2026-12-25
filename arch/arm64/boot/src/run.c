@@ -588,6 +588,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 */
 	dt_begin(&w, "defaults");
 	dt_prop_u32(&w, "kern.vm_compressor", 2);
+	/*
+	 * Background I/O (tier 3) while something of the foreground reads or writes: held back for 100 ms after it, one request
+	 * each 20 ms, as the iPhone 11's tree has it. The kernel's own values, for a Mac's disks, are 500 and 200 ms.
+	 */
+	dt_prop_u32(&w, "kern.io_throttle_window_tier3", 100);
+	dt_prop_u32(&w, "kern.io_throttle_period_tier3", 20);
 	if (plat->uart != 0) {
 		dt_prop_u32(&w, "serial-device", UART_PHANDLE);    /* the console: the UART below (pe_serial.c) */
 	}
