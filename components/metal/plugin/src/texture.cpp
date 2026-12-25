@@ -175,6 +175,7 @@ const char* typeName(TextureType t) {
     case TextureType::kCube: return "Cube";
     case TextureType::kCubeArray: return "CubeArray";
     case TextureType::k3D: return "3D";
+    case TextureType::kTextureBuffer: return "TextureBuffer";
     }
     return "?";
 }
@@ -313,9 +314,27 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     const bool slices = desc.type == TextureType::k3D || desc.type == TextureType::k2DArray || desc.type == TextureType::kCube ||
                         desc.type == TextureType::k1DArray || desc.type == TextureType::kCubeArray;
     const bool multisample = desc.type == TextureType::k2DMultisample;
+    if (desc.type == TextureType::kTextureBuffer) {
+        // texels by index, one row of any length: no pitch, no levels, no layout but the format's bytes
+        const FormatInfo* f = formatInfo(desc.format);
+        if (f == nullptr || f->depth || f->twoPlane || f->blockW > 1) {
+            refuse(why, "a texture buffer of pixel format " + n(uint32_t(desc.format)) + ": one of the colour formats served (texture.hpp: PixelFormat) is what it takes");
+            return false;
+        }
+        if (desc.width == 0 || desc.width > kMaxTextureBufferWidth || desc.height != 1 || desc.depth != 1 || desc.mipLevels != 1 || desc.samples != 1 ||
+            (desc.usage & ~(kTextureUsageRead | kTextureUsageWrite)) != 0) {
+            refuse(why, "a texture buffer of " + n(desc.width) + " x " + n(desc.height) + " with usage " + n(desc.usage) + ": one row of 1 to " +
+                            n(kMaxTextureBufferWidth) + " texels, one level, read (1) and written (2) by shaders alone");
+            return false;
+        }
+        *infoOut = f;
+        *pitchOut = (uint64_t(desc.width) * f->bytesPerPixel + 63) / 64 * 64;
+        *bytesOut = (*pitchOut + 4095) / 4096 * 4096;
+        return true;
+    }
     if (desc.type != TextureType::k2D && desc.type != TextureType::k1D && !slices && !multisample) {
         refuse(why, std::string("texture type ") + n(uint32_t(desc.type)) + " (" + typeName(desc.type) +
-                        "): MTLTextureType is 0 to 7");
+                        "): MTLTextureType is 0 to 7, or 9");
         return false;
     }
     if (multisample != (desc.samples != 1) || (multisample && desc.samples != 2 && desc.samples != 4)) {
@@ -872,6 +891,11 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
 }
 
 a6xx::TexConst Texture::sampledDescriptor() const {
+    if (desc_.type == TextureType::kTextureBuffer) {
+        a6xx::TexConst b = texelBufferDescriptor();
+        b.dword[0] = swizzleWord(b.dword[0]);
+        return b;
+    }
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
     a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
@@ -984,7 +1008,23 @@ std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& textu
     return t;
 }
 
+a6xx::TexConst Texture::texelBufferDescriptor() const {
+    // the count over WIDTH and HEIGHT, 15 bits each; the base a multiple of 64 bytes and the rest of the start in texels
+    using namespace a6xx;
+    const uint64_t at = gpuAddress();
+    a6xx::TexConst d = texture2d(at & ~uint64_t(63), 1, 1, 0, 0, info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+    d.dword[1] = A6XX_TEX_CONST_1_WIDTH(desc_.width & 0x7fff) | A6XX_TEX_CONST_1_HEIGHT(desc_.width >> 15);
+    d.dword[2] = A6XX_TEX_CONST_2_STRUCTSIZETEXELS(1) | A6XX_TEX_CONST_2_STARTOFFSETTEXELS(uint32_t(at & 63) / info_->bytesPerPixel) |
+                 A6XX_TEX_CONST_2_TYPE(A6XX_TEX_BUFFER);
+    d.dword[3] = 0;
+    d.dword[4] = uint32_t(at & ~uint64_t(63));
+    d.dword[5] = uint32_t(at >> 32);
+    for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
+    return d;
+}
+
 a6xx::TexConst Texture::storageDescriptor() const {
+    if (desc_.type == TextureType::kTextureBuffer) return texelBufferDescriptor();
     a6xx::TexConst d = image2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
     if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube) {
         // fdl6_view_init's storage view (fd6_view.c:172-182, 390-395): ir3 addresses every layered image as 3D (stib.3d,
@@ -1021,6 +1061,7 @@ bool Texture::isShaped(const KernelTexture& t) const {
     case TextureType::k2DMultisample: return t.dim == kTexDimMS && !t.isArray;
     case TextureType::k1DArray: return t.dim == kTexDim1D && t.isArray;
     case TextureType::kCubeArray: return t.dim == kTexDimCube && t.isArray;
+    case TextureType::kTextureBuffer: return t.dim == kTexDimBuffer;
     }
     return false;
 }
@@ -1220,6 +1261,21 @@ std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uin
     if (info == nullptr || info->depth || info->twoPlane || info->blockW > 1) {
         refuse(why, "a texture over a buffer of pixel format " + n(uint32_t(desc.format)) + ": one of the colour formats served (texture.hpp: PixelFormat) is what a buffer takes");
         return nullptr;
+    }
+    if (desc.type == TextureType::kTextureBuffer) {
+        // -newTextureWithDescriptor:offset:bytesPerRow: of a texture buffer: one row, so the pitch says nothing past the
+        // width's bytes, and the start is any texel's
+        const FormatInfo* planned = nullptr;
+        uint64_t pitch = 0, bytes = 0, last = 0;
+        if (!plan(desc, &planned, &pitch, &bytes, why)) return nullptr;
+        if (offset % info->bytesPerPixel != 0 || __builtin_add_overflow(offset, uint64_t(desc.width) * info->bytesPerPixel, &last) || last > buffer->length()) {
+            refuse(why, "a texture buffer of " + n(desc.width) + " " + info->name + " texels from offset " + n(offset) + " of a " + n(buffer->length()) +
+                            "-byte buffer: whole texels inside it");
+            return nullptr;
+        }
+        Texture* t = new Texture(std::move(buffer), desc, info, pitch, offset);
+        t->overBuffer_ = true;
+        return adopt(t);
     }
     if ((desc.type != TextureType::k2D && desc.type != TextureType::k1D) || desc.mipLevels != 1 || (desc.type == TextureType::k1D && desc.height != 1)) {
         refuse(why, "a texture over a buffer of type " + n(uint32_t(desc.type)) + " and " + n(desc.mipLevels) + " level(s): one level, 1D or 2D, is what a buffer takes");

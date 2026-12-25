@@ -662,6 +662,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _deallocLength;
 	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
 	MTLPixelFormat _askedFormat;        /* a Depth16Unorm texture, kept as Depth32Float (hm_depth16): the format it answers */
+	id _overBuffer;                     /* the MTLBuffer whose bytes these are, held as Metal holds it; nil: memory of its own */
+	NSUInteger _overOffset;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device texture:(hakios_metal_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
@@ -707,6 +709,7 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 - (void)hakiosOwnMemory;              /* memoryless, made to share with nobody: two in one pass (hm_memoryless_apart) */
 - (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
+- (void)hakiosOverBuffer:(id)buffer offset:(NSUInteger)offset;   /* made over BUFFER's bytes from OFFSET, not a copy of them */
 @end
 
 /* A sampler state: hakios-metal's four TEX_SAMP words, computed once from the descriptor, under Metal's own base class
@@ -5351,8 +5354,8 @@ hm_tex_log(MTLTextureDescriptor *d)
 		return hm_refuse_texture([NSString stringWithFormat:@"the descriptor is %s, not an MTLTextureDescriptor",
 							    descriptor != nil ? class_getName(object_getClass(descriptor)) : "nil"]);
 	}
-	if ([descriptor textureType] > MTLTextureType3D) {
-		return hm_refuse_texture([NSString stringWithFormat:@"texture type %lu is past 3D (7): a multisample array or a texture buffer, "
+	if ([descriptor textureType] > MTLTextureType3D && [descriptor textureType] != MTLTextureTypeTextureBuffer) {
+		return hm_refuse_texture([NSString stringWithFormat:@"texture type %lu is past 3D (7) and no texture buffer (9): a multisample array, "
 							    "not served", (unsigned long)[descriptor textureType]]);
 	}
 	if ([descriptor arrayLength] != 1 && [descriptor textureType] != MTLTextureType2DArray && [descriptor textureType] != MTLTextureType1DArray &&
@@ -5395,6 +5398,13 @@ hm_tex_log(MTLTextureDescriptor *d)
 	 * the texture, each refused by name without its bit */
 	if (usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) {
 		return hm_refuse_texture([NSString stringWithFormat:@"usage %#lx has bits this plug-in does not know", (unsigned long)usage]);
+	}
+	if ([descriptor textureType] == MTLTextureTypeTextureBuffer) {
+		/* read and written by index, never a target: Unknown, and a target's bit beside them, are those two */
+		usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		if (usage == 0) {
+			usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		}
 	}
 	if (usage == MTLTextureUsageUnknown) {
 		/* Metal's pre-iOS 9 default, which lets a texture be used every way; here that is read and written by a
@@ -6145,10 +6155,14 @@ HM_REFUSES_OUT_LOUD
 	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
 							      : [descriptor usage];
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+	if ([descriptor textureType] == MTLTextureTypeTextureBuffer) {
+		usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;        /* (never a target: Unknown asks for all) */
+	}
 	texture = hakios_metal_texture_new_buffer(_buffer, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
 						  (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage, (uint64_t)offset,
 						  (uint64_t)bytesPerRow);
-	if (texture == NULL && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
+	const BOOL copied = texture == NULL;
+	if (texture == NULL && [descriptor textureType] != MTLTextureTypeTextureBuffer && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
 		const uint8_t *from = (const uint8_t *)hakios_metal_buffer_contents(_buffer) + offset;
 
 		HM_ONCE("a texture over a buffer's rows of %lu bytes from %lu, which the GPU cannot take as they lie, is a copy of them, "
@@ -6170,7 +6184,11 @@ HM_REFUSES_OUT_LOUD
 			 (unsigned long)bytesPerRow, (unsigned long)offset, hakios_metal_error());
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+	if (!copied) {
+		[made hakiosOverBuffer:self offset:offset];
+	}
+	return made;
 }
 
 /* the SPI form QuartzCore sends: the image size beside the rows, which a single 2D level does not need */
@@ -6276,6 +6294,7 @@ HM_REFUSES_OUT_LOUD
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
+	[_overBuffer release];
 	free(_shadowBase);
 	hakios_metal_texture_free(_ycbcrPlanes[0]);   /* (a buffer still converting keeps their memory) */
 	hakios_metal_texture_free(_ycbcrPlanes[1]);
@@ -6384,8 +6403,9 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)parentRelativeLevel   { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice   { return _parentSlice; }
 - (id)rootResource                  { return self; }
-- (id)buffer                        { return nil; }   /* not a view of an MTLBuffer either: the memory is the texture's own */
-- (NSUInteger)bufferOffset          { return 0; }
+- (id)buffer                        { return _overBuffer; }   /* nil: the memory is the texture's own (or a copy of a buffer's rows) */
+- (NSUInteger)bufferOffset          { return _overOffset; }
+- (void)hakiosOverBuffer:(id)buffer offset:(NSUInteger)offset { _overBuffer = [buffer retain]; _overOffset = offset; }
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)hakios_metal_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
 - (IOSurfaceRef)iosurface           { return _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }

@@ -168,7 +168,12 @@ enum class PixelFormat : uint32_t {
 };
 
 // MTLTextureType (MTLTexture.h). Only k2D is served; the others are named here so a refusal can name them back.
-enum class TextureType : uint32_t { k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMultisample = 4, kCube = 5, kCubeArray = 6, k3D = 7 };
+enum class TextureType : uint32_t { k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMultisample = 4, kCube = 5, kCubeArray = 6, k3D = 7,
+                                    kTextureBuffer = 9 };   // (8 is the multisample array, not served)
+
+// the most texels a texture buffer holds: Metal's limit (64 Mi), inside the descriptor's 30 bits
+constexpr uint32_t kMaxTextureBufferWidth = 64u << 20;
+
 
 // MTLTextureUsage bits
 constexpr uint32_t kTextureUsageRead = 1;
@@ -354,6 +359,8 @@ public:
     // levels, 4096-aligned) -- a view keeps its parent's; 0 for any other type
     uint64_t sliceBytes() const;
 
+    // a texture buffer's descriptor (kTextureBuffer), the same for a read and a store: fdl6_buffer_view_init, fd6_view.c:438
+    a6xx::TexConst texelBufferDescriptor() const;
     // the descriptor a sam/isaml reads this texture through: TYPE 2D, PITCHALIGN log2(cpp), MIPLVLS 0, SAMPLES one,
     // DEPTH 1, ARRAY_PITCH the layer's bytes, the format's swap and swizzle (fd6_view.c:232-250)
     // (with mip levels: all of them, MIPLVLS levels - 1 and the layer the whole of them, fd6_view.c:232-250)

@@ -912,6 +912,7 @@ int hakios_metal_kernel_resource_texture(hakios_metal_kernel* k, unsigned i, uns
     case kTexDim2D: type = r.textureArray ? 3 : 2; break;
     case kTexDimCube: type = r.textureArray ? 6 : 5; break;
     case kTexDim3D: type = 7; break;
+    case kTexDimBuffer: type = 9; break;
     default: break;
     }
     // the access the instructions make, when they address the index (Kernel::textures); the declaration's otherwise

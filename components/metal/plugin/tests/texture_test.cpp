@@ -1332,6 +1332,54 @@ TEST(a_swizzled_view_composes_with_what_its_parent_reads) {
     CHECK(Texture::swizzled(t, bad, &why) == nullptr);
 }
 
+// A texture buffer (MTLTextureTypeTextureBuffer): fdl6_buffer_view_init's descriptor, the texel count over WIDTH and
+// HEIGHT, the start's part below 64 bytes as texels; the same for a read and a store. Over a buffer, the buffer's memory.
+TEST(a_texture_buffer_is_texels_by_index) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::kTextureBuffer;
+    d.format = PixelFormat::kRGBA32Float;
+    d.width = 100000;                  // 3 * 32768 + 1696
+    d.usage = kTextureUsageRead | kTextureUsageWrite;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    CHECK_EQ(t->buffer()->length() >= 1600000u, true);
+    const TexConst s = t->sampledDescriptor(), i = t->storageDescriptor();
+    CHECK(memcmp(s.dword, i.dword, sizeof s.dword) == 0);
+    CHECK_EQ(s.dword[1], 1696u | 3u << 15);
+    CHECK_EQ((s.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_BUFFER));
+    CHECK_EQ((s.dword[2] & A6XX_TEX_CONST_2_STRUCTSIZETEXELS__MASK) >> A6XX_TEX_CONST_2_STRUCTSIZETEXELS__SHIFT, 1u);
+    CHECK_EQ((uint64_t(s.dword[5]) << 32 | s.dword[4]), t->gpuAddress());
+
+    auto b = newBuffer(r.gpu, 64 * 1024, &why);
+    d.format = PixelFormat::kR32Uint;
+    d.width = 1000;
+    auto v = Texture::overBuffer(b, 4096 + 20, 4000, d, &why);   // (any texel's start, any pitch)
+    CHECK(v != nullptr);
+    if (v == nullptr) return;
+    CHECK_EQ(v->gpuAddress(), b->gpuAddress() + 4116);
+    const TexConst w = v->sampledDescriptor();
+    CHECK_EQ((uint64_t(w.dword[5]) << 32 | w.dword[4]), b->gpuAddress() + 4096);
+    CHECK_EQ((w.dword[2] & A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK) >> A6XX_TEX_CONST_2_STARTOFFSETTEXELS__SHIFT, 5u);
+    KernelTexture as{};
+    as.dim = kTexDimBuffer;
+    CHECK(v->isShaped(as));
+    as.dim = kTexDim1D;
+    CHECK(!v->isShaped(as));
+
+    CHECK(Texture::overBuffer(b, 4096 + 18, 4000, d, &why) == nullptr);       // not a texel's start
+    CHECK(Texture::overBuffer(b, 64 * 1024 - 3996, 4000, d, &why) == nullptr);   // past the end
+    CHECK(Texture::overBuffer(b, ~0ull - 3, 4000, d, &why) == nullptr);
+    d.width = kMaxTextureBufferWidth + 1;
+    CHECK(Texture::make(r.gpu, d, &why) == nullptr);
+    d.width = 16;
+    d.usage = kTextureUsageRenderTarget;
+    CHECK(Texture::make(r.gpu, d, &why) == nullptr);
+}
+
 // A 1D texture as a one-slice 1D array (Resident Evil 4 makes one of an RGBA32Float table): the same memory, TYPE 1D
 // with DEPTH 1 in the array's descriptor.
 TEST(a_1d_texture_views_as_a_one_slice_1d_array) {

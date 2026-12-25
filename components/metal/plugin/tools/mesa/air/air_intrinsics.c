@@ -2795,12 +2795,23 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return true;
    }
 
+   /* texture.fence(), of any dimension: what this thread wrote to the texture is what it reads from here on */
+   if (!strncmp(n->part[0], "fence_texture_", 14)) {
+      nir_barrier(&c->b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_image);
+      return true;
+   }
+
    struct air_tex_name t;
    if (!parse_tex_name(n->part[0], &t))
       return air_error(c, "intrinsic: air.%s (a texture name this cannot take apart)",
                        n->part[0]);
-   if (t.is_buffer)
-      return air_error(c, "intrinsic: air.%s (texture buffers, not yet)", n->part[0]);
+   /* A texture buffer's texels are read by index, written, and counted; nothing else is declared on it. Its calls carry
+    * no level: read_texture_buffer_1d(tex, i32 coord, i32 access), write_texture_buffer_1d(tex, i32 coord, value,
+    * i32 access), the access 1 for read, 2 for write (UE 5's shaders, AIR 2.6). */
+   if (t.is_buffer && strcmp(t.op, "read") && strcmp(t.op, "write") &&
+       (strcmp(t.op, "get") || strcmp(t.query, "width")))
+      return air_error(c, "intrinsic: air.%s (a texture buffer is read, written and asked its width)", n->part[0]);
    /* A comparison belongs to a depth texture and to a sample: Apple's header declares
     * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
     * else, so a name claiming either of the other two shapes is a misparse and not a
@@ -2983,7 +2994,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
-      nir_def *index = image_index_at_level(c, &tex, &t, in, arg, false, true);
+      nir_def *index = t.is_buffer ? nir_imm_int(&c->b, tex.binding)
+                                   : image_index_at_level(c, &tex, &t, in, arg, false, true);
       if (!index)
          return false;
       nir_image_store(&c->b, index,
@@ -3021,6 +3033,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (t.is_ms) {
          if (!tex_flag(c, in, arg, &extra))
             return false;
+         index = nir_imm_int(&c->b, tex.binding);
+      } else if (t.is_buffer) {
          index = nir_imm_int(&c->b, tex.binding);
       } else {
          /* (the level: a run-time one reads through the level's own slot) */
@@ -3198,7 +3212,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
        * has to be a constant -- read_texture_2d_ms is called with a computed
        * sample index throughout AppleMetalGLRenderer.
        */
-      nir_def *which = air_get_ssa(c, in->operands[arg++]);
+      nir_def *which = t.is_buffer ? nir_imm_int(&c->b, 0) : air_get_ssa(c, in->operands[arg++]);
       if (!which)
          return false;
       which = nir_u2u32(&c->b, which);
