@@ -32,7 +32,7 @@ applications without an icon that draw parts of the system's own interface in a 
 own -- the wallpaper, the keyboard, the now playing controls -- and are reached through a Mach
 service like a daemon), but strictly on demand: whatever starts them by
 itself (RunAtLoad, KeepAlive) is taken out, so that launchd runs one only when a program asks
-for one of its Mach services or, from Darwin 26 on, one of its LaunchEvents comes. That is how an application finds the daemons it needs without
+for one of its Mach services or, from Darwin 26 on, one of its LaunchEvents comes (AS_APPLE: the few kept as Apple has them). That is how an application finds the daemons it needs without
 all 490 of them being started at boot. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
@@ -260,6 +260,19 @@ if KEEP_EVENTS:
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
             'PerfPowerServices')
 
+# Darwin 26 and later: what Apple starts at load, keeps alive or starts by time or path stays so for these. On demand only, one of
+# them that ends is gone until someone asks for it again, and nobody asks for configd (ios-hyper, 2026-11-26: the memory's idle
+# exit ended it, and the network's setup, mobile data with it, went for good), nor would a push or a call come to an apsd or
+# CommCenter that crashed. Each runs on the Pixel 4a from the first two minutes on, started once and never ended by itself
+# (launchctl print, 2026-12-25), so that none of them starts over and over. Not here: fairplayd.H2 (FAIRPLAYD_THROTTLE), gpsd
+# (ends with 255), thermalmonitord, driverkitd, eligibilityd and cryptexd (kept alive for as long as a file is not there).
+AS_APPLE = tuple('com.apple.' + name for name in (
+    'CommCenter', 'UserEventAgent-System', 'WirelessRadioManager', 'adid', 'ap.adprivacyd', 'aonsensed', 'applekeystored', 'apsd',
+    'assetsd', 'atc', 'bluetoothd', 'cameracaptured', 'chronod', 'cloudpaird', 'configd', 'corespeechd', 'geod', 'healthd', 'homed',
+    'homeeventsd', 'identityservicesd', 'imagent', 'installcoordinationd', 'itunesstored', 'liveactivitiesd', 'locationd',
+    'managedconfiguration.profiled', 'mediaremoted', 'nanoregistryd', 'navd', 'nearbyd', 'nsurlsessiond', 'powerexceptionsd',
+    'ptpd', 'remoted', 'replicatord', 'sharingd', 'sosd', 'symptomsd', 'terminusd', 'timed')) if KEEP_EVENTS else ()
+
 # Jobs without a Mach service, started by an event (a notification, an activity of the system's scheduler): --rest leaves
 # such jobs out unless they are here, or in EVENTS="label ..." of the environment, for trying more.
 EVENTS = ('com.apple.EscrowSecurityAlert', 'com.apple.imautomatichistorydeletionagent',
@@ -426,8 +439,9 @@ if rest:
         events = job.get('LaunchEvents') or {}
         if not KEEP_EVENTS or label in NO_EVENTS:
             events = {name: events[name] for name in ('com.apple.xpc.activity',) if events.get(name)}
-        for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
-                    'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave'):
+        starts = () if label in AS_APPLE else ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
+                                               'QueueDirectories', 'StartOnMount')
+        for key in (*starts, 'LaunchEvents', '_Conclave'):
             job.pop(key, None)
         # Apple's rule for a job that is there for a piece of hardware (a node of the device tree) stays, but for what
         # is here without its node: taken away from every job, IOMFB_bics_daemon (an Apple display controller's) ran
@@ -455,4 +469,4 @@ if rest:
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1
-    print(f'  ... and {count} more jobs, started on demand only')
+    print(f'  ... and {count} more jobs, started on demand only (but for {len(AS_APPLE)}, as Apple starts them)')

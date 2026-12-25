@@ -212,21 +212,26 @@ class Jobs(unittest.TestCase):
                 'MachServices': {'com.apple.fairplaydeviceidentityd': True}}
     KEPT = {'Label': 'com.apple.notifyd', 'Program': '/usr/sbin/notifyd', 'KeepAlive': True,
             'MachServices': {'com.apple.system.notification_center': True}}
+    CONFIGD = {'Label': 'com.apple.configd', 'Program': '/usr/libexec/configd', 'KeepAlive': True, 'RunAtLoad': True,
+               'StartInterval': 60, 'MachServices': {'com.apple.SystemConfiguration.configd': True}}
+    OTHER = {**CONFIGD, 'Label': 'com.apple.otherd', 'Program': '/usr/libexec/otherd'}
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
         daemons = self.dir / 'rootfs/System/Library/LaunchDaemons'
         daemons.mkdir(parents=True)
-        for job in (self.FAIRPLAYD, self.IDENTITY, self.KEPT):
+        for job in (self.FAIRPLAYD, self.IDENTITY, self.KEPT, self.CONFIGD, self.OTHER):
             (daemons / (job['Label'] + '.plist')).write_bytes(plistlib.dumps(job))
             program = self.dir / 'rootfs' / job['Program'].lstrip('/')
             program.parent.mkdir(parents=True, exist_ok=True)
             program.write_bytes(b'')
 
-    def jobs(self, *labels, rest=False):
+    def jobs(self, *labels, rest=False, darwin=None):
         out = self.dir / 'jobs'
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}       # (no DARWIN_FW, ALLOW or OSLOG of this shell's)
+        if darwin:
+            env['IOS'] = f'/nowhere/{darwin}'
         subprocess.run([sys.executable, str(self.MKJOBS), *(['--rest'] if rest else []), str(self.dir / 'rootfs'),
                         str(out), *labels], env=env, check=True, stdout=subprocess.DEVNULL)
         return {p.stem: plistlib.loads(p.read_bytes()) for p in out.glob('*.plist')}
@@ -249,6 +254,14 @@ class Jobs(unittest.TestCase):
         identity = jobs['com.apple.fairplaydeviceidentityd']
         self.assertNotIn('ThrottleInterval', identity, 'fairplaydeviceidentityd is another daemon')
         self.assertNotIn('KeepAlive', identity)
+
+    def test_what_the_phone_needs_is_kept_alive_as_apple_does(self):
+        keys = ('KeepAlive', 'RunAtLoad', 'StartInterval')
+        for darwin, kept in (('ios2731', True), ('ios16', False), (None, False)):
+            jobs = self.jobs(rest=True, darwin=darwin)
+            for key in keys:
+                self.assertEqual(jobs['com.apple.configd'].get(key), self.CONFIGD[key] if kept else None, f'{darwin}: {key}')
+                self.assertNotIn(key, jobs['com.apple.otherd'], f'{darwin}: another stays on demand')
 
 
 class AeaMetadata(unittest.TestCase):
