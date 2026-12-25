@@ -2364,6 +2364,12 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		if (*offset < 0) {
 			return EINVAL;
 		}
+		/* what was written has its blocks only once its pages went out: until then its extents say "hole", and a
+		 * copy that skips holes would leave the data out */
+		if (UBCINFOEXISTS(ap->a_vp) && ubc_getsize(ap->a_vp) > 0 &&
+		    (error = ubc_msync(ap->a_vp, 0, ubc_getsize(ap->a_vp), NULL, UBC_PUSHDIRTY | UBC_SYNC)) != 0) {
+			return error;
+		}
 		rw_lock_shared(rm);
 		error = node->n_gone ? ENOENT :
 		    apfs_fs_seek(&rm->rm_v, node->n_id, (uint64_t)*offset,
@@ -2403,11 +2409,9 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 			if (end % PAGE_SIZE != 0 && end > INT64_MAX - (PAGE_SIZE - end % PAGE_SIZE)) {
 				return EOVERFLOW;
 			}
-			/* ubc_msync rounds to pages; write back partial-page neighbors before invalidating the range. */
-			if ((error = ubc_msync(vp, off, end, NULL, UBC_PUSHDIRTY | UBC_SYNC)) != 0) {
-				return error;
-			}
-			if ((error = ubc_msync(vp, off, end, NULL, UBC_INVALIDATE)) != 0) {
+			/* the pages go, written back first and in one step: a page is 16 KB, and its other blocks may just have
+			 * been written */
+			if ((error = ubc_msync(vp, off, end, NULL, UBC_PUSHDIRTY | UBC_INVALIDATE | UBC_SYNC)) != 0) {
 				return error;
 			}
 		}
@@ -2419,6 +2423,10 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 			map_drop(rm, node);
 		}
 		rw_unlock(rm);
+		if (error == 0 && UBCINFOEXISTS(vp)) {
+			/* a read between the first dropping of the pages and the punch may have brought old ones back: again */
+			error = ubc_msync(vp, off, end, NULL, UBC_PUSHDIRTY | UBC_INVALIDATE | UBC_SYNC);
+		}
 		return error;
 	}
 	case F_FULLFSYNC:
