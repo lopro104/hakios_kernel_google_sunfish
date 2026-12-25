@@ -153,6 +153,7 @@ static void
 hm_print(const char *fmt, ...)
 {
 	static char who[96];
+	static BOOL also_logged;
 	char line[1024];
 	va_list ap;
 	int n;
@@ -178,7 +179,9 @@ hm_print(const char *fmt, ...)
 			struct stat err, null;
 
 			fd = 2;
-			if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
+			/* (the window server's is the console, which nobody reads either) */
+			also_logged = fstat(2, &err) == 0 && S_ISCHR(err.st_mode);
+			if (also_logged && stat("/dev/null", &null) == 0 && err.st_rdev == null.st_rdev) {
 				int console = open("/dev/console", O_WRONLY | O_NOCTTY);
 
 				/* (-2: neither, the unified log -- an Apple daemon's stderr is /dev/null and its sandbox may refuse the
@@ -188,7 +191,7 @@ hm_print(const char *fmt, ...)
 		}
 		hm_print_fd = fd;
 		/* (an application's in the unified log too: the console takes the web's GPU process's lines and nobody reads them there) */
-		if (fd != 2) {
+		if (also_logged) {
 			os_log_error(OS_LOG_DEFAULT, "%{public}s", line);
 		}
 		if (fd != -2) {
