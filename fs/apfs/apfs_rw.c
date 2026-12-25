@@ -3010,22 +3010,27 @@ apfs_rw_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
 void
 apfs_rw_sync_all(void)
 {
-	for (;;) {
+	/* (bounded: a volume in use grows a new transaction while its last one is written) */
+	for (unsigned int pass = 0; pass < 64; pass++) {
 		struct apfs_rwmount *rm;
-		bool any = false;
+		mount_t mp = NULL;
+		int error;
 
 		lck_mtx_lock(&apfs_rw_list_lock);
 		for (rm = apfs_rw_mounts; rm != NULL; rm = rm->rm_next) {
-			if (rm->rm_dirty && !rm->rm_broken) {
-				any = true;
+			/* (held, so that no unmount frees it under the commit; one being unmounted commits by itself) */
+			if (rm->rm_dirty && !rm->rm_broken && vfs_busy(rm->rm_mp, LK_NOWAIT) == 0) {
+				mp = rm->rm_mp;
 				break;
 			}
 		}
 		lck_mtx_unlock(&apfs_rw_list_lock);
-		if (!any) {
+		if (mp == NULL) {
 			return;
 		}
-		if (rw_commit(rm, true) != 0) {
+		error = rw_commit(rm, true);
+		vfs_unbusy(mp);
+		if (error != 0) {
 			return;
 		}
 	}
@@ -3194,7 +3199,7 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 	lck_mtx_lock(&apfs_rw_list_lock);
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
-		used += (size_t)snprintf(buf + used, 8192 - used,
+		used += (size_t)scnprintf(buf + used, 8192 - used,
 		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu full, %llu barriers, %llu purged, "
 		    "%llu blocks held (%llu dirty)%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
 		    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.block_count,
@@ -3204,7 +3209,7 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    (unsigned long long)rm->rm_barriers, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
 		    (unsigned long long)rm->rm_w.ndirty, rm->rm_broken ? ", BROKEN at " : "",
 		    rm->rm_broken ? rm->rm_broken_why : "", rm->rm_dirty ? ", changes not committed yet" : "");
-		used += (size_t)snprintf(buf + used, 8192 - used,
+		used += (size_t)scnprintf(buf + used, 8192 - used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
 		    "push of every file %llu/%llu (%llu asked for pages), the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",
@@ -3213,23 +3218,23 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push,
 		    rm->rm_n_push_asked, rm->rm_t_lock,
 		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy);
-		used += (size_t)snprintf(buf + used, 8192 - used, "  written: %llu MB of the volume's own blocks (commits), %llu MB of "
+		used += (size_t)scnprintf(buf + used, 8192 - used, "  written: %llu MB of the volume's own blocks (commits), %llu MB of "
 		    "files' data; most by file (open ones):", rm->rm_b_dwrite >> 20, rm->rm_b_data >> 20);
 		{
 			struct rw_top top = { .n = 0 };
 
 			(void)vnode_iterate(rm->rm_mp, 0, rw_top_cb, &top);
 			for (int i = 0; i < top.n && used < 7000; i++) {
-				used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu MB;", top.name[i], top.bytes[i] >> 20);
+				used += (size_t)scnprintf(buf + used, 8192 - used, " %s %llu MB;", top.name[i], top.bytes[i] >> 20);
 			}
 		}
-		used += (size_t)snprintf(buf + used, 8192 - used, "\n");
-		used += (size_t)snprintf(buf + used, 8192 - used, "  the lock held (us: count, all, longest):");
+		used += (size_t)scnprintf(buf + used, 8192 - used, "\n");
+		used += (size_t)scnprintf(buf + used, 8192 - used, "  the lock held (us: count, all, longest):");
 		for (int i = 0; i < HOLD_SITES && rm->rm_hold[i].name != NULL && used < 7800; i++) {
-			used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,
+			used += (size_t)scnprintf(buf + used, 8192 - used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,
 			    rm->rm_hold[i].n, rm->rm_hold[i].us, rm->rm_hold[i].max);
 		}
-		used += (size_t)snprintf(buf + used, 8192 - used, "\n");
+		used += (size_t)scnprintf(buf + used, 8192 - used, "\n");
 	}
 	lck_mtx_unlock(&apfs_rw_list_lock);
 	error = SYSCTL_OUT(req, buf, used + 1);
