@@ -23,14 +23,16 @@ On the phone, iOS 27.3 (24C65), December 2026:
 | Wi-Fi | The modem and the WCN3990: scan, WPA2 join from Settings, DHCP, Safari, SSH; 802.11ac with both antennas. Stopping the modem hangs (`mpss_no_shutdown=1`). |
 | Bluetooth | The WCN3990's Bluetooth over the UART (`bt=2`): on and off from Settings and Control Center, pairing, and audio to Bluetooth headphones and speakers. |
 | GPU | The Adreno 618 and the Metal plug-in built for it (`HAKIOS_METAL_CHIP=618`): Liquid Glass, blur, live wallpapers, Metal in apps (`gpu=1 metal=1`). Many Metal games do not draw everything right yet. OpenGL ES apps draw through Mesa. |
-| Sound | The speaker through the audio DSP (`adsp=9`), with the amplifiers' protection firmware (`amp_fw=1`). Apps record from the microphone. |
+| Sound | The speaker through the audio DSP (`adsp=9`), with the amplifiers' protection firmware (`amp_fw=1`). Apps record from the microphone. The headphone jack (`jack=1`): iOS switches to the headphones and back by itself; no calls through it and no headset microphone yet. |
 | Sensors | Accelerometer, gyroscope, light sensor through the sensors DSP (`fastrpc=1 sns=2`): auto-rotate, auto-brightness, and device motion for apps. No compass yet. |
 | Storage | `/private/var` on the flash, in `darwin` after the system image (`var_hfs=` or `var_apfs=1`; `ufs_var_first=` says where). |
 | Flashlight, vibration | `torch=3` (Control Center's button), `haptic=5` (the DRV2624 motor). |
-| Cellular | One SIM on 4G: SMS and mobile data (`baseband=1 modem_data=1`, off by default). Calls and the eSIM are not tested. |
-| Camera | Both cameras in Camera.app and in apps (`cam=5`): preview and photos. Colours are still off. |
+| Cellular | One SIM on 4G: SMS and mobile data (`baseband=1 modem_data=1`, off by default). Phone calls with `voice_call=1` (an echo on speakerphone, not over 4G yet). The eSIM is not tested. |
+| Camera | Both cameras in Camera.app and in apps (`cam=5`): preview, photos and films (1080p, about 23 pictures/s). Colours are still off. |
+| Video | H.264 and HEVC by the chip's video hardware, both ways (`venus=7`): playing, filming, screen recording (still slow). |
+| Passcode | `passcode=1` (off by default): set, change, lock and unlock in iOS's own way. The data on the flash is not encrypted with it. |
 | Location | Works (seen in the Weather and Compass apps). |
-| Not yet | Fingerprint, the 3.5 mm jack, the compass, Apple ID, booting without the PC. The battery percentage is often wrong. |
+| Not yet | Fingerprint, the compass, Apple ID, booting without the PC. The battery percentage is often wrong. |
 
 The drivers are listed in [Documentation/drivers.md](Documentation/drivers.md#the-google-pixel-4as-own-sunfish-sm7150).
 
