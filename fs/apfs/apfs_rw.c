@@ -1192,9 +1192,36 @@ apfs_rw_link(struct vnop_link_args *ap)
 	return error;
 }
 
+/*
+ * RENAME_SECLUDE: the file is moved only when nobody else has it, so that who receives it is alone with it: assetsd
+ * takes a screen recording into the photo library so (-[PHAssetCreationRequest _secureMove:...]; refused, it calls the
+ * film "incompatible"). HFS Plus's rules (bsd/hfs/hfs_vnops.c): no other name, not open or mapped anywhere, in no
+ * other system call -- by the counts themselves, as vnode_isinuse() leaves out O_EVTONLY. Out of the name cache first,
+ * and with the volume's lock held, nobody finds it any more meanwhile.
+ */
+static int
+rw_may_seclude(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_fs_inode st;
+	int error;
+
+	if (node->n_type == VDIR) {
+		return EISDIR;
+	}
+	if ((error = apfs_fs_stat(&node->n_mount->rm_v, node->n_id, &st)) != 0) {
+		return error;
+	}
+	if (st.nlink != 1) {
+		return EMLINK;
+	}
+	cache_purge(vp);
+	return vnode_usecount(vp) > 0 || vnode_iocount(vp) > 1 ? EBUSY : 0;
+}
+
 static int
 rw_rename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp, vnode_t tvp, struct componentname *tcnp,
-    uint32_t flags)
+    uint32_t flags, bool seclude)
 {
 	struct apfs_rwnode *fdir = NODE(fdvp), *tdir = NODE(tdvp), *node = NODE(fvp);
 	struct apfs_rwmount *rm = node->n_mount;
@@ -1205,7 +1232,8 @@ rw_rename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp, v
 		return ENAMETOOLONG;
 	}
 	rw_lock(rm);
-	if ((error = rw_may_change(rm, 0)) == 0) {
+	error = seclude ? rw_may_seclude(fvp) : 0;
+	if (error == 0 && (error = rw_may_change(rm, 0)) == 0) {
 		rw_begin(rm);
 		error = (fdir->n_gone || tdir->n_gone) ? ENOENT :
 		    apfs_fs_rename(&rm->rm_v, fdir->n_id, fcnp->cn_nameptr, (size_t)fcnp->cn_namelen, tdir->n_id, tcnp->cn_nameptr,
@@ -1236,24 +1264,25 @@ rw_rename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp, v
 static int
 apfs_rw_rename(struct vnop_rename_args *ap)
 {
-	return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, 0);
+	return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, 0, false);
 }
 
 /*
  * renamex_np(2): RENAME_SWAP exchanges two names (iOS saves files "atomically" so -- usermanagerd's sessions among
- * them), RENAME_EXCL refuses an existing target.
+ * them), RENAME_EXCL refuses an existing target, RENAME_SECLUDE a file somebody else has (above).
  */
 static int
 apfs_rw_renamex(struct vnop_renamex_args *ap)
 {
-	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL)) {
+	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL | VFS_RENAME_SECLUDE)) {
 		return ENOTSUP;
 	}
-	if (ap->a_flags == VFS_RENAME_EXCL) {
-		if (ap->a_tvp != NULLVP) {
+	if ((ap->a_flags & (VFS_RENAME_EXCL | VFS_RENAME_SECLUDE)) != 0 && !(ap->a_flags & VFS_RENAME_SWAP)) {
+		if ((ap->a_flags & VFS_RENAME_EXCL) && ap->a_tvp != NULLVP) {
 			return EEXIST;
 		}
-		return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, NULLVP, ap->a_tcnp, 0);
+		return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, 0,
+		    (ap->a_flags & VFS_RENAME_SECLUDE) != 0);
 	}
 	if (ap->a_flags != VFS_RENAME_SWAP) {
 		return EINVAL;
@@ -1264,7 +1293,7 @@ apfs_rw_renamex(struct vnop_renamex_args *ap)
 	if (NODE(ap->a_fvp) == NODE(ap->a_tvp)) {
 		return 0;
 	}
-	return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, APFS_RENAME_SWAP);
+	return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, APFS_RENAME_SWAP, false);
 }
 
 /* ---- clonefile(2): a copy of a file, a link or a tree, at once (blocks of its own here, not shared) ---- */
@@ -3016,7 +3045,8 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | VOL_CAP_FMT_CLONE_MAPPING;
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_EXTENDED_SECURITY |
-		    VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE;
+		    VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL |
+		    VOL_CAP_INT_RENAME_SECLUDE | VOL_CAP_INT_CLONE;
 		cap->valid[VOL_CAPABILITIES_FORMAT] =
 		    VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_SYMBOLICLINKS | VOL_CAP_FMT_HARDLINKS | VOL_CAP_FMT_JOURNAL |
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_NO_ROOT_TIMES | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
@@ -3028,7 +3058,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_INT_EXCHANGEDATA | VOL_CAP_INT_COPYFILE | VOL_CAP_INT_ALLOCATE | VOL_CAP_INT_VOL_RENAME |
 		    VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_EXTENDED_SECURITY | VOL_CAP_INT_USERACCESS |
 		    VOL_CAP_INT_MANLOCK | VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_NAMEDSTREAMS | VOL_CAP_INT_RENAME_SWAP |
-		    VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE;
+		    VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_RENAME_SECLUDE | VOL_CAP_INT_CLONE;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
 	VFSATTR_RETURN(fsap, f_owner, 0);
