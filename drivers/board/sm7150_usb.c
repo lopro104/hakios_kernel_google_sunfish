@@ -2,7 +2,7 @@
  * The Pixel 4a's USB port as a USB device: the SM7150's Synopsys DWC3 (3.20a, high speed; 0xa600000, Qualcomm's wrapper
  * at 0xa6f8800, its PHY left as the boot loaders set it up) with two functions: a vendor interface (ff/fe/02) with a pair
  * of bulk endpoints, which is how a computer's usbmuxd talks to an iPhone (usbmux_core.h: connections to iOS's own
- * servers on this phone's loopback), and a camera (ptp_core.h). The computer sees nothing on the cable until a program of ours has opened
+ * servers on this phone's loopback), and a camera, which is iOS's own (BoardUSB.cpp: ptpd). The computer sees nothing on the cable until a program of ours has opened
  * /dev/hakios-usb and said who the phone is (userland/src/usb/main.c; HAKIOS_USB_ATTACH: the IDs and strings of the
  * device descriptor), and the phone goes from the bus when it closes the file.
  *
@@ -68,6 +68,12 @@ extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 extern int hakios_rpmh_vreg_set(const char *res, unsigned mv);  /* sm7150_rpmh.c */
 extern bool hakios_pm6150_port_in_use(void);    /* pm6150_battery.c: something feeds the port */
+/* the camera's pipes for iOS's ptpd (BoardUSB.cpp): 0 what the computer sends, 1 what it gets, 2 events */
+extern void HakiosUSBCameraHost(bool there);
+extern void HakiosUSBCameraDone(unsigned pipe, uint64_t ticket, bool well, uint32_t length);    /* (without usb_lock) */
+bool hakios_usb_camera_move(unsigned pipe, void *bytes, uint32_t length, uint64_t ticket);
+void hakios_usb_camera_drop(unsigned pipe);
+void hakios_usb_camera_stall(unsigned pipe);
 extern void HakiosUSBHost(bool there);          /* BoardUSB.cpp: AppleUSBDeviceMux in the I/O registry */
 
 #define USB_INTID               (32 + 133)
@@ -148,9 +154,6 @@ static const struct { const char *name; uint32_t at; } clocks[] = {
 #define M_TRB(ep)               (0x1000 + 0x40 * (ep))
 #define M_SETUP                 0x1200
 #define M_CONTROL               0x1400          /* 512 bytes */
-#define M_PTP_RX                0x2000
-#define PTP_RX_SIZE             0x1000u
-#define M_PTP_TX                0x3000          /* PTP_OUT_MAX */
 #define M_RX(i)                 (0x4000 + RX_SIZE * (i))
 #define RX_SIZE                 0x4000u
 #define RX_BUFFERS              4u
@@ -158,7 +161,9 @@ static const struct { const char *name; uint32_t at; } clocks[] = {
 #define LARGE                   8u
 #define M_SMALL(i)              (0x34000 + 0x40 * (i))
 #define SMALL                   64u
-#define M_SIZE                  0x38000
+#define M_CAMERA(pipe)          (0x38000 + CAMERA_SIZE * (pipe))
+#define CAMERA_SIZE             0x10000u
+#define M_SIZE                  (0x38000 + 3 * CAMERA_SIZE)
 
 #define EP_OUT                  2u              /* 0x01, bulk, from the computer */
 #define EP_IN                   3u              /* 0x81, bulk, to it */
@@ -433,52 +438,136 @@ mux_free(void *p, uint32_t n)
 }
 
 #include "usbmux_core.h"
-#include "ptp_core.h"
 
-/* ---- the camera: one command, then its data, if any, and the response, each a transfer ---- */
+/*
+ * ---- the camera: its three pipes are a program's (iOS's own ptpd, through BoardUSB.cpp) ----
+ *
+ * One transfer at a time on each, carried in pieces through the controller's memory. Until the program asks for what the
+ * computer sends, the computer's packets are not taken, and it waits. Who gave the bytes is told once that they are done,
+ * or dropped; from hakios_usb_camera_drop() on they are not touched.
+ */
+#define CAMERA_PIPES    3u
+#define CAMERA_TOLD     16u
 
-static struct ptp ptp;
-static uint32_t ptp_data, ptp_answer, ptp_at;   /* still to be sent, and where the response is */
-static bool ptp_empty;                          /* an empty packet has to end the data */
+static const uint8_t camera_endpoint[CAMERA_PIPES] = { PTP_OUT, PTP_IN, PTP_EVENTS };
+static struct { uint8_t *bytes; uint32_t length, moved, piece; uint64_t ticket; bool there; } camera[CAMERA_PIPES];
+static struct { uint64_t ticket; uint32_t length; uint8_t pipe; bool well; } camera_told[CAMERA_TOLD];
+static unsigned camera_told_count;              /* to be said once usb_lock is let go */
 
 static void
-ptp_go(void)
+camera_done(unsigned pipe, bool well)
 {
-	if (chosen == 0 || busy[PTP_IN] || busy[PTP_OUT]) {
+	if (!camera[pipe].there) {
 		return;
 	}
-	if (ptp_data != 0) {
-		ptp_empty = ptp_data % 512 == 0;
-		(void)transfer(PTP_IN, M_PTP_TX, ptp_data, TRB_NORMAL);
-		ptp_data = 0;
-	} else if (ptp_empty) {
-		ptp_empty = false;
-		(void)transfer(PTP_IN, M_CONTROL, 0, TRB_NORMAL);
-	} else if (ptp_answer != 0) {
-		(void)transfer(PTP_IN, M_PTP_TX + ptp_at, ptp_answer, TRB_NORMAL);
-		ptp_answer = 0;
-	} else {
-		(void)transfer(PTP_OUT, M_PTP_RX, PTP_RX_SIZE, TRB_NORMAL);
+	camera[pipe].there = false;
+	camera[pipe].bytes = NULL;
+	/* (always room: a pipe has one transfer, and takes no other before the last one's end is said) */
+	camera_told[camera_told_count].ticket = camera[pipe].ticket;
+	camera_told[camera_told_count].length = camera[pipe].moved;
+	camera_told[camera_told_count].pipe = (uint8_t)pipe;
+	camera_told[camera_told_count].well = well;
+	camera_told_count++;
+	wake();
+}
+
+static void
+camera_go(unsigned pipe)
+{
+	const unsigned ep = camera_endpoint[pipe];
+	uint32_t piece;
+
+	if (chosen == 0 || busy[ep] || !camera[pipe].there) {
+		return;
+	}
+	piece = MIN(camera[pipe].length - camera[pipe].moved, CAMERA_SIZE);
+	if (pipe == 0) {
+		piece &= ~511u;                 /* (whole packets: `length' is, hakios_usb_camera_move()) */
+	} else if (piece != 0) {
+		memcpy((void *)(memory + M_CAMERA(pipe)), camera[pipe].bytes + camera[pipe].moved, piece);
+	}
+	camera[pipe].piece = piece;
+	if (!transfer(ep, M_CAMERA(pipe), piece, TRB_NORMAL)) {
+		camera_done(pipe, false);
 	}
 }
 
 static void
-ptp_came(void)
+camera_came(unsigned pipe)
 {
-	const uint32_t length = PTP_RX_SIZE - MIN(left_of(PTP_OUT), PTP_RX_SIZE);
+	uint32_t moved = camera[pipe].piece;
 
-	hakios_cache_flush(memory + M_PTP_RX, memory + M_PTP_RX + PTP_RX_SIZE);
-	ptp_answer = ptp_take(&ptp, (const uint8_t *)(memory + M_PTP_RX), length, (uint8_t *)(memory + M_PTP_TX), &ptp_data);
-	ptp_at = ptp_data;
-	ptp_go();
+	if (!camera[pipe].there) {
+		return;
+	}
+	if (pipe == 0) {
+		moved -= MIN(left_of(PTP_OUT), moved);
+		hakios_cache_flush(memory + M_CAMERA(0), memory + M_CAMERA(0) + CAMERA_SIZE);
+		memcpy(camera[0].bytes + camera[0].moved, (const void *)(memory + M_CAMERA(0)), moved);
+	}
+	camera[pipe].moved += moved;
+	if (camera[pipe].moved == camera[pipe].length || moved < camera[pipe].piece) {
+		camera_done(pipe, true);        /* (a short packet ends what the computer sends) */
+	} else {
+		camera_go(pipe);
+	}
 }
 
-static void
-ptp_reset(void)
+/* `length' bytes at `bytes', which stay there until HakiosUSBCameraDone(ticket) or hakios_usb_camera_drop() */
+bool
+hakios_usb_camera_move(unsigned pipe, void *bytes, uint32_t length, uint64_t ticket)
 {
-	ptp = (struct ptp){ .maker = identity.maker, .name = identity.name, .serial = identity.serial };
-	ptp_data = ptp_answer = 0;
-	ptp_empty = false;
+	bool taken = false;
+
+	if (pipe >= CAMERA_PIPES || (pipe == 0 && length < 512)) {
+		return false;
+	}
+	lck_mtx_lock(&usb_lock);
+	for (unsigned i = 0; i < camera_told_count; i++) {
+		if (camera_told[i].pipe == pipe) {
+			goto out;
+		}
+	}
+	if (chosen != 0 && !camera[pipe].there) {
+		camera[pipe].bytes = bytes;
+		camera[pipe].length = pipe == 0 ? length & ~511u : length;
+		camera[pipe].moved = 0;
+		camera[pipe].ticket = ticket;
+		camera[pipe].there = taken = true;
+		camera_go(pipe);
+	}
+out:
+	lck_mtx_unlock(&usb_lock);
+	return taken;
+}
+
+void
+hakios_usb_camera_drop(unsigned pipe)
+{
+	if (pipe >= CAMERA_PIPES) {
+		return;
+	}
+	lck_mtx_lock(&usb_lock);
+	if (camera[pipe].there) {
+		transfer_end(camera_endpoint[pipe]);
+		camera_done(pipe, false);
+	}
+	lck_mtx_unlock(&usb_lock);
+}
+
+/* the computer's next packet there is refused, until it clears the endpoint */
+void
+hakios_usb_camera_stall(unsigned pipe)
+{
+	if (pipe >= CAMERA_PIPES) {
+		return;
+	}
+	hakios_usb_camera_drop(pipe);
+	lck_mtx_lock(&usb_lock);
+	if (chosen != 0) {
+		(void)command(camera_endpoint[pipe], SETSTALL, 0, 0, 0);
+	}
+	lck_mtx_unlock(&usb_lock);
 }
 
 /* everything that can be done now, both ways */
@@ -518,17 +607,22 @@ control_setup(void)
 static void
 host_gone(void)
 {
-	const bool had = configured;
+	const bool had = configured, had_any = chosen != 0;
 
 	configured = false;
 	chosen = 0;
 	for (unsigned ep = EP_OUT; ep < ENDPOINTS; ep++) {
 		transfer_end(ep);
 	}
+	for (unsigned pipe = 0; pipe < CAMERA_PIPES; pipe++) {
+		camera_done(pipe, false);
+	}
+	if (had_any) {
+		HakiosUSBCameraHost(false);
+	}
 	if (had) {
 		HakiosUSBHost(false);
 	}
-	ptp_reset();
 	bzero(rx, sizeof(rx));
 	bzero(slot_used, sizeof(slot_used));
 	rx_arming = rx_reading = 0;
@@ -579,17 +673,17 @@ configure(uint8_t which)
 	wr(DALEPENA, enabled);
 	chosen = which;
 	configured = with_mux;
-	ptp_go();
 	if (with_mux) {
 		rx_arm();
 		HakiosUSBHost(true);
 	}
+	HakiosUSBCameraHost(true);
 	return true;
 }
 
 /*
  * The computer begins this endpoint's packets at DATA0 again (after CLEAR_FEATURE or SET_INTERFACE), and so must we: a
- * packet under way is sent anew, a camera's answer is forgotten.
+ * packet under way is sent anew, what the camera was sending is dropped.
  */
 static void
 endpoint_again(unsigned ep)
@@ -599,13 +693,13 @@ endpoint_again(unsigned ep)
 	}
 	transfer_end(ep);
 	(void)command(ep, CLEARSTALL, 0, 0, 0);
-	if (ep == PTP_IN) {
-		ptp_data = ptp_answer = 0;
-		ptp_empty = false;
+	if (ep == PTP_OUT) {
+		camera_go(0);
+	} else if (ep > PTP_OUT) {
+		camera_done(ep == PTP_IN ? 1 : 2, false);
 	}
 	rx_arm();
 	tx_go();
-	ptp_go();
 }
 
 static uint32_t
@@ -678,10 +772,10 @@ request(void)
 		data[0] = data[1] = data[2] = 3;
 		n = 4;
 	} else if (type == 0xa1 && what == 0x67 && chosen != 0) {       /* the camera: how does it stand? 4 bytes, well */
-		n = ptp_16(data, ptp_16(data, 0, 4), 0x2001);
-	} else if (type == 0x21 && what == 0x66 && chosen != 0) {       /* ... begin anew */
-		ptp_reset();
-		endpoint_again(PTP_IN);
+		data[0] = 4;
+		data[2] = 0x01;
+		data[3] = 0x20;
+		n = 4;
 	} else if ((type & 0x60) != 0) {
 		ok = false;
 	} else if (what == 6 && (value >> 8) == 1) {    /* GET_DESCRIPTOR */
@@ -783,10 +877,8 @@ event(uint32_t e)
 				tx_count--;
 				tx_go();
 			}
-		} else if (ep == PTP_OUT && chosen != 0) {
-			ptp_came();
-		} else if (ep == PTP_IN && chosen != 0) {
-			ptp_go();
+		} else if (ep >= PTP_OUT && chosen != 0) {
+			camera_came(ep == PTP_OUT ? 0 : ep == PTP_IN ? 1 : 2);
 		} else if (ep < 2 && control == CONTROL_SETUP) {
 			request();
 		} else if (ep < 2 && control == CONTROL_DATA) {
@@ -1029,7 +1121,10 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned failures = 0;
 
+	HakiosUSBCameraHost(false);             /* (the camera's service, there from the start) */
 	for (;;) {
+		typeof(camera_told[0]) told[CAMERA_TOLD];
+		unsigned count;
 		bool want;
 
 		ring = false;
@@ -1063,7 +1158,13 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 			failures = 0;
 		}
 		want = running;
+		count = camera_told_count;
+		memcpy(told, camera_told, count * sizeof(told[0]));
+		camera_told_count = 0;
 		lck_mtx_unlock(&usb_lock);
+		for (unsigned i = 0; i < count; i++) {
+			HakiosUSBCameraDone(told[i].pipe, told[i].ticket, told[i].well, told[i].length);
+		}
 
 		if (want && !interrupts) {
 			uint64_t deadline;
