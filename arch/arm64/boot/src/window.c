@@ -133,8 +133,11 @@ choose_window(const struct payload_info *pi)
 			at = 0;
 		}
 		if (at != 0 && at < pay_hi && at + LOW_DMA_SIZE > pay_lo) {
-			/* (over the payload, which UEFI may count as free: the devices would write into the next run's) */
-			BS->free_pages(at, LOW_DMA_SIZE >> 12);
+			/*
+			 * (over the payload, which UEFI may count as free: the devices would write into the next run's. Kept, not
+			 * given back: a firmware may write over what it is given back -- edk2's of 2026-11 does -- and that is
+			 * the payload. The kernel has its window already and would not get these pages.)
+			 */
 			at = pay_lo - 1;
 			if (pay_lo <= LOW_DMA_SIZE ||
 			    EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
