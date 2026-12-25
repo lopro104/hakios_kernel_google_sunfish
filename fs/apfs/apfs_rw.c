@@ -2305,6 +2305,7 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's. RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's
  * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
+ * F_PUNCHHOLE drops the affected cached pages; SEEK_HOLE / SEEK_DATA look through the file's extents.
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 #define RW_APFSIOC_PURGEABLE_FROM       _IOC(IOC_INOUT, 'J', 111, 48)
@@ -2352,6 +2353,74 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	case SPOTLIGHT_IOC_GET_LAST_MTIME:
 		*value = rm->rm_last_mtime;
 		return 0;
+	case FSIOC_FIOSEEKHOLE:
+	case FSIOC_FIOSEEKDATA: {
+		off_t *offset = (off_t *)ap->a_data;
+		uint64_t out;
+
+		if (!vnode_isreg(ap->a_vp)) {
+			return vnode_isdir(ap->a_vp) ? EISDIR : EINVAL;
+		}
+		if (*offset < 0) {
+			return EINVAL;
+		}
+		rw_lock_shared(rm);
+		error = node->n_gone ? ENOENT :
+		    apfs_fs_seek(&rm->rm_v, node->n_id, (uint64_t)*offset,
+		    ap->a_command == FSIOC_FIOSEEKHOLE, &out);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			if (out > INT64_MAX) {
+				return EOVERFLOW;
+			}
+			*offset = (off_t)out;
+		}
+		return error;
+	}
+	case F_PUNCHHOLE: {
+		fpunchhole_t *args = (fpunchhole_t *)ap->a_data;
+		vnode_t vp = ap->a_vp;
+		off_t off = args->fp_offset, len = args->fp_length, end;
+
+		if (!vnode_isreg(vp)) {
+			return vnode_isdir(vp) ? EISDIR : EINVAL;
+		}
+		if (off < 0 || len < 0 || (uint64_t)len > (uint64_t)INT64_MAX - (uint64_t)off ||
+		    off % 4096 != 0 || len % 4096 != 0) {
+			return EINVAL;
+		}
+		end = off + len;
+		rw_lock_shared(rm);
+		error = node->n_gone ? ENOENT : 0;
+		rw_unlock_shared(rm);
+		if (error != 0) {
+			return error;
+		}
+		if (len == 0) {
+			return 0;
+		}
+		if (UBCINFOEXISTS(vp)) {
+			if (end % PAGE_SIZE != 0 && end > INT64_MAX - (PAGE_SIZE - end % PAGE_SIZE)) {
+				return EOVERFLOW;
+			}
+			/* ubc_msync rounds to pages; write back partial-page neighbors before invalidating the range. */
+			if ((error = ubc_msync(vp, off, end, NULL, UBC_PUSHDIRTY | UBC_SYNC)) != 0) {
+				return error;
+			}
+			if ((error = ubc_msync(vp, off, end, NULL, UBC_INVALIDATE)) != 0) {
+				return error;
+			}
+		}
+		rw_lock(rm);
+		if ((error = node->n_gone ? ENOENT : rw_may_change(rm, 0)) == 0) {
+			rw_begin(rm);
+			error = rw_changed(rm, apfs_fs_punch(&rm->rm_v, node->n_id, (uint64_t)off, (uint64_t)len),
+			    "punching a hole");
+			map_drop(rm, node);
+		}
+		rw_unlock(rm);
+		return error;
+	}
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
 		if (vnode_isreg(ap->a_vp)) {
