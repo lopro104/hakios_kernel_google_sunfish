@@ -119,8 +119,15 @@ air_metallib_parse(void *mem_ctx, const void *data, size_t size, struct air_meta
          }
          q += 6 + vlen;
       }
-      if (!f->name || !have_off || !module_size) {
-         *error = "function entry without NAME, OFFT or MDSZ";
+      if (!f->name || !have_off) {
+         *error = "function entry without NAME or OFFT";
+         return false;
+      }
+      /* libraries before 2.3 have no MDSZ: the module's own wrapper says where its bitcode ends */
+      if (!module_size && inside(module_off, 16, bc_len) && rd32(b + bc_off + module_off) == 0x0b17c0de)
+         module_size = (uint64_t)rd32(b + bc_off + module_off + 8) + rd32(b + bc_off + module_off + 12);
+      if (!module_size) {
+         *error = "function entry without MDSZ, and no wrapper to tell its module's size";
          return false;
       }
       if (!inside(module_off, module_size, bc_len)) {

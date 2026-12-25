@@ -127,9 +127,17 @@ hakios_metallib_parse(const uint8_t *data, size_t size, struct hakios_metallib *
 			}
 			q += 6 + (uint64_t)length;
 		}
-		if (f.name == NULL || !have_offset || !have_size) {
-			*why = "a function has no NAME, OFFT or MDSZ";
+		if (f.name == NULL || !have_offset) {
+			*why = "a function has no NAME or OFFT";
 			return -1;
+		}
+		if (!have_size) {
+			/* (libraries before 2.3 have no MDSZ: the module's own wrapper says where its bitcode ends) */
+			if (!inside(f.module_offset, 16, modules_length) || u32(data + modules + f.module_offset) != 0x0b17c0deu) {
+				*why = "a function has no MDSZ, and its module no wrapper to tell its size";
+				return -1;
+			}
+			f.module_size = (uint64_t)u32(data + modules + f.module_offset + 8) + u32(data + modules + f.module_offset + 12);
 		}
 		if (!inside(f.module_offset, f.module_size, modules_length)) {
 			*why = "a function's module is not inside the modules";

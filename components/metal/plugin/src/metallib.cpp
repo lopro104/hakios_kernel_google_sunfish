@@ -112,8 +112,16 @@ bool MetalLibrary::parse(const uint8_t* data, size_t size) {
             }
             q += 6 + uint64_t(length);
         }
-        if (!haveName || !haveOffset || !haveSize) {
-            return refuse("a function has no NAME, OFFT or MDSZ");
+        if (!haveName || !haveOffset) {
+            return refuse("a function has no NAME or OFFT");
+        }
+        if (!haveSize) {
+            // (libraries before 2.3 have no MDSZ: the module's own wrapper says where its bitcode ends)
+            if (!inside(f.moduleOffset, 16, modulesLength) || u32(data + modules + f.moduleOffset) != 0x0B17C0DEu) {
+                return refuse("a function has no MDSZ, and its module no wrapper to tell its size");
+            }
+            const uint8_t* wrapper = data + modules + f.moduleOffset;
+            f.moduleSize = uint64_t(u32(wrapper + 8)) + u32(wrapper + 12);
         }
         if (!inside(f.moduleOffset, f.moduleSize, modulesLength)) {
             return refuse("a function's module is not inside the modules");

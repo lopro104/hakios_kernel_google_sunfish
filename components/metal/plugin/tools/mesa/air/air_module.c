@@ -588,6 +588,25 @@ expr_operands(struct reader *r, struct air_constant *c, unsigned n)
    return true;
 }
 
+/* One number for every element of a vector: how a newer LLVM (23 here) writes a splat. */
+static bool
+read_splat(struct reader *r, const struct air_type *type, uint64_t value)
+{
+   /* (the count is the module's word: nothing in AIR comes near this) */
+   if (type->count > 1024)
+      return fail(r, "one number for a vector of %" PRIu64 " elements", type->count);
+   struct air_constant *c = new_constant(r, type, AIR_CONST_DATA);
+   if (!c)
+      return false;
+   c->data = rzalloc_array(r->m, uint64_t, MAX2(type->count, 1));
+   if (!c->data)
+      return fail(r, "no memory for a constant of %" PRIu64 " elements", type->count);
+   c->num_elems = type->count;
+   for (unsigned i = 0; i < type->count; i++)
+      c->data[i] = value;
+   return true;
+}
+
 static bool
 read_constants_block(struct reader *r)
 {
@@ -630,6 +649,11 @@ read_constants_block(struct reader *r)
       case CST_CODE_INTEGER:
          if (e.num_ops < 1)
             return fail(r, "INTEGER constant without a value");
+         if (cur->kind == AIR_TYPE_VECTOR) {
+            if (!read_splat(r, cur, truncate_to(cur->elem, (uint64_t)decode_signed(e.ops[0]))))
+               return false;
+            break;
+         }
          if (!(c = new_constant(r, cur, AIR_CONST_INT)))
             return false;
          c->u = truncate_to(cur, (uint64_t)decode_signed(e.ops[0]));
@@ -639,6 +663,11 @@ read_constants_block(struct reader *r)
       case CST_CODE_FLOAT:
          if (e.num_ops < 1)
             return fail(r, "FLOAT constant without a value");
+         if (cur->kind == AIR_TYPE_VECTOR && air_type_is_float(cur->elem)) {
+            if (!read_splat(r, cur, e.ops[0]))
+               return false;
+            break;
+         }
          if (!air_type_is_float(cur))
             return fail(r, "FLOAT constant of a non-float type");
          if (!(c = new_constant(r, cur, AIR_CONST_FLOAT)))
@@ -724,6 +753,13 @@ read_constants_block(struct reader *r)
             c->inbounds = e.id == CST_CODE_CE_INBOUNDS_GEP;
          if ((e.num_ops - i) & 1)
             return fail(r, "CE_GEP with an odd operand list");
+         /* LLVM before 3.7 (Metal libraries before 2.3) writes no source type: it is what the base's pointer type,
+          * the first pair's, points at */
+         if (!c->src_type && e.num_ops - i >= 2) {
+            const struct air_type *base = type_by_id(r, e.ops[i]);
+            if (base && base->kind == AIR_TYPE_POINTER)
+               c->src_type = base->elem;
+         }
          if (!expr_operands(r, c, (e.num_ops - i) / 2))
             return false;
          for (unsigned k = 0; i < e.num_ops; i += 2, k++)

@@ -1,5 +1,6 @@
 // The metallib reader on files built here: a good one, the same wrapped in a universal container, and broken ones,
 // each of which must be refused with its reason and never read outside the bytes it was given.
+#include <algorithm>
 #include <cstring>
 
 #include "hakios-metal/metallib.hpp"
@@ -95,6 +96,39 @@ TEST(metallib_reads_its_functions) {
     CHECK(vs != nullptr && lib.bitcode(*vs, &bc, &n) && n == 10 && bc[4] == 1);
     CHECK(lib.find("nothing") == nullptr);
     CHECK_EQ(lib.version(0), uint16_t(32769));
+}
+
+TEST(metallib_before_2_3_has_no_mdsz) {
+    const char size[] = {'M', 'D', 'S', 'Z'}, magic[] = {char(0xde), char(0xc0), 0x17, 0x0b};
+    auto find = [](std::vector<uint8_t>& in, const char (&what)[4]) {
+        return std::search(in.begin(), in.end(), what, what + 4, [](uint8_t a, char b) { return a == uint8_t(b); });
+    };
+    auto f = library();
+    // the tag of the first function (with a wrapper) renamed: its size is the wrapper's
+    auto at = find(f, size);
+    CHECK(at != f.end());
+    if (at == f.end()) return;
+    memcpy(&*at, "NONE", 4);
+    MetalLibrary lib;
+    CHECK(lib.parse(f.data(), f.size()));
+    const MetalFunction* fill = lib.find("fill");
+    CHECK(fill != nullptr && fill->moduleSize == 24);
+    const uint8_t* bc = nullptr;
+    uint64_t n = 0;
+    CHECK(fill != nullptr && lib.bitcode(*fill, &bc, &n) && n == 8);
+    // a wrapper that says more than there is
+    auto bad = f;
+    auto wrapper = find(bad, magic);
+    CHECK(wrapper != bad.end());
+    if (wrapper == bad.end()) return;
+    put32(bad, size_t(wrapper - bad.begin()) + 12, 0xffffffff);
+    CHECK(!lib.parse(bad.data(), bad.size()));
+    // the second has none, and nothing else tells its size
+    at = find(f, size);
+    CHECK(at != f.end());
+    if (at == f.end()) return;
+    memcpy(&*at, "NONE", 4);
+    CHECK(!lib.parse(f.data(), f.size()));
 }
 
 TEST(metallib_universal_takes_air64) {
